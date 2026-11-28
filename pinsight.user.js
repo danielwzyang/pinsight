@@ -1,14 +1,10 @@
 // ==UserScript==
 // @name         pinsight
-// @namespace    papertrail
+// @namespace    pinsight
 // @version      1.1.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
-// @author       wz + Claude
-// @homepage     https://github.com/danielwzyang/pinsight
-// @supportURL   https://github.com/danielwzyang/pinsight/issues
-// @downloadURL  https://raw.githubusercontent.com/danielwzyang/pinsight/main/pinsight.user.js
-// @updateURL    https://raw.githubusercontent.com/danielwzyang/pinsight/main/pinsight.user.js
+// @author       wz
 // @match        https://www.geoguessr.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -27,6 +23,8 @@
 // @resource     isocodes https://cdn.jsdelivr.net/npm/i18n-iso-countries@7/codes.json
 // @connect      geoguessr.com
 // @connect      supabase.co
+// @downloadURL https://update.greasyfork.org/scripts/607985/pinsight.user.js
+// @updateURL https://update.greasyfork.org/scripts/607985/pinsight.meta.js
 // ==/UserScript==
 
 // ---------- who's playing ----------
@@ -1232,7 +1230,7 @@ const HTML = `
   </section>
   <footer class="pt-foot">
     <p>made by <a href="https://www.geoguessr.com/user/62d815a0ed3393823c148f6b" target="_blank" rel="noopener">wz</a> with <a href="https://claude.ai" target="_blank" rel="noopener">claude</a> · <a href="https://github.com/danielwzyang/pinsight" target="_blank" rel="noopener">github</a> · questions or issues: discord <b>wenzhong</b></p>
-    <p>written with ai, so it may have bugs. not affiliated with geoguessr.</p>
+    <p>not affiliated with geoguessr.</p>
   </footer>
 </div></div>`;
 
