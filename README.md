@@ -2,7 +2,7 @@ pinsight logs every ranked solo duel you play and turns it into a stats dashboar
 press **`** on any geoguessr page to open it (you can change the key in options).
 
 ### what you get
-- everything split by mode (moving / nm / nmpz), opening on the mode of your latest duel
+- everything split by mode (moving / nm / nmpz) or pooled (all, with your overall rating), opening on the mode of your latest duel
 - date ranges like geoguessr's, all in utc: today, this week (from monday), this season (monthly, from the 1st), 90 days or all. your filters and views are remembered
 - today's duels, record and rating change for the mode
 - your mode rating and overall rating over time on one chart, plus avg score and your win rate over the last 20 duels. rating changes between logged duels (decay, or a duel pinsight missed) are shown dotted and never counted as a loss
