@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.2.6
+// @version      1.2.7
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -348,9 +348,7 @@ const on = () => GM_getValue('on', true);
 function scan() { // duel ids the page has loaded, not yet saved → { id: first seen }
   const pend = GM_getValue(S('pend'), {}), done = GM_getValue(S('done'), {}), before = JSON.stringify(pend);
   const add = id => done[id] || pend[id] || (pend[id] = Date.now());
-  const p = location.pathname.match(/^\/duels\/([\w-]+)/); // team duels live under /team-duels/
-  if (p) add(p[1]);
-  for (const e of unsafeWindow.performance.getEntriesByType('resource')) { // duel pages also fetch the duel by id
+  for (const e of unsafeWindow.performance.getEntriesByType('resource')) { // the page loads every duel it shows by id
     const m = e.name.match(/\/api\/duels\/([\w-]+)/);
     if (m) add(m[1]);
   }
@@ -366,20 +364,19 @@ function finish(id) {
   GM_setValue(S('done'), d); GM_setValue(S('pend'), p);
 }
 
-const inflight = new Set(), checkedAt = {}, waits = {}; // never two requests for one duel at once; when each was last asked about
-function checkOne(id) {
-    if (inflight.has(id)) return;
+const inflight = new Set(), checkedAt = {}; // never two requests for one duel at once; when each was last asked about
+function checkOne(id) { // one request: is it running (and are you in it)? if it's finished, save it
+    if (inflight.has(id)) return Promise.resolve();
     inflight.add(id); checkedAt[id] = Date.now();
-    gmGet(duelUrl(id)).then(j => {
+    return gmGet(duelUrl(id)).then(j => {
       if (j.status !== 'Finished') { // still going: if you're in it, pinsight locks until it's over
         if (j.teams?.some(t => t.players?.some(p => p.playerId === ME.id))) setLive(id);
         return;
       }
-      const g = on() ? parse(j) : null;
-      // ranked but the rating change isn't written yet: stay on the 15 s check (still locked) for up to 2 min
-      if (g && !g.E.length && live === id && (waits[id] = (waits[id] || 0) + 1) <= 8) return;
       if (live === id) setLive(null);
-      if (!on() || (g && !g.E.length)) return; // logging off / still no rating: picked up later (page change or catch-up)
+      if (!on()) return;
+      const g = parse(j);
+      if (g && !g.E.length) return; // rating change not written yet: picked up later (page change or catch-up)
       finish(id);
       const added = g && store(g);
       if (!added) return; // not ranked solo, or another tab got it first
@@ -390,14 +387,21 @@ function checkOne(id) {
 }
 
 // ---------- duel lock (anti-cheat) ----------
-// ranked duels don't change the url (it stays /multiplayer/duels), so the lock follows the duel itself: the page loads it by id,
-// pinsight asks geoguessr if it's still running and you're in it. while it is: no dashboard, no map, notices wait.
-let live = null;
+// ranked duels don't change the url (it stays /multiplayer/duels), so the lock follows the duel itself: when the page loads a
+// new duel, pinsight asks geoguessr once if it's running and you're in it. while it is: no dashboard, no map, notices wait.
+// no polling: it's asked again only when you try to open pinsight (at most every 10 s) or change pages. 30 min cap.
+let live = null, liveSince = 0;
 const locked = () => !!live;
+function tryUnlock() { // the duel may be over by now: ask once before saying no
+  if (Date.now() - (checkedAt[live] || 0) < 10e3) return lockNote();
+  checkOne(live).then(() => locked() ? lockNote() : open());
+}
 const lockNote = () => note('stats are locked during a duel', 'pinsight opens again once the duel is over.', { force: true });
 function setLive(id) {
   if (live === id) return;
-  live = id;
+  const prev = live;
+  live = id; liveSince = Date.now();
+  if (id && prev) checkOne(prev); // queued straight into the next duel: the last one is over, save it now
   if (id) { // close pinsight, free the prebuilt dashboard + its webgl map, clear notices
     if (dash()) { destroy(true); stale = true; }
     document.getElementById('pt-notes')?.replaceChildren();
@@ -464,7 +468,7 @@ const close = () => { // also folds the sync panel, which drops the sign-in form
   document.getElementById('pt-notes')?.classList.remove('in');
 };
 function open() {
-  if (locked()) return lockNote();
+  if (locked()) return tryUnlock();
   if (!ME) return whoami(() => ME ? open() : toast('sign in to geoguessr first.'));
   if (stale || !dash()) build();
   dash().classList.remove('pt-away');
@@ -597,7 +601,7 @@ GM_registerMenuCommand('open / close pinsight', toggle);
 // only the hotkey itself is touched; every other key goes to the game
 addEventListener('keydown', e => {
   if (e.key !== hotkey() || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.target.closest?.('input,textarea,select') || e.target.isContentEditable) return;
-  if (locked()) return lockNote(); // the key still goes to the game
+  if (locked()) return tryUnlock(); // the key still goes to the game
   e.preventDefault(); toggle();
 });
 // an open dashboard refreshes itself when a game is saved (in this tab or another)
@@ -620,17 +624,16 @@ whoami(() => {
 
 
 // as few geoguessr requests as possible. every second (no request): look for duels the page loaded. a duel is asked about
-// once when it first shows up; the live one every 15 s until it ends (lock + saving the result); any other unsaved one
-// again at most every 5 min, and only on a page change
+// once when it first shows up, then only on a page change (the live one after 10 s, any other unsaved one after 5 min)
 let href = '';
 setInterval(() => {
   if (!ME) return;
   const pend = scan(), moved = location.href !== href, now = Date.now();
   href = location.href;
-  if (live && !pend[live]) setLive(null); // saved by another tab
+  if (live && (!pend[live] || now - liveSince > 30 * 60e3)) setLive(null); // saved by another tab, or the 30 min cap
   for (const id of Object.keys(pend)) {
     const last = checkedAt[id];
-    if (!last || (id === live && now - last > 15e3) || (moved && now - last > 300e3)) checkOne(id);
+    if (!last || (moved && now - last > (id === live ? 10e3 : 300e3))) checkOne(id);
   }
   if (moved) { prewarm(); catchUp(); }
 }, 1000);
@@ -779,8 +782,7 @@ function app() {
     if (!window.Chart || closed) return;
     const t0 = range ? Date.now() / 1e3 - range * 86400 : 0;
     const inF = (t, md) => t >= t0 && md === modeSel;
-    const rs0 = R.filter(r => inF(r[T], r[MODE])), es = E.filter(e => inF(e[0], e[1])), ud = U.filter(u => inF(u[0], u[3]));
-    const rs = rs0;
+    const rs = R.filter(r => inF(r[T], r[MODE])), es = E.filter(e => inF(e[0], e[1])), ud = U.filter(u => inF(u[0], u[3]));
     fkey = [t0, modeSel, prog].join('|');
     const mapRows = gameSel ? R.filter(r => r[GID] === gameSel) : rs; // a focused duel only changes the map, not the stats
     $('gchip').hidden = !gameSel;
@@ -855,12 +857,11 @@ function app() {
       return RAMP[i].map((c, j) => Math.round(c + (RAMP[i + 1][j] - c) * f));
     };
     const pos = r => [r[LNG], r[LAT]];
-    const shown = mapRows; // no map filters: the mode + date range, or one focused duel
-    $('map-empty').hidden = !!shown.length;
+    $('map-empty').hidden = !!mapRows.length;
     $('map-empty').textContent = 'no rounds in these filters.';
-    lastShown = shown; lastCol = col;
+    lastShown = mapRows; lastCol = col;
     // the map can arrive after the charts; the sources simply fill in once it's there
-    put('pts', lastPts = shown.map((r, i) => pt([r[LNG], r[LAT]], { c: `rgb(${col(r)})` }, i)));
+    put('pts', lastPts = mapRows.map((r, i) => pt([r[LNG], r[LAT]], { c: `rgb(${col(r)})` }, i)));
     drawSel();
 
     // ---------- countries ----------
