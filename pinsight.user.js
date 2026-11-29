@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.15.1
+// @version      1.15.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1383,6 +1383,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   // one color per player everywhere a duel is drawn: you mint, them pink (the hp lines in duel history, the guess pins
   // and lines on the map, the dots in the round panel)
   const playerDot = who => `<i class="pt-pin pt-pin-${who}"></i>`;
+  const firstBadge = who => `<i class="pt-fbadge pt-fb-${who}" title="guessed first">F</i>`; // next to the score of whoever guessed first
   const closeButton = '<button class="pt-pclose" data-unpick aria-label="close" title="close (esc)">✕</button>';
   const gameLink = (gameId, label = 'geoguessr ↗') => `<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(gameId)}/summary" title="this duel on geoguessr">${label}</a>`;
   const showPanel = (kind, html) => {
@@ -1446,16 +1447,16 @@ function dashboardApp(COLUMNS, showLoadError) {
       const round = roundAt[i + 1], better = d.myScore > d.theirScore ? 'me' : d.myScore < d.theirScore ? 'them' : '';
       return `<tr${round ? ` data-round="${i + 1}" title="show this round"` : ''}><td class="pt-dim">${i + 1}</td>
         <td><span class="pt-cell">${round ? flag(round.country) + clip(countryName(round.country), countryName(round.country)) : '<span class="pt-dim">no guess</span>'}</span></td>
-        <td class="pt-num${better === 'me' ? ' pt-best' : ''}">${formatInt(d.myScore)}</td><td class="pt-num${better === 'them' ? ' pt-best' : ''}">${formatInt(d.theirScore)}</td>
-        <td class="pt-num">${d.first === 1 ? playerDot('me') : d.first === 0 ? playerDot('them') : '<span class="pt-dim">–</span>'}</td>
+        <td class="pt-num${better === 'me' ? ' pt-best' : ''}">${d.first === 1 ? firstBadge('me') : ''}${formatInt(d.myScore)}</td>
+        <td class="pt-num${better === 'them' ? ' pt-best' : ''}">${d.first === 0 ? firstBadge('them') : ''}${formatInt(d.theirScore)}</td>
         <td class="pt-num">${damageText(d)}${multiplierOf(d) > 1 ? `<span class="pt-dim"> · ${multiplierOf(d)}×</span>` : ''}</td></tr>`;
     }).join('');
-    showPanel('game', `<div class="pt-phead"><div class="pt-ptitle">${duel.win ? '<span class="pt-pos">win</span>' : '<span class="pt-neg">loss</span>'}<span class="pt-dim">·</span>${when(duel.time)}</div>
+    showPanel('game', `<div class="pt-phead"><div class="pt-ptitle">${when(duel.time)}</div>
         <span class="pt-label">${escapeHtml(duel.mode)} · ${count(duel.rounds.length, 'round')} · ${escapeHtml(duel.map)}</span></div>
       <div class="pt-row pt-pactions">${gameLink(duel.gameId)}</div>
       <div class="pt-pstats">${[stat('you vs them', ratingsVs(duel), 'pt-opp'), stat('avg score', formatInt(mean((roundsOf[selectedGame] || []).map(round => round.score)))),
         stat('guessed first', firstShare(duel.rounds)), stat('rating', signed(change), tone(change))].join('')}</div>
-      <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>#</th><th>location</th><th class="pt-num">${playerDot('me')}you</th><th class="pt-num">${playerDot('them')}them</th><th class="pt-num">first</th><th class="pt-num">damage</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+      <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>#</th><th>location</th><th class="pt-num">${playerDot('me')}you</th><th class="pt-num">${playerDot('them')}them</th><th class="pt-num">damage</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   }
   const renderGameSelection = () => { renderMap(); renderDuelPage(); };
   function selectGame(id) { // the same duel again: back to all rounds
@@ -1671,7 +1672,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     try { const backup = JSON.parse(await file.text()); send({ pt: 'restore', R: backup.R, E: backup.E, U: backup.U, bookmarks: backup.bookmarks }); }
     catch { el('stat').textContent = "that doesn't look like a pinsight backup."; }
   };
-  el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${rounds.length.toLocaleString()} rounds saved in this browser`;
+  el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${count(rounds.length, 'round')}`;
   function download(name, object) { downloadText(name, JSON.stringify(object), 'application/json'); }
   function downloadText(name, text, type) {
     const link = document.createElement('a');
@@ -1870,7 +1871,7 @@ const HTML = `
     <div class="pt-grid pt-optgrid">
       <div class="pt-optcol">
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>your data</h3></header>
-          <div class="pt-set"><div><h3 id="pt-stored"></h3><p class="pt-note">save a copy of all your duels. the json loads back in; csv opens in a spreadsheet.</p></div>
+          <div class="pt-set"><div><h3 id="pt-stored"></h3><p class="pt-note">saved in this browser. json loads back in, csv opens in a spreadsheet.</p></div>
             <div class="pt-row"><button class="pt-btn pt-sm pt-sec" type="button" id="pt-backup">json</button><button class="pt-btn pt-sm pt-sec" type="button" id="pt-csv-rounds" title="one row per round">rounds csv</button><button class="pt-btn pt-sm pt-sec" type="button" id="pt-csv-duels" title="one row per duel">duels csv</button></div></div>
           <div class="pt-set"><div><h3>load a file</h3><p class="pt-note">adds duels from a pinsight download. nothing gets overwritten.</p></div>
             <label class="pt-btn pt-sm pt-sec">load file<input type="file" id="pt-restore" accept=".json" hidden></label></div>
@@ -1995,7 +1996,7 @@ const CSS = `
 #pt .pt-emptybox{display:grid;place-items:center;min-height:72px;padding:16px;border:1px solid var(--line);border-radius:var(--r-inner);background:var(--wash);font-size:13px;color:var(--subtle);text-align:center}
 #pt .pt-set h3{font-size:14px;font-weight:500;color:var(--fg);margin-bottom:2px}
 #pt .pt-set>div:first-child{flex:1;min-width:0}#pt .pt-set>.pt-row{flex:none;flex-wrap:nowrap}
-#pt .pt-set .pt-btn{flex:none;min-width:88px}
+#pt .pt-set>.pt-btn{flex:none;min-width:88px}#pt .pt-set .pt-row .pt-btn{flex:none} /* a group of buttons: natural widths, so the text keeps its room */
 #pt .pt-set input[type=number]{height:30px;width:64px;border-radius:var(--r-in)}
 #pt .pt-btn.pt-danger-btn{background:transparent;color:var(--wrong);border:1px solid color-mix(in srgb,var(--wrong) 35%,transparent)}
 #pt .pt-btn.pt-danger-btn:hover,#pt .pt-btn.pt-danger-btn.pt-arm{background:var(--wrong);color:var(--surface)}
@@ -2209,6 +2210,8 @@ const CSS = `
 #pt :is(.pt-rtable,.pt-ftable) td{padding:8px 12px;color:var(--muted)}#pt :is(.pt-rtable,.pt-ftable) td.pt-best{color:var(--fg);font-weight:600}
 #pt .pt-ftable tbody tr:hover td{background:none}
 #pt .pt-rtable tr[data-round]{cursor:pointer}
+#pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
+#pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{font-style:normal;font-size:15px;line-height:1;color:var(--p-gold);text-shadow:0 0 1px #fff,0 0 1px #fff}
 #pt .pt-pclose{position:absolute;top:16px;right:16px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
 #pt .pt-pclose:hover{background:var(--wash);color:var(--fg)}
