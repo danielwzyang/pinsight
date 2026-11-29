@@ -897,9 +897,9 @@ function app() {
   function renderCC() {
     ccPage = pager('cc-pages', allCC.length, CC_N, ccPage, p => { ccPage = p; renderCC(); });
     const rows = allCC.slice(ccPage * CC_N, ccPage * CC_N + CC_N);
-    $('cc').innerHTML = rows.map(x => `<tr><td><span class="pt-cell">${flag(x.c)}${cname(x.c)}</span></td><td class="pt-num">${x.n}</td>
+    $('cc').innerHTML = rows.map(x => `<tr><td><span class="pt-cell">${flag(x.c)}${cname(x.c)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${n0(x.lw)} · wrong region ${n0(x.lr)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lt / maxLost}%">${x.lw ? `<span class="pt-sw-wrong" style="flex:${x.lw}"></span>` : ''}${x.lr ? `<span class="pt-sw-right" style="flex:${x.lr}"></span>` : ''}</span></span><span class="pt-w tabular">${n0(x.lt)}</span><span class="pt-share tabular">${Math.round(100 * x.lt / (allLost || 1))}%</span></td>
       <td class="pt-num"><span class="pt-bar" style="--v:${x.s / 50}%"></span><span class="pt-w">${n0(x.s)}</span></td><td class="pt-num">${Math.round(100 * x.good)}%</td>
-      <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : n0(x.region) + ' km'}</td><td class="pt-num"><span class="pt-lost" title="wrong country ${n0(x.lw)} · right country ${n0(x.lr)}"><span class="pt-split" style="width:${100 * x.lt / maxLost}%">${x.lw ? `<span class="pt-sw-wrong" style="flex:${x.lw}"></span>` : ''}${x.lr ? `<span class="pt-sw-right" style="flex:${x.lr}"></span>` : ''}</span></span><span class="pt-w">${n0(x.lt)}</span><span class="pt-share">${Math.round(100 * x.lt / (allLost || 1))}%</span></td></tr>`).join('') +
+      <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : n0(x.region) + ' km'}</td></tr>`).join('') +
       (allCC.length ? '' : '<tr class="pt-emptyrow"><td colspan="7">no rounds in these filters.</td></tr>') +
       (allCC.length > CC_N ? '<tr class="pt-pad"><td colspan="7">&nbsp;</td></tr>'.repeat(CC_N - rows.length) : '');
   }
@@ -1011,49 +1011,6 @@ function app() {
   root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { sortDir = sortBy === th.dataset.s ? -sortDir : 1; sortBy = th.dataset.s; ccPage = 0; draw(); }); // click again to flip
   $('n').onchange = draw;
 
-  // export png: a 1200×675 stats card drawn on a canvas from what's on screen (mode, date range, progress chart).
-  // flags are left out: images from another site would block saving the canvas
-  $('png').onclick = async () => {
-    await document.fonts.ready;
-    const W = 1200, H = 675, c = document.createElement('canvas'); c.width = W * 2; c.height = H * 2;
-    const x = c.getContext('2d'); x.scale(2, 2);
-    const F = (w, px) => `${w} ${px}px "Geist Variable", system-ui, sans-serif`;
-    const txt = (s, X, Y, f, color, align = 'left') => { x.font = f; x.fillStyle = color; x.textAlign = align; x.fillText(s, X, Y); };
-    const card = (X, Y, w, h) => { x.beginPath(); x.roundRect(X + .5, Y + .5, w - 1, h - 1, 12); x.fillStyle = tok('surface') || '#141418'; x.fill(); x.strokeStyle = 'rgba(255,255,255,.09)'; x.lineWidth = 1; x.stroke(); };
-    const fg = tok('fg'), muted = tok('muted'), subtle = tok('subtle'), toneCol = el => el?.classList.contains('pt-pos') ? tok('pos') : el?.classList.contains('pt-neg') ? tok('wrong') : fg;
-    const rng = root.querySelector('[data-range].pt-on')?.textContent, when = rng === 'all' ? 'all time' : `last ${rng}`;
-    x.fillStyle = '#0c0c10'; x.fillRect(0, 0, W, H);
-    // header
-    txt('pinsight', 48, 70, F(600, 26), fg); const pw = x.measureText('pinsight').width;
-    txt(`/ ${D.nick || ''}`, 48 + pw + 10, 70, F(500, 26), muted);
-    txt(`${modeSel} · ${when} · ${$('stat').textContent}`, W - 48, 70, F(400, 15), subtle, 'right');
-    // rating card
-    card(48, 100, 372, 236);
-    txt($('elo-title').textContent, 72, 136, F(500, 15), muted);
-    txt($('elo-now').textContent, 72, 210, F(600, 64), fg);
-    const dEl = $('elo-d').querySelector('span'); txt($('elo-d').textContent.trim(), 72, 246, F(500, 15), toneCol(dEl));
-    [...$('elo-foot').children].forEach((el, i) => { txt(el.children[0].textContent, 72 + i * 112, 290, F(500, 13), subtle); txt(el.children[1].textContent, 72 + i * 112, 316, F(600, 20), toneCol(el.children[1])); });
-    // overview numbers, 3 × 2
-    card(436, 100, 716, 236);
-    [...$('stats').children].forEach((el, i) => {
-      const X = 460 + (i % 3) * 232, Y = 136 + Math.floor(i / 3) * 110, [l, v, sub] = el.children;
-      txt(l.textContent, X, Y, F(500, 13), subtle); txt(v.textContent, X, Y + 38, F(600, 30), fg); txt(sub.textContent, X, Y + 62, F(400, 13), subtle);
-    });
-    // progress chart, as drawn on screen
-    card(48, 352, 1104, 275);
-    txt(`progress · ${root.querySelector('[data-prog].pt-on')?.textContent || ''}`, 72, 388, F(500, 15), muted);
-    const live = Chart.getChart($('prog'));
-    if (live && $('prog').style.visibility !== 'hidden') { // redraw the chart at this size (stretching the on-screen one distorts its text)
-      const cv = Object.assign(document.createElement('canvas'), { width: 1056, height: 205 });
-      const copy = new Chart(cv, { type: live.config.type, data: { labels: live.data.labels && [...live.data.labels], datasets: live.data.datasets.map(d => ({ ...d, data: [...d.data] })) },
-        options: { ...live.config.options, responsive: false, animation: false, devicePixelRatio: 2 } });
-      x.drawImage(cv, 72, 404, 1056, 205); copy.destroy();
-    }
-    else txt('not enough duels in these filters yet.', 600, 500, F(400, 14), subtle, 'center');
-    txt('pinsight · not affiliated with geoguessr', W - 48, H - 20, F(400, 12), subtle, 'right');
-    c.toBlob(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
-      a.download = `pinsight-${modeSel}-${rng === 'all' ? 'all' : rng}-${new Date().toLocaleDateString('sv')}.png`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1e4); });
-  };
   $('export').onclick = () => save(`pinsight-worst-${worst.length}.json`, { name: `${D.nick || 'pinsight'} · worst locations`,
     customCoordinates: worst.map(r => ({ lat: r[LAT], lng: r[LNG], heading: r[HD], pitch: r[PT], zoom: r[ZM], panoId: r[PANO] })) });
   $('backup').onclick = () => { save(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: D.R, E: D.E, U: D.U }); post({ pt: 'backedup' }); };
@@ -1156,7 +1113,6 @@ const HTML = `
       <div class="pt-syncwrap"><button class="pt-chip" id="pt-syncchip" aria-haspopup="dialog" aria-expanded="false"></button>
         <div class="pt-pop" id="pt-syncpop" role="dialog" aria-label="sync" hidden><header class="pt-ch"><h3>sync</h3><span class="pt-meta">optional</span></header><div class="pt-syncbox" id="pt-sync"></div></div></div>
       <button class="pt-chip" id="pt-log"></button>
-      <button class="pt-btn pt-sec" type="button" id="pt-png" title="save the stats you're looking at (mode + date range) as an image">export png</button>
       <button class="pt-btn" type="button" id="pt-import" title="ranked duels from the last 12 months (up to 500) that aren't saved yet">import duels</button>
       <button class="pt-iconbtn" id="pt-close" aria-label="close" title="close (\`)">✕</button>
     </div>
@@ -1233,9 +1189,8 @@ const HTML = `
     </article>
     <div class="pt-grid">
       <article class="pt-card pt-wide">
-        <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">points lost, wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">right country</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
-        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th>
-          <th data-s="lost" class="pt-num" title="5,000 minus your score, summed over every round in the country, and its share of all the points you lost">points lost</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
+        <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">points lost: wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
+        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country, and its share of all the points you lost. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
       </article>
     </div>
   </section>
@@ -1465,8 +1420,10 @@ const CSS = `
 /* points lost: parts sit 2px apart, each 5.8:1+ against the card; wrong = colour, right = neutral grey, so they differ in lightness too (1.7:1, 1.6:1 colorblind), not just hue */
 #pt .pt-split{display:inline-flex;gap:2px;height:8px;vertical-align:middle}#pt .pt-split span{border-radius:2px;min-width:2px}
 #pt .pt-sw-wrong{background:var(--wrong)}#pt .pt-sw-right{background:var(--subtle)}
-#pt .pt-lost{display:inline-block;width:72px;margin-right:8px;text-align:left;vertical-align:middle;line-height:0}
-#pt .pt-share{display:inline-block;min-width:36px;color:var(--subtle)}
+#pt .pt-losttd{width:1%;padding-left:24px!important;padding-right:24px!important}#pt .pt-lostth{padding-left:24px!important}
+#pt .pt-lost{display:inline-flex;width:160px;height:8px;margin-right:12px;border-radius:2px;background:var(--wash);vertical-align:middle}#pt .pt-lost .pt-split{height:8px}
+#pt .pt-losttd .pt-w{min-width:64px;text-align:right}
+#pt .pt-share{display:inline-block;min-width:36px;margin-left:10px;text-align:right;color:var(--subtle)}
 #pt .pt-key i.pt-sw-wrong,#pt .pt-key i.pt-sw-right{width:8px;height:8px;border-radius:2px}
 #pt .pt-info{position:relative}
 #pt .pt-info summary{list-style:none;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--subtle);color:var(--surface);font:700 12px/1 system-ui,sans-serif;cursor:pointer;user-select:none}
