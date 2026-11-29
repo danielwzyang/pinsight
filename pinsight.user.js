@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.10.1
+// @version      1.10.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -866,11 +866,13 @@ function dashboardApp(COLUMNS, showLoadError) {
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst'), mapView = oneOf(prefs.mapView, ['dots', 'density', 'lost'], 'dots');
   let selectedGame = '', selectedRound = null, duelQuery = '';
   const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView, duelResult, duelOpponent, practiceSource, mapView, n: +el('n').value || 50 } });
-  // date ranges, like geoguessr's: today (your midnight), the week (from monday 00:00 utc), the season (monthly, from the 1st, utc)
+  // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
+  // only the labels on duels and rounds (and searching them) are in your own time zone
+  const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
   const utcWeekStart = () => { const now = new Date(); return (Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - (now.getUTCDay() + 6) % 7 * 864e5) / 1e3; };
   const rangeStart = () => {
     const now = new Date();
-    return { today: new Date(now).setHours(0, 0, 0, 0) / 1e3, week: utcWeekStart(), season: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1e3,
+    return { today: utcDayStart(), week: utcWeekStart(), season: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1e3,
       90: Date.now() / 1e3 - 90 * 86400, all: 0 }[range];
   };
   const RANGE_TEXT = { today: ' today', week: ' this week', season: ' this season', 90: ' in the last 90 days', all: '' };
@@ -1021,7 +1023,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('elo-d').innerHTML = last ? `${arrow(lastChange)} last duel`
       : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.'
       : !ratings.length ? 'no duels yet. hit import duels to grab your recent ones.' : `no ranked ${mode} duels${range === 'all' ? ' yet' : RANGE_TEXT[range]}`;
-    const midnight = new Date(Date.now()).setHours(0, 0, 0, 0) / 1e3, today = ratings.filter(rating => rating.mode === mode && rating.time >= midnight);
+    const midnight = utcDayStart(), today = ratings.filter(rating => rating.mode === mode && rating.time >= midnight);
     const ratedToday = today.filter(hasRating), wonToday = today.filter(rating => rating.win).length;
     const todayChange = ratedToday.length ? ratingAfter(ratedToday.at(-1)) - ratingBefore(ratedToday[0]) : null;
     el('elo-today').innerHTML = today.length
@@ -1598,7 +1600,7 @@ const HTML = `
     </div>
     <div class="pt-row">
       <span class="pt-meta tabular" id="pt-stat">loading…</span>
-      <div class="pt-seg"><button data-range="today" title="since your midnight">today</button><button data-range="week" title="since monday 00:00 utc">week</button><button data-range="season" title="since the 1st of the month, utc. geoguessr's ranked seasons are monthly">season</button><button data-range="90">90d</button><button data-range="all">all</button></div>
+      <div class="pt-seg"><button data-range="today" title="since 00:00 utc">today</button><button data-range="week" title="since monday 00:00 utc">week</button><button data-range="season" title="since the 1st of the month, utc. geoguessr's ranked seasons are monthly">season</button><button data-range="90">90d</button><button data-range="all">all</button></div>
     </div>
   </div>
 
