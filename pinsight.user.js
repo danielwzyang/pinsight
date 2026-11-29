@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.15.2
+// @version      1.16.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -987,6 +987,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   const readPalette = () => {
     palette = Object.fromEntries(['blue', 'lav', 'pink', 'peach', 'mint', 'yellow', 'gold'].map(name => [name, token('p-' + name)]));
     palette.fg = token('fg');
+    palette.modes = { moving: palette.peach, nm: palette.mint, nmpz: palette.pink, all: palette.lav };
     ramp = [palette.pink, palette.peach, palette.yellow, palette.mint].map(hex => hex.match(/\w\w/g).map(x => parseInt(x, 16)));
   };
   // on a log scale of how far off you were: score falls exponentially with distance, so a linear score ramp spends most
@@ -1020,6 +1021,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderRatingCard();
     renderKpis();
     renderActivity();
+    renderDay();
     renderMap();
     renderBestWorst();
     renderCountryTable();
@@ -1050,8 +1052,8 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('elo-today').innerHTML = today.length
       ? `today <b>${count(today.length, 'duel')}</b> · ${wonToday}–${today.length - wonToday}${todayChange == null ? '' : ` · <span class="${tone(todayChange)}">${signed(todayChange)}</span>`}`
       : ratings.length ? 'no duels today' : '';
-    el('elo-modes').innerHTML = MODES.map((m, i) =>
-      `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${[palette.peach, palette.mint, palette.pink][i]}" title="show ${m}"><span>${m}</span><b class="tabular">${currentModeRatings[m] != null ? formatInt(currentModeRatings[m]) : '–'}</b></button>`).join('');
+    el('elo-modes').innerHTML = MODES.map(m =>
+      `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${palette.modes[m]}" title="show ${m}"><span>${m}</span><b class="tabular">${currentModeRatings[m] != null ? formatInt(currentModeRatings[m]) : '–'}</b></button>`).join('');
     const weekStart = utcWeekStart(), thisWeek = ratings.filter(rating => inMode(rating) && hasRating(rating) && rating.time >= weekStart); // whatever the range
     const weekChange = thisWeek.length ? ratingAfter(thisWeek.at(-1)) - ratingBefore(thisWeek[0]) : 0;
     el('elo-foot').innerHTML = stat('peak', shown.length ? formatInt(maxOf(shown.map(ratingAfter))) : '–') +
@@ -1085,7 +1087,9 @@ function dashboardApp(COLUMNS, showLoadError) {
   const scoresByDay = {};
   for (const round of rounds) (scoresByDay[Math.floor(round.time / 86400)] ??= []).push(round.score);
   const daysPlayed = Object.keys(scoresByDay).map(Number).sort((a, b) => a - b);
-  let activityDay = null;
+  let activityDay = null, pickedDay = null; // pickedDay: the utc day clicked in the calendar
+  const duelsByDay = {};
+  for (const duel of duels) (duelsByDay[Math.floor(duel.time / 86400)] ??= []).push(duel);
   function renderActivity() {
     const today = Math.floor(Date.now() / 864e5);
     if (today === activityDay) return;
@@ -1097,7 +1101,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     let cells = '', months = '', lastMonth = -1, lastLabel = -9;
     for (let day = start; day <= today; day++) {
       const scores = scoresByDay[day] || [], date = new Date(day * 864e5), column = (day - start) / 7 | 0;
-      cells += `<i class="pt-l${level(scores.length)}${day === today ? ' pt-today' : ''}" title="${WEEKDAY_DATE(date)} · ${scores.length ? `${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}` : 'no games'}"></i>`;
+      cells += `<i class="pt-l${level(scores.length)}${day === today ? ' pt-today' : ''}${day === pickedDay ? ' pt-on' : ''}"${scores.length ? ` data-day="${day}"` : ''} title=""${WEEKDAY_DATE(date)} · ${scores.length ? `${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}` : 'no games'}"></i>`;
       if (date.getUTCDay() === 0 && date.getUTCMonth() !== lastMonth) {
         if (column - lastLabel >= 3) months += `<span style="grid-column:${column + 1}">${MONTH(date).toLowerCase()}</span>`, lastLabel = column;
         lastMonth = date.getUTCMonth();
@@ -1112,6 +1116,35 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('streak').textContent = current;
     el('cal-sum').innerHTML = daysPlayed.length ? `best <b>${best}</b> · <b>${daysPlayed.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
   }
+
+  // one day from the calendar: the record, how the duels split across modes, and each mode's rating change
+  function renderDay() {
+    root.querySelectorAll('#pt-cal .pt-on').forEach(cell => cell.classList.remove('pt-on'));
+    el('cal-day').hidden = pickedDay == null;
+    if (pickedDay == null) return;
+    root.querySelector(`#pt-cal [data-day="${pickedDay}"]`)?.classList.add('pt-on');
+    const dayDuels = duelsByDay[pickedDay] || [], wins = dayDuels.filter(duel => duel.win).length, scores = scoresByDay[pickedDay] || [];
+    const known = firstKnown(dayDuels.flatMap(duel => duel.rounds));
+    const byMode = MODES.map(m => ({ m, list: dayDuels.filter(duel => duel.mode === m) })).filter(x => x.list.length);
+    const modeChange = list => { // the mode's rating from before its first rated duel that day to after its last
+      const rated = list.map(duel => ratingOf[duel.gameId]).filter(r => r?.modeRatingAfter != null && r.modeRatingBefore != null);
+      return rated.length ? { change: rated.at(-1).modeRatingAfter - rated[0].modeRatingBefore, after: rated.at(-1).modeRatingAfter } : null;
+    };
+    el('cal-day').innerHTML = `<header class="pt-ch"><h3>${WEEKDAY_DATE(pickedDay * 864e5).toLowerCase()}</h3><button class="pt-dclear" type="button" data-closeday aria-label="close" title="close">✕</button></header>
+      <div class="pt-duo pt-daystats">${stat('record', dayDuels.length ? `${wins}–${dayDuels.length - wins}` : '–') + stat('win rate', dayDuels.length ? Math.round(100 * wins / dayDuels.length) + '%' : '–')
+        + stat('avg score', scores.length ? formatInt(mean(scores)) : '–') + stat('guessed first', firstShare(known))}</div>
+      ${dayDuels.length ? `<div class="pt-modebar">${byMode.map(({ m, list }) => `<span style="flex:${list.length};background:${palette.modes[m]}" title="${m}: ${count(list.length, 'duel')}"></span>`).join('')}</div>
+      ${byMode.map(({ m, list }) => { const w = list.filter(duel => duel.win).length, r = modeChange(list);
+        return `<div class="pt-dayrow"><span><i class="pt-pin" style="background:${palette.modes[m]}"></i>${m}</span><span class="pt-meta tabular">${count(list.length, 'duel')} · ${w}–${list.length - w}</span>
+          <b class="tabular">${r ? `<span class="${tone(r.change)}">${signed(r.change)}</span><span class="pt-dim"> → ${formatInt(r.after)}</span>` : '<span class="pt-dim">no rating</span>'}</b></div>`; }).join('')}` : emptyBox('no duels saved for this day.')}`;
+  }
+  el('cal').addEventListener('click', event => {
+    const cell = event.target.closest('[data-day]');
+    if (!cell) return;
+    pickedDay = +cell.dataset.day === pickedDay ? null : +cell.dataset.day; // the same day again: closes it
+    renderDay();
+  });
+  el('cal-day').addEventListener('click', event => { if (event.target.closest('[data-closeday]')) { pickedDay = null; renderDay(); } });
 
   // map: every round as a dot colored by how far off you were (a focused duel only changes the map, not the stats).
   // 5ks are gold; a picked duel's dots are bigger and carry their round number
@@ -1231,7 +1264,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (allView && progressView === 'rating') {
       // one point per rated duel (grouped into ≤ 400 buckets). a mode's line has points only at its own duels, and breaks where
       // MODE_GAP or more duels of other modes came in between (no flat line across stretches where it wasn't played)
-      const MODE_COLORS = { moving: palette.peach, nm: palette.mint, nmpz: palette.pink }, MODE_GAP = 5;
+      const MODE_GAP = 5;
       const step = Math.max(1, Math.ceil(allModes.length / 400)), points = [];
       for (let start = 0; start < allModes.length; start += step) {
         const point = { rating: allModes[Math.min(allModes.length, start + step) - 1], at: {} };
@@ -1249,7 +1282,7 @@ function dashboardApp(COLUMNS, showLoadError) {
           if (next != null && !broken(j, next)) for (let x = j + 1; x < next; x++) values[x] = values[j] + (values[next] - values[j]) * (x - j) / (next - j);
         });
         const lone = new Set(own.filter((j, k) => (k === 0 || broken(own[k - 1], j)) && (k === own.length - 1 || broken(j, own[k + 1]))));
-        return { ...line(m, values, MODE_COLORS[m]), borderWidth: 1.5, tension: 0, spanGaps: false, pointRadius: ctx => lone.has(ctx.dataIndex) ? 2.5 : 0 };
+        return { ...line(m, values, palette.modes[m]), borderWidth: 1.5, tension: 0, spanGaps: false, pointRadius: ctx => lone.has(ctx.dataIndex) ? 2.5 : 0 };
       };
       const legend = { display: true, position: 'top', align: 'end', labels: { usePointStyle: true, pointStyle: 'circle', boxWidth: 6, boxHeight: 6, color: token('muted'), font: { size: 11 } } };
       const tooltip = { ...CHART_OPTIONS.plugins.tooltip, filter: item => item.dataset.label === 'overall' || points[item.dataIndex][item.dataset.label] != null, // a mode only at its own duels
@@ -1273,7 +1306,7 @@ function dashboardApp(COLUMNS, showLoadError) {
       const overall = progressView === 'overall', source = overall ? allModes : shown;
       const after = overall ? rating => rating.ratingAfter : ratingAfter, before = overall ? rating => rating.ratingBefore : ratingBefore;
       const points = thin(source.map((rating, i) => ({ rating, y: after(rating), gap: i ? before(rating) - after(source[i - 1]) : 0 })), 400);
-      const color = overall ? palette.lav : { moving: palette.peach, nm: palette.mint, nmpz: palette.pink, all: palette.lav }[mode];
+      const color = palette.modes[overall ? 'all' : mode];
       const tooltip = { ...CHART_OPTIONS.plugins.tooltip, filter: item => item.datasetIndex === 1, // the fill layer has no tooltip
         callbacks: { footer: ([item]) => { const p = item && points[item.dataIndex]; return p?.gap ? `${signed(p.gap)} since the last duel pinsight saw\n(decay, a new season, or a missed duel)` : ''; } } };
       const values = points.map(p => p.y), label = overall || mode === 'all' ? 'overall rating' : `${mode} rating`;
@@ -1807,10 +1840,11 @@ const HTML = `
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span>no ranked duels in these filters.</span></p></div>
       </article>
       <article class="pt-card">
-        <header class="pt-ch"><h3>activity</h3><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak">all modes · utc days</span></header>
+        <header class="pt-ch"><h3>activity</h3><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak">all modes · utc days · click a day</span></header>
         <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-streak">0</div><div class="pt-muted">day streak</div></div>
         <div><div class="pt-calm" id="pt-cal-m"></div><div class="pt-cal" id="pt-cal"></div></div>
         <p class="pt-muted tabular" id="pt-cal-sum"></p>
+        <div class="pt-calday" id="pt-cal-day" hidden></div>
       </article>
     </div>
   </section>
@@ -2046,7 +2080,7 @@ const CSS = `
 #pt button.pt-pill{font-family:inherit;cursor:pointer}#pt button.pt-pill:hover{background:var(--hover)}
 #pt .pt-pill.pt-on{border-color:var(--k);color:var(--fg)}
 #pt .pt-ov{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:12px}
-#pt .pt-ov2{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:12px}
+#pt .pt-ov2{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);align-items:start;gap:12px} /* a picked calendar day grows only its own card */
 #pt .pt-duo{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line)}
 #pt .pt-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:0;padding:4px 0}
 #pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
@@ -2061,7 +2095,12 @@ const CSS = `
 #pt .pt-calm,#pt .pt-cal{max-width:440px}
 #pt .pt-cal{display:grid;grid-template-rows:repeat(7,auto);grid-auto-flow:column;grid-auto-columns:1fr;gap:3px}
 #pt .pt-cal i{display:block;aspect-ratio:1;border-radius:3px;background:var(--wash)}
-#pt .pt-cal i:hover{outline:1px solid var(--fg);outline-offset:1px}
+#pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover,#pt .pt-cal i.pt-on{outline:1px solid var(--fg);outline-offset:1px}
+#pt .pt-calday{display:flex;flex-direction:column;gap:12px;padding-top:14px;border-top:1px solid var(--line)}
+#pt .pt-daystats{grid-template-columns:repeat(4,1fr);margin:0;padding:0;border:0}
+#pt .pt-modebar{display:flex;gap:2px;height:6px;border-radius:3px;overflow:hidden}#pt .pt-modebar span{min-width:4px}
+#pt .pt-dayrow{display:grid;grid-template-columns:72px minmax(0,1fr) auto;align-items:center;gap:12px;font-size:13px}
+#pt .pt-dayrow>span:first-child{display:flex;align-items:center;gap:8px;font-weight:500}#pt .pt-dayrow b{font-weight:600}
 #pt .pt-cal .pt-today{outline:1px solid var(--subtle);outline-offset:1px}
 #pt .pt-l1{background:color-mix(in srgb,var(--p-lav) 22%,transparent)!important}#pt .pt-l2{background:color-mix(in srgb,var(--p-lav) 44%,transparent)!important}#pt .pt-l3{background:color-mix(in srgb,var(--p-lav) 69%,transparent)!important}#pt .pt-l4{background:var(--p-lav)!important}
 #pt #pt-cal-sum b{color:var(--fg);font-weight:600}
