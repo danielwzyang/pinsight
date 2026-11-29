@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.16.0
+// @version      1.16.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1131,12 +1131,12 @@ function dashboardApp(COLUMNS, showLoadError) {
       return rated.length ? { change: rated.at(-1).modeRatingAfter - rated[0].modeRatingBefore, after: rated.at(-1).modeRatingAfter } : null;
     };
     el('cal-day').innerHTML = `<header class="pt-ch"><h3>${WEEKDAY_DATE(pickedDay * 864e5).toLowerCase()}</h3><button class="pt-dclear" type="button" data-closeday aria-label="close" title="close">✕</button></header>
-      <div class="pt-duo pt-daystats">${stat('record', dayDuels.length ? `${wins}–${dayDuels.length - wins}` : '–') + stat('win rate', dayDuels.length ? Math.round(100 * wins / dayDuels.length) + '%' : '–')
+      <div class="pt-daybody"><div class="pt-daystats">${stat('record', dayDuels.length ? `${wins}–${dayDuels.length - wins}` : '–') + stat('win rate', dayDuels.length ? Math.round(100 * wins / dayDuels.length) + '%' : '–')
         + stat('avg score', scores.length ? formatInt(mean(scores)) : '–') + stat('guessed first', firstShare(known))}</div>
-      ${dayDuels.length ? `<div class="pt-modebar">${byMode.map(({ m, list }) => `<span style="flex:${list.length};background:${palette.modes[m]}" title="${m}: ${count(list.length, 'duel')}"></span>`).join('')}</div>
+      <div class="pt-daymodes">${dayDuels.length ? `<div class="pt-modebar">${byMode.map(({ m, list }) => `<span style="flex:${list.length};background:${palette.modes[m]}" title="${m}: ${count(list.length, 'duel')}"></span>`).join('')}</div>
       ${byMode.map(({ m, list }) => { const w = list.filter(duel => duel.win).length, r = modeChange(list);
         return `<div class="pt-dayrow"><span><i class="pt-pin" style="background:${palette.modes[m]}"></i>${m}</span><span class="pt-meta tabular">${count(list.length, 'duel')} · ${w}–${list.length - w}</span>
-          <b class="tabular">${r ? `<span class="${tone(r.change)}">${signed(r.change)}</span><span class="pt-dim"> → ${formatInt(r.after)}</span>` : '<span class="pt-dim">no rating</span>'}</b></div>`; }).join('')}` : emptyBox('no duels saved for this day.')}`;
+          <b class="tabular">${r ? `<span class="${tone(r.change)}">${signed(r.change)}</span><span class="pt-dim"> → ${formatInt(r.after)}</span>` : '<span class="pt-dim">no rating</span>'}</b></div>`; }).join('')}` : emptyBox('no duels saved for this day.')}</div></div>`;
   }
   el('cal').addEventListener('click', event => {
     const cell = event.target.closest('[data-day]');
@@ -1844,8 +1844,8 @@ const HTML = `
         <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-streak">0</div><div class="pt-muted">day streak</div></div>
         <div><div class="pt-calm" id="pt-cal-m"></div><div class="pt-cal" id="pt-cal"></div></div>
         <p class="pt-muted tabular" id="pt-cal-sum"></p>
-        <div class="pt-calday" id="pt-cal-day" hidden></div>
       </article>
+      <article class="pt-card pt-daycard" id="pt-cal-day" hidden></article>
     </div>
   </section>
 
@@ -2080,7 +2080,7 @@ const CSS = `
 #pt button.pt-pill{font-family:inherit;cursor:pointer}#pt button.pt-pill:hover{background:var(--hover)}
 #pt .pt-pill.pt-on{border-color:var(--k);color:var(--fg)}
 #pt .pt-ov{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:12px}
-#pt .pt-ov2{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);align-items:start;gap:12px} /* a picked calendar day grows only its own card */
+#pt .pt-ov2{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:12px}
 #pt .pt-duo{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line)}
 #pt .pt-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:0;padding:4px 0}
 #pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
@@ -2096,8 +2096,10 @@ const CSS = `
 #pt .pt-cal{display:grid;grid-template-rows:repeat(7,auto);grid-auto-flow:column;grid-auto-columns:1fr;gap:3px}
 #pt .pt-cal i{display:block;aspect-ratio:1;border-radius:3px;background:var(--wash)}
 #pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover,#pt .pt-cal i.pt-on{outline:1px solid var(--fg);outline-offset:1px}
-#pt .pt-calday{display:flex;flex-direction:column;gap:12px;padding-top:14px;border-top:1px solid var(--line)}
-#pt .pt-daystats{grid-template-columns:repeat(4,1fr);margin:0;padding:0;border:0}
+#pt .pt-daycard{grid-column:1/-1}
+#pt .pt-daybody{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px 48px;align-items:start}
+#pt .pt-daystats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+#pt .pt-daymodes{display:flex;flex-direction:column;gap:10px}
 #pt .pt-modebar{display:flex;gap:2px;height:6px;border-radius:3px;overflow:hidden}#pt .pt-modebar span{min-width:4px}
 #pt .pt-dayrow{display:grid;grid-template-columns:72px minmax(0,1fr) auto;align-items:center;gap:12px;font-size:13px}
 #pt .pt-dayrow>span:first-child{display:flex;align-items:center;gap:8px;font-weight:500}#pt .pt-dayrow b{font-weight:600}
@@ -2260,8 +2262,8 @@ const CSS = `
 #pt .pt-form{display:flex;flex-direction:column;gap:8px}
 
 @media (max-width:1000px){#pt .pt-ov{grid-template-columns:1fr}#pt .pt-grid.pt-three{grid-template-columns:repeat(2,minmax(0,1fr))}#pt .pt-three>:last-child{grid-column:1/-1}}
-@media (max-width:920px){#pt .pt-ov2,#pt .pt-pinfo{grid-template-columns:1fr}#pt .pt-phead{padding-right:40px}#pt .pt-pactions{margin-right:0;flex-wrap:wrap}}
-@media (max-width:560px){#pt .pt-vs{grid-template-columns:1fr}}
+@media (max-width:920px){#pt .pt-ov2,#pt .pt-pinfo,#pt .pt-daybody{grid-template-columns:1fr}#pt .pt-phead{padding-right:40px}#pt .pt-pactions{margin-right:0;flex-wrap:wrap}}
+@media (max-width:560px){#pt .pt-vs{grid-template-columns:1fr}#pt .pt-daystats{grid-template-columns:1fr 1fr}}
 @media (max-width:760px){#pt .pt-grid,#pt .pt-grid.pt-three,#pt .pt-ov2,#pt .pt-bw{grid-template-columns:1fr}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}
   #pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
   #pt .pt-kpis{grid-template-columns:1fr 1fr}
