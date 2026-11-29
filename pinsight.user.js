@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.10.0
+// @version      1.10.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -974,8 +974,8 @@ function dashboardApp(COLUMNS, showLoadError) {
   };
   // on a log scale of how far off you were: score falls exponentially with distance, so a linear score ramp spends most
   // of its colors on far misses. here every 10× in distance moves the color the same amount:
-  // ≤ 50 km mint, ~180 km yellow, ~700 km peach, ≥ 2,500 km pink
-  const NEAR_KM = 50, FAR_KM = 2500, colorCache = new Map();
+  // ≤ 150 km mint (about a 4,500 on a world map), ~380 km yellow, ~980 km peach, ≥ 2,500 km pink
+  const NEAR_KM = 150, FAR_KM = 2500, colorCache = new Map();
   const rampAt = goodness => { // 0 = bad (pink) … 1 = good (mint), as [r, g, b]
     const t = Math.min(1, Math.max(0, goodness)) * 3, i = Math.min(2, t | 0), f = t - i;
     return ramp[i].map((c, j) => Math.round(c + (ramp[i + 1][j] - c) * f));
@@ -1104,7 +1104,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     const rgb = mapView === 'lost' ? rampAt(.62 * (1 - f)) : mix(rgbOf(palette.blue), rgbOf(palette.lav), f); // lost: yellow → pink
     return [stop, `rgba(${rgb.join(',')},${HEAT_ALPHA[i]})`];
   });
-  const DOTS_LEGEND = '<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span>';
+  const DOTS_LEGEND = '<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span>';
   function applyMapView() {
     const heat = mapView !== 'dots' && !selectedGame;
     const bands = heat && heatBands(), band = 100 / HEAT_STOPS.length;
@@ -1648,7 +1648,7 @@ const HTML = `
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
         <div class="pt-float pt-tl pt-row">
           <div class="pt-seg pt-sm pt-mapseg"><button data-mapview="dots" class="pt-on">dots</button><button data-mapview="density" title="where your rounds are">density</button><button data-mapview="lost" title="where you lose the most points">points lost</button></div>
-          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span></div>
+          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span></div>
         </div>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
