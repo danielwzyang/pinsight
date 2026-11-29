@@ -3,16 +3,20 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 
 ### what you get
 - everything split by mode (moving / nm / nmpz), opening on the mode of your latest duel
+- date ranges like geoguessr's: today, this week (from monday, utc), this season (monthly, from the 1st, utc), 90 days or all. your filters and views are remembered
 - today's duels, record and rating change for the mode
 - your mode rating and overall rating over time on one chart, plus avg score and your win rate over the last 20 duels. rating changes between logged duels (decay, or a duel pinsight missed) are shown dotted and never counted as a loss
 - win rate, avg score, rounds won, 4,500+ rate, points vs your opponent per round, right-country rate
-- every round on a map, colored by how far off you were. click a dot to see where you guessed, or a duel to see all its rounds
-- duel history with hp round by round, filterable by wins / losses and higher / lower rated opponents
+- every round on a map, colored by how far off you were. click a dot to see where you guessed, or a duel to see all its rounds. **← →** step through rounds, **b** bookmarks
+- a heatmap view of the map: where your rounds are, or where you lose the most points
+- duel history with hp round by round, filterable by wins / losses and higher / lower rated opponents, and searchable by map, opponent country or date
 - best and worst countries by right country, region, avg score, 4,500+, rounds won or points vs your opponent
 - points lost per country, split into rounds where you missed the country and rounds where you had it but guessed far off
-- a notice after each duel with your rating change, avg score vs your last 20 duels and your last-20 win rate
+- avg score by guess time, and win rate by how your opponent's rating compares to yours
+- a notice after each duel that it was logged, with your rating change for the mode and overall
 - a 6-month activity calendar and day streak (utc, like geoguessr's)
 - bookmark rounds, and export your worst or your bookmarked rounds as a practice map (one mode per map)
+- download everything as json (loads back in) or as csv (rounds or duels) for spreadsheets
 - a colorblind color option
 
 ### how it works
