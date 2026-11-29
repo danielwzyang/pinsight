@@ -14,7 +14,7 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 - points lost per country, split into rounds where you missed the country and rounds where you had it but guessed far off
 - avg score by guess time, win rate by how your opponent's rating compares to yours, and how rounds go when you guess first vs when they do
 - a notice after each duel that it was logged, with your rating change for the mode and overall
-- a year-long activity calendar and day streak (utc, like geoguessr's). click a day for its record, win rate, avg score, guessed first, and how its duels split across moving / nm / nmpz with each mode's rating change
+- a year-long activity calendar, shaded by games played or by win rate (good days mint, bad days pink) and day streak (utc, like geoguessr's). click a day for its record, win rate, avg score, guessed first, and how its duels split across moving / nm / nmpz with each mode's rating change. clicking a day also filters duel history to it
 - bookmark rounds, and export your worst or your bookmarked rounds as a practice map (one mode per map)
 - download everything as json (loads back in) or as csv (rounds or duels) for spreadsheets
 - a colorblind color option
