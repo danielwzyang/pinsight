@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.6.3
+// @version      1.6.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -205,6 +205,7 @@ function supabase(method, path, body, token, prefer) {
       reject(Object.assign(new Error(message.toLowerCase()), { status: response.status }));
     },
     onerror: () => reject(new Error("couldn't reach the sync server.")),
+    timeout: 30000, ontimeout: () => reject(new Error('the sync server took too long to answer.')),
   }));
 }
 // the session lives in tampermonkey storage (never in the page)
@@ -292,7 +293,8 @@ async function geoguessr_get(url, tries = 0) {
       if (response.status >= 300) return reject(new Error(response.status === 429 ? 'geoguessr is rate-limiting. try again in a few minutes.' : `geoguessr answered ${response.status}`));
       try { resolve(JSON.parse(response.responseText)); } catch (error) { reject(error); }
     },
-    onerror: () => reject(new Error("couldn't reach geoguessr.")) }));
+    onerror: () => reject(new Error("couldn't reach geoguessr.")),
+    timeout: 30000, ontimeout: () => reject(new Error('geoguessr took too long to answer.')) }));
 }
 
 // ---------- importing from the activity feed ----------
@@ -320,7 +322,7 @@ async function import_recent(max_duels = Infinity, on_progress = () => {}, quick
     const logged = new Set(get_saved('E', []).map(row => row[RATING.game_id])), checked = get_saved('done', {}), seen = new Set();
     // duels saved without their rating change (fetched before geoguessr had written it): fetch those again
     const missing_rating = new Set(get_saved('U', []).map(row => row[DUEL.game_id]).filter(id => !logged.has(id)));
-    let found = 0, added = 0, past_cutoff = false, page_token = '';
+    let found = 0, checked_count = 0, added = 0, past_cutoff = false, page_token = '';
     on_progress(0, max_duels);
     const fetch_duels = async ids => {
       const rows = { R: [], E: [], U: [] }, finished = [];
@@ -337,6 +339,7 @@ async function import_recent(max_duels = Infinity, on_progress = () => {}, quick
             finished.push(id);
             if (game) { for (const table of TABLES) rows[table].push(...game[table]); found++; on_progress(Math.min(found, max_duels), max_duels); }
           } catch {} // one broken duel shouldn't stop the rest
+          finally { on_progress(Math.min(found, max_duels), max_duels, undefined, ++checked_count); }
         }
       };
       await Promise.all([worker(), worker()]);
@@ -382,13 +385,13 @@ async function catch_up() {
   const added = await import_recent(500, () => {}, true).catch(() => null);
   if (added) { toast(`logged ${added} duel${added > 1 ? 's' : ''} pinsight had missed`); dashboard_stale = true; refresh_dashboard(); }
 }
-let import_progress = null; // { found, max, page } while an import runs
+let import_progress = null; // { found, max, page, checked } while an import runs
 function show_import_progress() { // one notice that updates in place
   if (!import_progress) return hide_note('imp');
-  const { found, max, page } = import_progress;
+  const { found, max, page, checked } = import_progress;
   const percent = !max ? 0 : max === Infinity ? Math.min(95, Math.round(100 * found / (found + 200))) : Math.round(100 * found / max); // 'everything' has no known end
   const text = !max ? 'finding your duels…' : max === Infinity ? `${found} found` : `${found} of up to ${max}`;
-  show_note('importing ranked duels', text + (page ? ` · activity page ${page}` : ''), { id: 'imp', ms: 0, bar: percent });
+  show_note('importing ranked duels', text + (page ? ` · activity page ${page}` : '') + (checked ? ` · ${checked.toLocaleString()} duels checked` : ''), { id: 'imp', ms: 0, bar: percent });
 }
 const set_import_buttons_disabled = disabled => document.querySelectorAll('#pt-import,#pt-importall').forEach(button => (button.disabled = disabled));
 // the top-bar button: the last 3 months. options: the last year (as far back as the feed goes). first run: the last 100.
@@ -397,8 +400,8 @@ function run_import(button, days = 90, max_duels = Infinity) {
   const label = button?.textContent;
   set_import_buttons_disabled(true);
   import_progress = { found: 0, max: 0 }; show_import_progress();
-  const on_progress = (found, max, page) => {
-    import_progress = { found, max, page: page ?? import_progress?.page };
+  const on_progress = (found, max, page, checked) => {
+    import_progress = { found, max, page: page ?? import_progress?.page, checked: checked ?? import_progress?.checked };
     show_import_progress();
     if (button) button.textContent = `importing ${found}…`;
   };
