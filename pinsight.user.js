@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.2.11
+// @version      1.3.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -25,122 +25,164 @@
 // @connect      supabase.co
 // ==/UserScript==
 
+// two halves:
+// 1. the userscript (this scope): finds your duels, stores them in tampermonkey, syncs them, shows notices.
+// 2. the dashboard app (dashboard_app, at the bottom): runs inside the page, where charts and the map need the real window.
+//    it gets a copy of the data and talks back with window.postMessage.
+
+// ---------- stored rows ----------
+// three tables, each a list of plain arrays: compact in storage, and the format of backups and the cloud copy.
+// storage keys: R = one row per round, E = one row per rating change, U = one row per duel.
+// COLUMNS names every position, so code reads row[ROUND.score] instead of row[6].
+const COLUMNS = {
+  round: ['time', 'map', 'mode', 'kind', 'lat', 'lng', 'score', 'km', 'seconds', 'country', 'pano', 'heading', 'pitch', 'zoom', 'game_id', 'guess_lat', 'guess_lng', 'guess_country'],
+  rating: ['time', 'mode', 'rating_before', 'rating_after', 'mode_rating_before', 'mode_rating_after', 'my_rating', 'their_rating', 'win', 'map', 'game_id'],
+  duel: ['time', 'game_id', 'win', 'mode', 'map', 'start_hp', 'rounds', 'seconds', 'their_rating', 'their_country', 'my_rating'],
+  duel_round: ['my_score', 'their_score', 'my_hp', 'their_hp', 'multiplier'], // duel.rounds holds one of these per round
+};
+const column_indexes = names => Object.fromEntries(names.map((name, i) => [name, i]));
+const ROUND = column_indexes(COLUMNS.round), RATING = column_indexes(COLUMNS.rating), DUEL = column_indexes(COLUMNS.duel);
+const TABLES = ['R', 'E', 'U'];
+const GAME_ID_COLUMN = { R: ROUND.game_id, E: RATING.game_id, U: DUEL.game_id };
+// object → row. trailing missing values are left off (a round's guess country is filled in later)
+const to_row = (names, values) => {
+  const row = names.map(name => values[name]);
+  while (row.length && row.at(-1) === undefined) row.pop();
+  return row;
+};
+
 // ---------- who's playing ----------
-// the logged-in geoguessr account; every stored table is namespaced by it, so shared browsers don't mix players
-let ME = GM_getValue('me', null); // { id, nick }
-const S = k => `${ME.id}:${k}`;
-function whoami(cb) {
+// the logged-in geoguessr account. everything stored is namespaced by its id, so a shared browser never mixes players
+let account = GM_getValue('me', null); // { id, nick }
+const get_saved = (name, fallback) => GM_getValue(`${account.id}:${name}`, fallback);
+const set_saved = (name, value) => GM_setValue(`${account.id}:${name}`, value);
+const delete_saved = name => GM_deleteValue(`${account.id}:${name}`);
+const read_tables = () => ({ R: get_saved('R', []), E: get_saved('E', []), U: get_saved('U', []) });
+
+function load_account(on_done) {
   GM_xmlhttpRequest({ url: 'https://www.geoguessr.com/api/v3/profiles',
-    onload: r => {
+    onload: response => {
       try {
-        const u = JSON.parse(r.responseText).user;
-        if (u?.id) { ME = { id: u.id, nick: u.nick }; GM_setValue('me', ME); }
+        const user = JSON.parse(response.responseText).user;
+        if (user?.id) { account = { id: user.id, nick: user.nick }; GM_setValue('me', account); }
       } catch {}
-      cb?.();
-    }, onerror: () => cb?.() });
+      on_done?.();
+    },
+    onerror: () => on_done?.() });
 }
-const duelUrl = id => `https://game-server.geoguessr.com/api/duels/${id}`;
 
-// ---------- parsing ----------
-// R row: [t, map, mode, kind, lat, lng, score, km, secs, cc, pano, heading, pitch, zoom, gid, guessLat, guessLng, guessCountry]
-// E row: [t, mode, ratingBefore, ratingAfter, modeBefore, modeAfter, myRating, oppRating, win, map, gid]
-// U row (duel rounds): [t, gid, win, mode, map, startHp, [[myScore, oppScore, myHpAfter, oppHpAfter, multiplier], ...], secs, oppRating, oppCC, myRating]
-const ts = s => Date.parse(s.slice(0, 19) + 'Z') / 1e3;
-const mode = o => !o.forbidMoving ? 'moving' : o.forbidRotating ? 'nmpz' : 'nm';
-const r5 = x => Math.round(x * 1e5) / 1e5;
-const pano = p => /^([0-9a-f]{2})+$/i.test(p) ? p.match(/../g).map(h => String.fromCharCode(parseInt(h, 16))).join('') : p;
-const RANKED = { StandardDuels: 'moving', NoMoveDuels: 'nm', NmpzDuels: 'nmpz' };
+// ---------- reading a duel ----------
+const duel_api_url = id => `https://game-server.geoguessr.com/api/duels/${id}`;
+const unix_seconds = iso_time => Date.parse(iso_time.slice(0, 19) + 'Z') / 1e3;
+const movement_mode = movement => !movement.forbidMoving ? 'moving' : movement.forbidRotating ? 'nmpz' : 'nm';
+const round_5 = x => Math.round(x * 1e5) / 1e5;
+const decode_pano_id = id => /^([0-9a-f]{2})+$/i.test(id) ? id.match(/../g).map(hex => String.fromCharCode(parseInt(hex, 16))).join('') : id;
+const RANKED_MODES = { StandardDuels: 'moving', NoMoveDuels: 'nm', NmpzDuels: 'nmpz' };
 
-function parse(j) {
-  // ranked solo duels only: one player per side, rated (team, unranked, private and classic games are ignored)
-  if (j.status !== 'Finished' || !j.options?.isRated || j.options.isTeamDuels || j.teams?.length !== 2 || j.teams.some(t => t.players?.length !== 1)) return null;
-  const mine = j.teams.find(t => t.players.some(p => p.playerId === ME.id));
-  if (!mine) return null; // someone else's replay
-  const o = j.options, m = RANKED[o.competitiveGameMode] || mode(j.movementOptions || o.movementOptions || {}); // the ranked mode is the real answer
-  const name = o.map.name;
-  const me = mine.players.find(p => p.playerId === ME.id);
-  const R = me.guesses.map(x => {
-    const r = j.rounds.find(r => r.roundNumber === x.roundNumber), p = r.panorama;
-    // shortcut: secs includes the ~4 s round countdown; fine for trends
-    return [ts(x.created), name, m, 'duel', r5(p.lat), r5(p.lng), x.score, Math.round(x.distance / 1e3),
-      ts(x.created) - ts(r.startTime), p.countryCode, pano(p.panoId), p.heading, p.pitch, p.zoom, j.gameId, r5(x.lat), r5(x.lng)];
+// a duel from the api → its rows ({ id, R, E, U }), or null when it isn't yours or isn't a ranked solo duel
+// (team, unranked, private and classic games are ignored). E is empty while geoguessr hasn't written the rating change yet.
+function parse_duel(duel) {
+  if (duel.status !== 'Finished' || !duel.options?.isRated || duel.options.isTeamDuels || duel.teams?.length !== 2 || duel.teams.some(team => team.players?.length !== 1)) return null;
+  const my_team = duel.teams.find(team => team.players.some(player => player.playerId === account.id));
+  if (!my_team) return null; // someone else's replay
+  const their_team = duel.teams.find(team => team !== my_team), me = my_team.players[0], them = their_team.players[0];
+  const options = duel.options, map = options.map.name;
+  const mode = RANKED_MODES[options.competitiveGameMode] || movement_mode(duel.movementOptions || options.movementOptions || {}); // the ranked mode is the real answer
+  const rounds = me.guesses.map(guess => {
+    const round = duel.rounds.find(r => r.roundNumber === guess.roundNumber), pano = round.panorama, guessed_at = unix_seconds(guess.created);
+    return to_row(COLUMNS.round, { time: guessed_at, map, mode, kind: 'duel', lat: round_5(pano.lat), lng: round_5(pano.lng), score: guess.score,
+      km: Math.round(guess.distance / 1e3), seconds: guessed_at - unix_seconds(round.startTime), // includes the ~4 s countdown: fine for trends
+      country: pano.countryCode, pano: decode_pano_id(pano.panoId), heading: pano.heading, pitch: pano.pitch, zoom: pano.zoom,
+      game_id: duel.gameId, guess_lat: round_5(guess.lat), guess_lng: round_5(guess.lng) });
   });
-  const pc = me.progressChange || {}, rk = pc.rankedSystemProgress;
-  const E = [];
-  const opp = j.teams.find(t => t !== mine), them = opp.players[0], rr = t => t.roundResults || [];
-  if (rk && rk.ratingAfter != null)
-    E.push([ts(j.rounds[0].startTime), RANKED[rk.gameMode] || m, rk.ratingBefore, rk.ratingAfter,
-      rk.gameModeRatingBefore, rk.gameModeRatingAfter, me.rating, them.rating ?? null,
-      +(j.result?.winningTeamId === mine.id), name, j.gameId]);
-  const U = [[ts(j.rounds[0].startTime), j.gameId, +(j.result?.winningTeamId === mine.id), m, name, o.initialHealth || 6000,
-    rr(mine).map((x, i) => [x.score, rr(opp)[i]?.score ?? 0, x.healthAfter, rr(opp)[i]?.healthAfter ?? 0, x.multiplier ?? 1]),
-    (lastEnd => lastEnd ? lastEnd - ts(j.rounds[0].startTime) : null)(j.rounds.map(r => r.endTime && ts(r.endTime)).filter(Boolean).at(-1)),
-    them.rating ?? null, (them.countryCode || '').toLowerCase() || null, me.rating ?? null]];
-  return { id: j.gameId, R, E, U };
+  const start = unix_seconds(duel.rounds[0].startTime), won = +(duel.result?.winningTeamId === my_team.id);
+  const ranked = (me.progressChange || {}).rankedSystemProgress;
+  const ratings = ranked && ranked.ratingAfter != null ? [to_row(COLUMNS.rating, { time: start, mode: RANKED_MODES[ranked.gameMode] || mode,
+    rating_before: ranked.ratingBefore, rating_after: ranked.ratingAfter, mode_rating_before: ranked.gameModeRatingBefore, mode_rating_after: ranked.gameModeRatingAfter,
+    my_rating: me.rating, their_rating: them.rating ?? null, win: won, map, game_id: duel.gameId })] : [];
+  const results = team => team.roundResults || [], theirs = results(their_team);
+  const last_end = duel.rounds.map(round => round.endTime && unix_seconds(round.endTime)).filter(Boolean).at(-1);
+  const duels = [to_row(COLUMNS.duel, { time: start, game_id: duel.gameId, win: won, mode, map, start_hp: options.initialHealth || 6000,
+    rounds: results(my_team).map((mine, i) => to_row(COLUMNS.duel_round, { my_score: mine.score, their_score: theirs[i]?.score ?? 0,
+      my_hp: mine.healthAfter, their_hp: theirs[i]?.healthAfter ?? 0, multiplier: mine.multiplier ?? 1 })),
+    seconds: last_end ? last_end - start : null, their_rating: them.rating ?? null,
+    their_country: (them.countryCode || '').toLowerCase() || null, my_rating: me.rating ?? null })];
+  return { id: duel.gameId, R: rounds, E: ratings, U: duels };
 }
 
-let GEO; // country polygons from the bundled 1:50m borders, built on first need
-function geoIndex() {
-  if (GEO !== undefined) return GEO;
+// ---------- the country you guessed ----------
+// country outlines from the bundled 1:50m borders, built on first need.
+// null when the resources are missing (another userscript manager): rounds then just don't get a guess country.
+let country_shapes;
+function get_country_shapes() {
+  if (country_shapes !== undefined) return country_shapes;
   try {
-    const topo = JSON.parse(GM_getResourceText('borders')), codes = JSON.parse(GM_getResourceText('isocodes'));
-    const num = Object.fromEntries(codes.map(c => [c[2], c[0].toLowerCase()]));
-    GEO = topojson.feature(topo, topo.objects.countries).features.filter(f => num[f.id] && f.geometry).map(f => {
-      const polys = f.geometry.type === 'Polygon' ? [f.geometry.coordinates] : f.geometry.coordinates;
-      let x0 = 180, y0 = 90, x1 = -180, y1 = -90;
-      for (const p of polys) for (const [x, y] of p[0]) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
-      return { cc: num[f.id], polys, bb: [x0, y0, x1, y1] };
+    const topology = JSON.parse(GM_getResourceText('borders')), iso_codes = JSON.parse(GM_getResourceText('isocodes'));
+    const alpha2 = Object.fromEntries(iso_codes.map(code => [code[2], code[0].toLowerCase()])); // numeric id → 'fr'
+    country_shapes = topojson.feature(topology, topology.objects.countries).features.filter(feature => alpha2[feature.id] && feature.geometry).map(feature => {
+      const polygons = feature.geometry.type === 'Polygon' ? [feature.geometry.coordinates] : feature.geometry.coordinates;
+      let west = 180, south = 90, east = -180, north = -90;
+      for (const polygon of polygons) for (const [lng, lat] of polygon[0]) {
+        west = Math.min(west, lng); south = Math.min(south, lat); east = Math.max(east, lng); north = Math.max(north, lat);
+      }
+      return { code: alpha2[feature.id], polygons, bounds: [west, south, east, north] };
     });
-  } catch { GEO = null; } // resources missing (another userscript manager): rounds just don't get a guess country
-  return GEO;
+  } catch { country_shapes = null; }
+  return country_shapes;
 }
-const inRing = (x, y, ring) => {
-  let c = false;
+const in_ring = (lng, lat, ring) => { // ray casting
+  let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
     const [xi, yi] = ring[i], [xj, yj] = ring[j];
-    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c;
+    if ((yi > lat) !== (yj > lat) && lng < (xj - xi) * (lat - yi) / (yj - yi) + xi) inside = !inside;
   }
-  return c;
+  return inside;
 };
-function countryAt(x, y) {
-  for (const f of geoIndex() || []) if (x >= f.bb[0] && x <= f.bb[2] && y >= f.bb[1] && y <= f.bb[3])
-    for (const p of f.polys) if (inRing(x, y, p[0]) && !p.slice(1).some(h => inRing(x, y, h))) return f.cc;
+function country_at(lng, lat) {
+  for (const { code, polygons, bounds: [west, south, east, north] } of get_country_shapes() || []) {
+    if (lng < west || lng > east || lat < south || lat > north) continue;
+    for (const [outline, ...holes] of polygons) if (in_ring(lng, lat, outline) && !holes.some(hole => in_ring(lng, lat, hole))) return code;
+  }
   return ''; // sea, or a place too small for the 1:50m map
 }
-function tagCountries(rows) { // fills R[17] where it's missing; returns how many rows changed
-  if (!geoIndex()) return 0;
-  let n = 0;
-  for (const r of rows) if (r[17] === undefined && r[15] != null) { r[17] = countryAt(r[16], r[15]); n++; }
-  return n;
-}
-
-const GID = { R: r => r[14], E: e => e[10], U: u => u[1] };
-const num = x => typeof x === 'number' && isFinite(x);
-const VALID = { // shape checks for rows coming from a restore file
-  R: r => Array.isArray(r) && r.length >= 15 && num(r[0]) && num(r[4]) && num(r[5]) && num(r[6]) && typeof r[14] === 'string',
-  E: e => Array.isArray(e) && e.length >= 11 && num(e[0]) && num(e[2]) && num(e[3]) && typeof e[10] === 'string',
-  U: u => Array.isArray(u) && u.length >= 7 && num(u[0]) && typeof u[1] === 'string' && Array.isArray(u[6]),
-};
-function store(g) { // merge by game id, per table (a restore can carry rows another table is missing)
-  let added = 0;
-  for (const k of ['R', 'E', 'U']) {
-    const old = GM_getValue(S(k), []), have = new Set(old.map(GID[k])), add = (Array.isArray(g[k]) ? g[k] : []).filter(x => VALID[k](x) && !have.has(GID[k](x)));
-    if (k === 'R') tagCountries(add);
-    if (add.length) GM_setValue(S(k), old.concat(add));
-    if (k === 'R') added = new Set(add.map(GID.R)).size;
+function tag_guess_countries(rounds) { // fills in each round's guess country where it's missing; returns how many changed
+  if (!get_country_shapes()) return 0;
+  let changed = 0;
+  for (const round of rounds) if (round[ROUND.guess_country] === undefined && round[ROUND.guess_lat] != null) {
+    round[ROUND.guess_country] = country_at(round[ROUND.guess_lng], round[ROUND.guess_lat]);
+    changed++;
   }
-  return added; // new games
+  return changed;
 }
 
-// auto-backup: every 20 new games, overwrite Downloads/pinsight/pinsight-autobackup.json
-function autoBackup(n) {
-  const since = GM_getValue(S('sincebk'), 0) + n;
-  if (since < 20) return GM_setValue(S('sincebk'), since);
-  const data = JSON.stringify({ R: GM_getValue(S('R'), []), E: GM_getValue(S('E'), []), U: GM_getValue(S('U'), []) });
-  const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
+// ---------- saving ----------
+const is_number = x => typeof x === 'number' && isFinite(x);
+const IS_VALID_ROW = { // shape checks for rows from outside (a restore file, the cloud)
+  R: row => Array.isArray(row) && row.length >= 15 && is_number(row[ROUND.time]) && is_number(row[ROUND.lat]) && is_number(row[ROUND.lng]) && is_number(row[ROUND.score]) && typeof row[ROUND.game_id] === 'string',
+  E: row => Array.isArray(row) && row.length >= 11 && is_number(row[RATING.time]) && is_number(row[RATING.rating_before]) && is_number(row[RATING.rating_after]) && typeof row[RATING.game_id] === 'string',
+  U: row => Array.isArray(row) && row.length >= 7 && is_number(row[DUEL.time]) && typeof row[DUEL.game_id] === 'string' && Array.isArray(row[DUEL.rounds]),
+};
+// merges { R, E, U } into storage, by game id and per table (a restore can carry rows another table is missing).
+// returns how many new games it added.
+function save_rows(incoming) {
+  let new_games = 0;
+  for (const table of TABLES) {
+    const saved = get_saved(table, []), game_id = row => row[GAME_ID_COLUMN[table]], known = new Set(saved.map(game_id));
+    const added = (Array.isArray(incoming[table]) ? incoming[table] : []).filter(row => IS_VALID_ROW[table](row) && !known.has(game_id(row)));
+    if (table === 'R') { tag_guess_countries(added); new_games = new Set(added.map(game_id)).size; }
+    if (added.length) set_saved(table, saved.concat(added));
+  }
+  return new_games;
+}
+
+// every 20 new games, overwrite Downloads/pinsight/pinsight-autobackup.json
+function auto_backup(new_games) {
+  const since_backup = get_saved('sincebk', 0) + new_games;
+  if (since_backup < 20) return set_saved('sincebk', since_backup);
+  const url = URL.createObjectURL(new Blob([JSON.stringify(read_tables())], { type: 'application/json' }));
   GM_download({ url, name: 'pinsight/pinsight-autobackup.json', conflictAction: 'overwrite',
-    onload: () => { URL.revokeObjectURL(url); GM_setValue(S('sincebk'), 0); },
-    onerror: () => { URL.revokeObjectURL(url); GM_setValue(S('sincebk'), since); toast("auto-backup failed. check tampermonkey's download settings."); } });
+    onload: () => { URL.revokeObjectURL(url); set_saved('sincebk', 0); },
+    onerror: () => { URL.revokeObjectURL(url); set_saved('sincebk', since_backup); toast("auto-backup failed. check tampermonkey's download settings."); } });
 }
 
 // ---------- cloud sync (optional) ----------
@@ -149,261 +191,298 @@ function autoBackup(n) {
 const SUPABASE_URL = 'https://kjngjwlofptfhitlnmlk.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_VwstwmvqeXc0ZeTCH-8_6g__dWwF4YD';
 
-function sb(method, path, body, token, prefer) {
-  return new Promise((ok, no) => GM_xmlhttpRequest({
+function supabase(method, path, body, token, prefer) {
+  return new Promise((resolve, reject) => GM_xmlhttpRequest({
     method, url: SUPABASE_URL + path, data: body ? JSON.stringify(body) : undefined,
     // publishable keys aren't jwts: they only go in apikey; Authorization carries the signed-in user's token or nothing
     headers: { apikey: SUPABASE_KEY, ...(token ? { Authorization: `Bearer ${token}` } : {}), 'Content-Type': 'application/json', ...(prefer ? { Prefer: prefer } : {}) },
-    onload: r => {
-      let j = null;
-      try { j = r.responseText ? JSON.parse(r.responseText) : null; } catch {}
-      if (r.status < 300) return ok(j);
-      no(Object.assign(new Error((j?.msg || j?.message || j?.error_description || `sync error ${r.status}`).toLowerCase()), { status: r.status }));
+    onload: response => {
+      let json = null;
+      try { json = response.responseText ? JSON.parse(response.responseText) : null; } catch {}
+      if (response.status < 300) return resolve(json);
+      const message = json?.msg || json?.message || json?.error_description || `sync error ${response.status}`;
+      reject(Object.assign(new Error(message.toLowerCase()), { status: response.status }));
     },
-    onerror: () => no(new Error("couldn't reach the sync server.")),
+    onerror: () => reject(new Error("couldn't reach the sync server.")),
   }));
 }
 // the session lives in tampermonkey storage (never in the page)
-const session = () => GM_getValue('sb', null);
-const keepSession = j => GM_setValue('sb', { access: j.access_token, refresh: j.refresh_token,
-  exp: Date.now() / 1e3 + (j.expires_in || 3600) - 60, uid: j.user.id, email: j.user.email });
-async function auth() {
-  const s = session();
-  if (!s || Date.now() / 1e3 < s.exp) return s;
-  try { keepSession(await sb('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: s.refresh })); return session(); }
-  catch (e) { if (e.status === 400 || e.status === 401) GM_setValue('sb', null); throw e; }
+const get_session = () => GM_getValue('sb', null);
+const save_session = auth => GM_setValue('sb', { access: auth.access_token, refresh: auth.refresh_token,
+  exp: Date.now() / 1e3 + (auth.expires_in || 3600) - 60, uid: auth.user.id, email: auth.user.email });
+async function fresh_session() { // refreshes the token when it's about to expire
+  const session = get_session();
+  if (!session || Date.now() / 1e3 < session.exp) return session;
+  try { save_session(await supabase('POST', '/auth/v1/token?grant_type=refresh_token', { refresh_token: session.refresh })); return get_session(); }
+  catch (error) { if (error.status === 400 || error.status === 401) GM_setValue('sb', null); throw error; }
 }
-async function signIn(email, password, create) {
-  if (create) {
-    const j = await sb('POST', '/auth/v1/signup', { email, password });
-    if (!j?.access_token) return 'check your email to confirm the account, then sign in.';
-    keepSession(j);
-  } else keepSession(await sb('POST', '/auth/v1/token?grant_type=password', { email, password }));
+async function sign_in(email, password, create_account) { // returns a message for the user, or ''
+  if (create_account) {
+    const auth = await supabase('POST', '/auth/v1/signup', { email, password });
+    if (!auth?.access_token) return 'check your email to confirm the account, then sign in.';
+    save_session(auth);
+  } else save_session(await supabase('POST', '/auth/v1/token?grant_type=password', { email, password }));
   // first sync on this device: upload everything stored here, download everything from the cloud
-  GM_setValue(S('outbox'), [...new Set(GM_getValue(S('R'), []).map(r => r[14]))]);
-  GM_setValue(S('cursor'), null);
+  set_saved('outbox', [...new Set(get_saved('R', []).map(row => row[ROUND.game_id]))]);
+  set_saved('cursor', null);
   await sync();
   return '';
 }
-const queue = id => { const o = GM_getValue(S('outbox'), []); if (!o.includes(id)) GM_setValue(S('outbox'), [...o, id]); };
-let syncing = null;
+const queue_upload = game_id => { const outbox = get_saved('outbox', []); if (!outbox.includes(game_id)) set_saved('outbox', [...outbox, game_id]); };
+let sync_running = null; // the sync in progress: callers share it instead of starting another
 function sync() {
-  if (!ME || !session()) return Promise.resolve();
-  return syncing ||= (async () => {
-    const s = await auth();
-    if (!s) return;
-    // push: one row per game, upserted, so a retry never duplicates
-    const by = k => GM_getValue(S(k), []).reduce((m, x) => ((m[GID[k](x)] ??= []).push(x), m), {});
-    const t = { R: by('R'), E: by('E'), U: by('U') };
-    for (let out = GM_getValue(S('outbox'), []); out.length; out = out.slice(200)) {
-      const rows = out.slice(0, 200).map(id => ({ owner: s.uid, id, player: ME.id, data: { R: t.R[id] || [], E: t.E[id] || [], U: t.U[id] || [] } }));
-      await sb('POST', '/rest/v1/games?on_conflict=owner,id', rows, s.access, 'resolution=merge-duplicates,return=minimal');
-      GM_setValue(S('outbox'), out.slice(200)); // keep progress if a later batch fails
+  if (!account || !get_session()) return Promise.resolve();
+  return sync_running ||= (async () => {
+    const session = await fresh_session();
+    if (!session) return;
+    // push: one cloud row per game, upserted, so a retry never duplicates
+    let outbox = get_saved('outbox', []);
+    if (outbox.length) {
+      const rows_by_game = {};
+      for (const table of TABLES) {
+        const by_game = rows_by_game[table] = {};
+        for (const row of get_saved(table, [])) (by_game[row[GAME_ID_COLUMN[table]]] ??= []).push(row);
+      }
+      for (; outbox.length; outbox = outbox.slice(200)) {
+        const games = outbox.slice(0, 200).map(id => ({ owner: session.uid, id, player: account.id,
+          data: { R: rows_by_game.R[id] || [], E: rows_by_game.E[id] || [], U: rows_by_game.U[id] || [] } }));
+        await supabase('POST', '/rest/v1/games?on_conflict=owner,id', games, session.access, 'resolution=merge-duplicates,return=minimal');
+        set_saved('outbox', outbox.slice(200)); // keep progress if a later batch fails
+      }
     }
-    // pull: everything newer than the last row we saw; (created_at, id) is the cursor so same-instant rows aren't skipped
+    // pull: everything newer than the last row we saw. (created_at, id) is the cursor, so rows from the same instant aren't skipped
     for (;;) {
-      const c = GM_getValue(S('cursor'), null), q = encodeURIComponent;
-      const after = c ? `&or=(created_at.gt.${q(c[0])},and(created_at.eq.${q(c[0])},id.gt.${q(c[1])}))` : '';
-      const page = await sb('GET', `/rest/v1/games?select=id,data,created_at&player=eq.${q(ME.id)}${after}&order=created_at.asc,id.asc&limit=500`, null, s.access);
-      for (const g of page) store(g.data || {});
-      if (page.length) GM_setValue(S('cursor'), [page.at(-1).created_at, page.at(-1).id]);
+      const cursor = get_saved('cursor', null), q = encodeURIComponent;
+      const after = cursor ? `&or=(created_at.gt.${q(cursor[0])},and(created_at.eq.${q(cursor[0])},id.gt.${q(cursor[1])}))` : '';
+      const page = await supabase('GET', `/rest/v1/games?select=id,data,created_at&player=eq.${q(account.id)}${after}&order=created_at.asc,id.asc&limit=500`, null, session.access);
+      const rows = { R: [], E: [], U: [] }; // one storage write per page, not per game
+      for (const game of page) for (const table of TABLES) if (Array.isArray(game.data?.[table])) rows[table].push(...game.data[table]);
+      save_rows(rows);
+      if (page.length) set_saved('cursor', [page.at(-1).created_at, page.at(-1).id]);
       if (page.length < 500) break;
     }
-    GM_setValue(S('synced'), Date.now());
-  })().catch(e => { GM_setValue(S('syncerr'), e.message); throw e; }).finally(() => { syncing = null; });
+    set_saved('synced', Date.now());
+  })().catch(error => { set_saved('syncerr', error.message); throw error; }).finally(() => { sync_running = null; });
 }
-let soon;
-const syncSoon = (ms = 2000) => { clearTimeout(soon); soon = setTimeout(() => sync().catch(() => {}), ms); };
-async function wipeCloud() {
-  const s = await auth();
-  if (s) await sb('DELETE', `/rest/v1/games?player=eq.${encodeURIComponent(ME.id)}`, null, s.access);
-  GM_setValue(S('cursor'), null);
+let sync_timer;
+const sync_soon = (delay_ms = 2000) => { clearTimeout(sync_timer); sync_timer = setTimeout(() => sync().catch(() => {}), delay_ms); };
+async function delete_cloud_games() {
+  const session = await fresh_session();
+  if (session) await supabase('DELETE', `/rest/v1/games?player=eq.${encodeURIComponent(account.id)}`, null, session.access);
+  set_saved('cursor', null);
 }
 
-// ---------- import recent games ----------
-// the activity feed (what your profile's activities page shows) lists your recent duel ids (parse keeps the ranked solo ones)
-// at most one geoguessr request per second (their terms forbid scripts making multiple requests per second);
-// a 429 waits (retry-after, else 2/4/8/16/32 s) and tries again
-let nextAt = 0, queue0 = Promise.resolve(); // one queue: each request starts ≥ 1 s after the previous one actually started
-const pace = () => queue0 = queue0.then(() => new Promise(r => setTimeout(r, Math.max(0, nextAt - Date.now())))).then(() => { nextAt = Date.now() + 1000; });
-async function gmGet(url, tries = 0) {
-  await pace();
-  return new Promise((ok, no) => GM_xmlhttpRequest({ url,
-    onload: r => {
-      if (r.status === 429 && tries < 5) {
-        const s = +(/retry-after:\s*(\d+)/i.exec(r.responseHeaders || '') || [])[1] || 2 ** (tries + 1);
-        nextAt = Math.max(nextAt, Date.now() + s * 1e3);
-        return ok(gmGet(url, tries + 1));
+// ---------- requests to geoguessr ----------
+// at most one per second (their terms forbid scripts making multiple requests per second).
+// a 429 waits (retry-after, else 2/4/8/16/32 s) and tries again.
+let next_request_at = 0, request_queue = Promise.resolve(); // each request starts ≥ 1 s after the previous one actually started
+const wait_turn = () => request_queue = request_queue
+  .then(() => new Promise(resolve => setTimeout(resolve, Math.max(0, next_request_at - Date.now()))))
+  .then(() => { next_request_at = Date.now() + 1000; });
+async function geoguessr_get(url, tries = 0) {
+  await wait_turn();
+  return new Promise((resolve, reject) => GM_xmlhttpRequest({ url,
+    onload: response => {
+      if (response.status === 429 && tries < 5) {
+        const wait_seconds = +(/retry-after:\s*(\d+)/i.exec(response.responseHeaders || '') || [])[1] || 2 ** (tries + 1);
+        next_request_at = Math.max(next_request_at, Date.now() + wait_seconds * 1e3);
+        return resolve(geoguessr_get(url, tries + 1));
       }
-      if (r.status >= 300) return no(new Error(r.status === 429 ? 'geoguessr is rate-limiting. try again in a few minutes.' : `geoguessr answered ${r.status}`));
-      try { ok(JSON.parse(r.responseText)); } catch (e) { no(e); }
+      if (response.status >= 300) return reject(new Error(response.status === 429 ? 'geoguessr is rate-limiting. try again in a few minutes.' : `geoguessr answered ${response.status}`));
+      try { resolve(JSON.parse(response.responseText)); } catch (error) { reject(error); }
     },
-    onerror: () => no(new Error("couldn't reach geoguessr.")) }));
+    onerror: () => reject(new Error("couldn't reach geoguessr.")) }));
 }
-function feedIds(entry, out) {
-  let p;
-  try { p = typeof entry.payload === 'string' ? JSON.parse(entry.payload) : entry.payload; } catch { return; }
-  const walk = x => { // payloads are an object or a list of { type, payload }, nested once
-    if (!x || typeof x !== 'object') return;
-    if (Array.isArray(x)) return x.forEach(walk);
-    if (typeof x.gameId === 'string' && /duel/i.test(x.gameMode || '') && !/team/i.test(x.gameMode)) out.add(x.gameId);
-    walk(x.payload);
+
+// ---------- importing from the activity feed ----------
+// the feed (what your profile's activities page shows) lists your recent duel ids; parse_duel keeps the ranked solo ones
+function collect_duel_ids(entry, ids) {
+  let payload;
+  try { payload = typeof entry.payload === 'string' ? JSON.parse(entry.payload) : entry.payload; } catch { return; }
+  const visit = node => { // a payload is an object or a list of { type, payload }, nested once
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (typeof node.gameId === 'string' && /duel/i.test(node.gameMode || '') && !/team/i.test(node.gameMode)) ids.add(node.gameId);
+    visit(node.payload);
   };
-  walk(p);
+  visit(payload);
 }
 let importing = false;
-// walks the feed newest → oldest until it has `max` ranked duels or reaches a year back; unranked ones are skipped
-// quick: a catch-up after missed duels (played on another device, or while pinsight was off). it stops at the first
-// feed page with nothing new, instead of walking back a whole year.
-async function importRecent(max = Infinity, step = () => {}, quick = false, days = 90) {
-  if (importing || !ME) return null;
+// walks the feed newest → oldest until it has max_duels ranked duels or reaches `days` back.
+// quick: a catch-up after missed duels (played on another device, or while pinsight was off): it stops at the first
+// feed page with nothing new instead of walking back the whole range. resolves to how many duels it added.
+async function import_recent(max_duels = Infinity, on_progress = () => {}, quick = false, days = 90) {
+  if (importing || !account) return null;
   importing = true;
   try {
     const cutoff = Date.now() - days * 864e5; // the feed only goes back a year anyway
-    const have = new Set(GM_getValue(S('E'), []).map(e => e[10])), done = GM_getValue(S('done'), {}), seen = new Set();
+    const logged = new Set(get_saved('E', []).map(row => row[RATING.game_id])), checked = get_saved('done', {}), seen = new Set();
     // duels saved without their rating change (fetched before geoguessr had written it): fetch those again
-    const half = new Set(GM_getValue(S('U'), []).map(u => u[1]).filter(id => !have.has(id)));
-    let found = 0, added = 0, old = false, token = '';
-    step(0, max);
-    const fetchAll = async todo => {
-      const got = { R: [], E: [], U: [] }, finished = [];
-      let i = 0;
-      const worker = async () => { // gmGet paces every request to ≤ 1 per second
-        while (i < todo.length && found < max) {
-          const id = todo[i++];
+    const missing_rating = new Set(get_saved('U', []).map(row => row[DUEL.game_id]).filter(id => !logged.has(id)));
+    let found = 0, added = 0, past_cutoff = false, page_token = '';
+    on_progress(0, max_duels);
+    const fetch_duels = async ids => {
+      const rows = { R: [], E: [], U: [] }, finished = [];
+      let next = 0;
+      const worker = async () => { // geoguessr_get paces every request to ≤ 1 per second
+        while (next < ids.length && found < max_duels) {
+          const id = ids[next++];
           try {
-            const j = await gmGet(duelUrl(id));
-            if (j.status !== 'Finished') continue;
-            if (j.rounds?.[0] && ts(j.rounds[0].startTime) * 1e3 < cutoff && !half.has(id)) { old = true; continue; }
-            const g = parse(j);
-            if (g && !g.E.length) continue; // ranked but no rating change yet: leave it for next time
+            const duel = await geoguessr_get(duel_api_url(id));
+            if (duel.status !== 'Finished') continue;
+            if (duel.rounds?.[0] && unix_seconds(duel.rounds[0].startTime) * 1e3 < cutoff && !missing_rating.has(id)) { past_cutoff = true; continue; }
+            const game = parse_duel(duel);
+            if (game && !game.E.length) continue; // ranked but no rating change yet: leave it for next time
             finished.push(id);
-            if (g) { for (const k in got) got[k].push(...g[k]); found++; step(Math.min(found, max), max); }
+            if (game) { for (const table of TABLES) rows[table].push(...game[table]); found++; on_progress(Math.min(found, max_duels), max_duels); }
           } catch {} // one broken duel shouldn't stop the rest
         }
       };
-      await Promise.all([1, 2].map(worker));
-      added += store(got); // one write per batch, so a closed tab keeps what's done
-      const d = GM_getValue(S('done'), {}); for (const id of finished) d[id] = done[id] = 1; GM_setValue(S('done'), d);
-      if (session()) new Set(got.R.map(r => r[14])).forEach(queue);
+      await Promise.all([worker(), worker()]);
+      added += save_rows(rows); // one write per batch, so a closed tab keeps what's done
+      const done = get_saved('done', {});
+      for (const id of finished) done[id] = checked[id] = 1;
+      set_saved('done', done);
+      if (get_session()) new Set(rows.R.map(row => row[ROUND.game_id])).forEach(queue_upload);
     };
-    for (let page = 0; page < (quick ? 10 : 1000) && !old && found < max; page++) {
-      const f = await gmGet(`https://www.geoguessr.com/api/v4/feed/private${token ? `?paginationToken=${encodeURIComponent(token)}` : ''}`);
+    for (let page = 0; page < (quick ? 10 : 1000) && !past_cutoff && found < max_duels; page++) {
+      const feed = await geoguessr_get(`https://www.geoguessr.com/api/v4/feed/private${page_token ? `?paginationToken=${encodeURIComponent(page_token)}` : ''}`);
       const ids = new Set();
-      for (const e of f.entries || []) {
-        if (Date.parse(e.time || '') < cutoff) { old = true; break; } // feed is newest first
-        feedIds(e, ids);
+      for (const entry of feed.entries || []) {
+        if (Date.parse(entry.time || '') < cutoff) { past_cutoff = true; break; } // the feed is newest first
+        collect_duel_ids(entry, ids);
       }
-      const todo = [];
+      const to_fetch = [];
       for (const id of ids) {
         if (seen.has(id)) continue;
         seen.add(id);
-        if (have.has(id)) found++; // already logged: counts, no refetch
-        else if (!done[id] || half.has(id)) todo.push(id); // done and not half-saved = not a ranked duel, skip
+        if (logged.has(id)) found++; // already logged: counts, no refetch
+        else if (!checked[id] || missing_rating.has(id)) to_fetch.push(id); // checked and not half-saved = not a ranked duel: skip
       }
-      await fetchAll(todo);
-      step(Math.min(found, max), max, page + 1);
-      if (quick && ids.size && !todo.length) break; // caught up
+      await fetch_duels(to_fetch);
+      on_progress(Math.min(found, max_duels), max_duels, page + 1);
+      if (quick && ids.size && !to_fetch.length) break; // caught up
       // end of the feed: no next page, an empty page, or the same page again (geoguessr does that instead of stopping)
-      if (!f.entries?.length || !f.paginationToken || f.paginationToken === token) break;
-      token = f.paginationToken;
+      if (!feed.entries?.length || !feed.paginationToken || feed.paginationToken === page_token) break;
+      page_token = feed.paginationToken;
     }
-    await fetchAll([...half].filter(id => !seen.has(id))); // half-saved duels older than the feed reaches
-    if (!quick) GM_setValue(S('imported500'), Date.now());
-    if (added && session()) syncSoon(0);
+    await fetch_duels([...missing_rating].filter(id => !seen.has(id))); // half-saved duels older than the feed reaches
+    if (!quick) set_saved('imported500', Date.now());
+    if (added && get_session()) sync_soon(0);
     return added;
   } finally { importing = false; }
 }
-// first run: import the last 100 ranked duels. after that: at most once an hour, silently; says something only when it found duels
-async function catchUp() {
-  if (importing || !ME || !on() || playing()) return;
-  if (!GM_getValue(S('imported500'), 0)) return runImport(null, 90, 100);
-  if (!GM_getValue(S('E'), []).length || Date.now() - GM_getValue(S('caught'), 0) < 3600e3) return;
-  GM_setValue(S('caught'), Date.now());
-  const n = await importRecent(500, () => {}, true).catch(() => null);
-  if (n) { toast(`logged ${n} duel${n > 1 ? 's' : ''} pinsight had missed`); stale = true; shown() ? open() : prewarm(); }
+// first run: imports the last 100 ranked duels. after that: at most once an hour, silently; says something only when it found duels
+async function catch_up() {
+  if (importing || !account || !logging_on() || in_game()) return;
+  if (!get_saved('imported500', 0)) return run_import(null, 90, 100);
+  if (!get_saved('E', []).length || Date.now() - get_saved('caught', 0) < 3600e3) return;
+  set_saved('caught', Date.now());
+  const added = await import_recent(500, () => {}, true).catch(() => null);
+  if (added) { toast(`logged ${added} duel${added > 1 ? 's' : ''} pinsight had missed`); dashboard_stale = true; refresh_dashboard(); }
 }
-let progress = null; // { i, n } while an import runs
-function showProgress() { // one notice that updates in place
-  if (!progress) return unnote('imp');
-  const { i, n, p } = progress;
-  const pct = !n ? 0 : n === Infinity ? Math.min(95, Math.round(100 * i / (i + 200))) : Math.round(100 * i / n); // 'everything' has no known end
-  note('importing ranked duels', (!n ? 'finding your duels…' : n === Infinity ? `${i} found` : `${i} of up to ${n}`) + (p ? ` · activity page ${p}` : ''), { id: 'imp', ms: 0, bar: pct });
+let import_progress = null; // { found, max, page } while an import runs
+function show_import_progress() { // one notice that updates in place
+  if (!import_progress) return hide_note('imp');
+  const { found, max, page } = import_progress;
+  const percent = !max ? 0 : max === Infinity ? Math.min(95, Math.round(100 * found / (found + 200))) : Math.round(100 * found / max); // 'everything' has no known end
+  const text = !max ? 'finding your duels…' : max === Infinity ? `${found} found` : `${found} of up to ${max}`;
+  show_note('importing ranked duels', text + (page ? ` · activity page ${page}` : ''), { id: 'imp', ms: 0, bar: percent });
 }
-// the top-bar button: last 3 months. options: the last year (as far back as the feed goes). first run: the last 100.
-function runImport(btn, days = 90, max = Infinity) {
+const set_import_buttons_disabled = disabled => document.querySelectorAll('#pt-import,#pt-importall').forEach(button => (button.disabled = disabled));
+// the top-bar button: the last 3 months. options: the last year (as far back as the feed goes). first run: the last 100.
+function run_import(button, days = 90, max_duels = Infinity) {
   if (importing) return;
-  const label = btn?.textContent;
-  document.querySelectorAll('#pt-import,#pt-importall').forEach(b => (b.disabled = true));
-  progress = { i: 0, n: 0 }; showProgress();
-  importRecent(max, (i, n, p) => { progress = { i, n, p: p ?? progress?.p }; showProgress(); if (btn) btn.textContent = `importing ${i}…`; }, false, days)
-    .then(n => { if (n != null) toast(n ? `imported ${n} ranked duel${n > 1 ? 's' : ''}` : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`); stale = true; shown() ? open() : prewarm(); },
-          e => toast(`import stopped: ${e.message}`))
-    .finally(() => { progress = null; showProgress(); document.querySelectorAll('#pt-import,#pt-importall').forEach(b => (b.disabled = false)); if (btn?.isConnected) btn.textContent = label; });
+  const label = button?.textContent;
+  set_import_buttons_disabled(true);
+  import_progress = { found: 0, max: 0 }; show_import_progress();
+  const on_progress = (found, max, page) => {
+    import_progress = { found, max, page: page ?? import_progress?.page };
+    show_import_progress();
+    if (button) button.textContent = `importing ${found}…`;
+  };
+  import_recent(max_duels, on_progress, false, days)
+    .then(added => {
+      if (added != null) toast(added ? `imported ${added} ranked duel${added > 1 ? 's' : ''}` : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`);
+      dashboard_stale = true; refresh_dashboard();
+    }, error => toast(`import stopped: ${error.message}`))
+    .finally(() => {
+      import_progress = null; show_import_progress();
+      set_import_buttons_disabled(false);
+      if (button?.isConnected) button.textContent = label;
+    });
 }
 
-// ---------- logger ----------
-const on = () => GM_getValue('on', true);
+// ---------- logging duels as you play ----------
+const logging_on = () => GM_getValue('on', true);
+const colorblind = () => GM_getValue('cb', false);
 
-function scan() {
-  const pend = GM_getValue(S('pend'), {}), done = GM_getValue(S('done'), {});
-  const add = id => done[id] || pend[id] || (pend[id] = Date.now());
-  const p = location.pathname.match(/^\/duels\/([\w-]+)/); // team duels live under /team-duels/
-  if (p) add(p[1]);
-  for (const e of unsafeWindow.performance.getEntriesByType('resource')) { // duel pages also fetch the duel by id
-    const m = e.name.match(/\/api\/duels\/([\w-]+)/);
-    if (m) add(m[1]);
+// duels seen on this page and not checked yet. 'done' = checked (saved, or not a ranked solo duel); 'pend' = seen, waiting to finish
+function pending_duel_ids() {
+  const pending = get_saved('pend', {}), checked = get_saved('done', {});
+  const remember = id => checked[id] || pending[id] || (pending[id] = Date.now());
+  const duel_page = location.pathname.match(/^\/duels\/([\w-]+)/); // team duels live under /team-duels/
+  if (duel_page) remember(duel_page[1]);
+  for (const entry of unsafeWindow.performance.getEntriesByType('resource')) { // duel pages also fetch the duel by id
+    const match = entry.name.match(/\/api\/duels\/([\w-]+)/);
+    if (match) remember(match[1]);
   }
-  unsafeWindow.performance.clearResourceTimings(); // buffer caps at 250 entries in long sessions
-  for (const [id, t] of Object.entries(pend)) if (Date.now() - (t[1] ?? t) > 6 * 3600e3) delete pend[id]; // abandoned (t[1]: older format)
-  GM_setValue(S('pend'), pend);
-  return Object.keys(pend);
+  unsafeWindow.performance.clearResourceTimings(); // the buffer caps at 250 entries in long sessions
+  for (const [id, first_seen] of Object.entries(pending)) if (Date.now() - (first_seen[1] ?? first_seen) > 6 * 3600e3) delete pending[id]; // abandoned ([1]: older format)
+  set_saved('pend', pending);
+  return Object.keys(pending);
 }
-
-function finish(id) {
-  const d = GM_getValue(S('done'), {}), p = GM_getValue(S('pend'), {});
-  d[id] = 1; delete p[id];
-  GM_setValue(S('done'), d); GM_setValue(S('pend'), p);
+function mark_checked(id) {
+  const checked = get_saved('done', {}), pending = get_saved('pend', {});
+  checked[id] = 1; delete pending[id];
+  set_saved('done', checked); set_saved('pend', pending);
 }
-
-const inflight = new Set(); // quick url changes must not fetch (and toast) the same duel twice
-function check() {
-  if (!on()) return;
-  if (!ME) return whoami(() => ME && check());
-  for (const id of scan()) {
-    if (inflight.has(id)) continue;
-    inflight.add(id);
-    gmGet(duelUrl(id)).then(j => {
-      if (j.status !== 'Finished') return; // still in progress
-      const g = parse(j);
-      if (g && !g.E.length) return; // rating change not written yet: picked up again on the next page change
-      finish(id);
-      const added = g && store(g);
+const in_flight = new Set(); // quick url changes must not fetch (and announce) the same duel twice
+function check_pending_duels() {
+  if (!logging_on()) return;
+  if (!account) return load_account(() => account && check_pending_duels());
+  for (const id of pending_duel_ids()) {
+    if (in_flight.has(id)) continue;
+    in_flight.add(id);
+    geoguessr_get(duel_api_url(id)).then(duel => {
+      if (duel.status !== 'Finished') return; // still in progress
+      const game = parse_duel(duel);
+      if (game && !game.E.length) return; // rating change not written yet: picked up again on the next page change
+      mark_checked(id);
+      const added = game && save_rows(game);
       if (!added) return; // not ranked solo, or another tab got it first
-      autoBackup(added);
-      if (session()) { queue(g.id); syncSoon(); }
-      duelNote(g);
-    }).catch(() => {}).finally(() => inflight.delete(id));
+      auto_backup(added);
+      if (get_session()) { queue_upload(game.id); sync_soon(); }
+      show_duel_result(game);
+    }).catch(() => {}).finally(() => in_flight.delete(id));
   }
 }
 
 // after a duel: the result, and how it moved this mode's numbers (rating, avg score vs your last 20, last-20 win rate)
-function duelNote(g) {
-  const e = g.E[0], m = e[1], [b, a] = e[5] != null ? [e[4], e[5]] : [e[2], e[3]], d = a - b;
-  const E = GM_getValue(S('E'), []).filter(x => x[1] === m).sort((x, y) => x[0] - y[0]), i = E.findIndex(x => x[10] === g.id);
-  const prev = i < 0 ? [] : E.slice(Math.max(0, i - 20), i), next = i < 0 ? [] : E.slice(Math.max(0, i - 19), i + 1);
-  const wr = a => Math.round(100 * a.filter(x => x[8]).length / a.length) + '%';
-  const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
-  const ids = new Set(prev.map(x => x[10])), usual = GM_getValue(S('R'), []).filter(r => ids.has(r[14])).map(r => r[6]);
-  const sc = mean(g.R.map(r => r[6])), dv = Math.round(sc - mean(usual)), sg = x => (x > 0 ? '+' : x < 0 ? '−' : '±') + Math.abs(x).toLocaleString();
-  const cls = x => x > 0 ? 'pos' : x < 0 ? 'neg' : '';
-  note(`<span><span class="${e[8] ? 'pos' : 'neg'}">${e[8] ? 'win' : 'loss'}</span> · ${escH(m)}</span><span class="tab"><span class="${cls(d)}">${sg(d)}</span> → ${a.toLocaleString()}</span>`,
-    [g.R.length && `avg ${Math.round(sc).toLocaleString()}${usual.length ? ` <span class="${cls(dv)}">${sg(dv)}</span> vs your last ${prev.length}` : ''}`,
-     prev.length >= 5 && `last-${next.length} win rate ${wr(prev)} → ${wr(next)}`].filter(Boolean).join(' · '), { ms: 9000 });
+function show_duel_result(game) {
+  const rating = game.E[0], mode = rating[RATING.mode];
+  const [before, after] = rating[RATING.mode_rating_after] != null
+    ? [rating[RATING.mode_rating_before], rating[RATING.mode_rating_after]] : [rating[RATING.rating_before], rating[RATING.rating_after]];
+  const change = after - before;
+  const history = get_saved('E', []).filter(row => row[RATING.mode] === mode).sort((a, b) => a[RATING.time] - b[RATING.time]);
+  const index = history.findIndex(row => row[RATING.game_id] === game.id);
+  const previous = index < 0 ? [] : history.slice(Math.max(0, index - 20), index), latest = index < 0 ? [] : history.slice(Math.max(0, index - 19), index + 1);
+  const win_rate = rows => Math.round(100 * rows.filter(row => row[RATING.win]).length / rows.length) + '%';
+  const mean = values => values.reduce((sum, x) => sum + x, 0) / values.length;
+  const previous_ids = new Set(previous.map(row => row[RATING.game_id]));
+  const usual = get_saved('R', []).filter(row => previous_ids.has(row[ROUND.game_id])).map(row => row[ROUND.score]);
+  const avg_score = mean(game.R.map(row => row[ROUND.score])), vs_usual = Math.round(avg_score - mean(usual));
+  const signed = x => (x > 0 ? '+' : x < 0 ? '−' : '±') + Math.abs(x).toLocaleString();
+  const tone = x => x > 0 ? 'pos' : x < 0 ? 'neg' : '';
+  const won = rating[RATING.win];
+  show_note(`<span><span class="${won ? 'pos' : 'neg'}">${won ? 'win' : 'loss'}</span> · ${escape_html(mode)}</span><span class="tab"><span class="${tone(change)}">${signed(change)}</span> → ${after.toLocaleString()}</span>`,
+    [game.R.length && `avg ${Math.round(avg_score).toLocaleString()}${usual.length ? ` <span class="${tone(vs_usual)}">${signed(vs_usual)}</span> vs your last ${previous.length}` : ''}`,
+     previous.length >= 5 && `last-${latest.length} win rate ${win_rate(previous)} → ${win_rate(latest)}`].filter(Boolean).join(' · '), { ms: 9000 });
 }
 
 // ---------- notices ----------
-// one stack in the top-left corner (out of the way of the game and its result screen; bottom-left while pinsight is open), styled like the dashboard. pointer-events:none, so a notice never takes a click from the game.
+// one stack in the top-left corner, out of the way of the game and its result screen (bottom-left while pinsight is open),
+// styled like the dashboard. pointer-events:none, so a notice never takes a click from the game.
 const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;top:16px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;
   pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
 #pt-notes .n{width:320px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);box-shadow:0 8px 24px -12px rgb(0 0 0/.6)}
@@ -411,103 +490,110 @@ const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;top:16px;z-inde
 #pt-notes .m{margin-top:2px;font-size:12px;color:#8e909a}
 #pt-notes .t{margin-top:10px;height:2px;border-radius:1px;background:rgb(255 255 255/.1);overflow:hidden}#pt-notes .t i{display:block;height:100%;background:#c4b2ff}
 #pt-notes .pos{color:#97e3c2}#pt-notes .neg{color:#f7a8c4}#pt-notes.in{top:auto;bottom:16px}#pt-notes.cb .pos{color:#6cb6ff}#pt-notes.cb .neg{color:#ffa35c}#pt-notes .tab{font-variant-numeric:tabular-nums}`;
-function note(head, meta = '', o = {}) { // head/meta are html: escape anything that isn't ours
-  let s = document.getElementById('pt-notes');
-  if (!s) {
+function show_note(head, meta = '', options = {}) { // head and meta are html: escape anything that isn't ours
+  let stack = document.getElementById('pt-notes');
+  if (!stack) {
     document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-notes-css', textContent: NOTE_CSS }));
-    document.documentElement.append(s = Object.assign(document.createElement('div'), { id: 'pt-notes' }));
+    document.documentElement.append(stack = Object.assign(document.createElement('div'), { id: 'pt-notes' }));
   }
-  s.classList.toggle('cb', GM_getValue('cb', false));
-  s.classList.toggle('in', shown()); // pinsight open: bottom-left, so its own top bar stays clear
-  let n = o.id && s.querySelector(`[data-id="${o.id}"]`);
-  if (!n) { n = document.createElement('div'); n.className = 'n'; if (o.id) n.dataset.id = o.id; s.append(n); }
-  n.innerHTML = `<div class="h">${head}</div>${meta ? `<div class="m">${meta}</div>` : ''}${o.bar != null ? `<div class="t"><i style="width:${o.bar}%"></i></div>` : ''}`;
-  clearTimeout(n.dataset.t);
-  if (o.ms !== 0) n.dataset.t = setTimeout(() => n.remove(), o.ms || 4000);
+  stack.classList.toggle('cb', colorblind());
+  stack.classList.toggle('in', dashboard_open()); // pinsight open: bottom-left, so its own top bar stays clear
+  let card = options.id && stack.querySelector(`[data-id="${options.id}"]`);
+  if (!card) { card = document.createElement('div'); card.className = 'n'; if (options.id) card.dataset.id = options.id; stack.append(card); }
+  card.innerHTML = `<div class="h">${head}</div>${meta ? `<div class="m">${meta}</div>` : ''}${options.bar != null ? `<div class="t"><i style="width:${options.bar}%"></i></div>` : ''}`;
+  clearTimeout(card.dataset.t);
+  if (options.ms !== 0) card.dataset.t = setTimeout(() => card.remove(), options.ms || 4000); // ms: 0 = stays until hidden
 }
-const unnote = id => document.querySelector(`#pt-notes [data-id="${id}"]`)?.remove();
-const toast = msg => note(escH(msg));
+const hide_note = id => document.querySelector(`#pt-notes [data-id="${id}"]`)?.remove();
+const toast = text => show_note(escape_html(text));
 
-// ---------- dashboard ----------
-// the dashboard is built once and then only shown/hidden: reopening is instant. it's rebuilt only when the data
-// changed, and that rebuild happens in the background while it's hidden, so the next open is instant too.
-const dash = () => document.getElementById('pt');
-const shown = () => !!dash() && !dash().classList.contains('pt-away');
-let stale = true; // stored data changed since the dashboard was built
-function destroy() { // tell the page-side app to free charts + park the map, then drop the dom
-  dash()?.dispatchEvent(new CustomEvent('pt-close'));
-  dash()?.remove();
+// ---------- the dashboard's lifecycle ----------
+// built once, then only shown and hidden, so reopening is instant. it's rebuilt only when the data changed,
+// and that rebuild happens in the background while it's hidden, so the next open is instant too.
+const dashboard = () => document.getElementById('pt');
+const dashboard_open = () => !!dashboard() && !dashboard().classList.contains('pt-away');
+let dashboard_stale = true; // stored data changed since the dashboard was built
+function destroy_dashboard() { // tells the page-side app to free its charts and park the map, then drops the dom
+  dashboard()?.dispatchEvent(new CustomEvent('pt-close'));
+  dashboard()?.remove();
 }
-const close = () => { // also folds the sync panel, which drops the sign-in form (see syncUI)
-  const p = document.getElementById('pt-syncpop');
-  if (p && !p.hidden) { p.hidden = true; syncUI(); }
-  dash()?.classList.add('pt-away');
+function close_dashboard() { // also folds the sync panel, which drops the sign-in form (see render_sync_panel)
+  const popup = document.getElementById('pt-syncpop');
+  if (popup && !popup.hidden) { popup.hidden = true; render_sync_panel(); }
+  dashboard()?.classList.add('pt-away');
   document.getElementById('pt-notes')?.classList.remove('in');
-};
-function open() {
-  if (!ME) return whoami(() => ME ? open() : toast('sign in to geoguessr first.'));
-  if (stale || !dash()) build();
-  dash().classList.remove('pt-away');
-  document.getElementById('pt-notes')?.classList.add('in');
-  syncUI();
-  if (session()) sync().catch(() => {}).finally(syncUI);
 }
-function build(away = false) {
-  destroy();
-  stale = false;
+function open_dashboard() {
+  if (!account) return load_account(() => account ? open_dashboard() : toast('sign in to geoguessr first.'));
+  if (dashboard_stale || !dashboard()) build_dashboard();
+  dashboard().classList.remove('pt-away');
+  document.getElementById('pt-notes')?.classList.add('in');
+  render_sync_panel();
+  if (get_session()) sync().catch(() => {}).finally(render_sync_panel);
+}
+const refresh_dashboard = () => dashboard_open() ? open_dashboard() : prebuild_dashboard();
+function build_dashboard(hidden = false) {
+  destroy_dashboard();
+  dashboard_stale = false;
   const root = document.createElement('div');
   root.id = 'pt';
-  root.className = (away ? 'pt-away pt-loading' : 'pt-loading') + (GM_getValue('cb', false) ? ' pt-cb' : '');
+  root.className = (hidden ? 'pt-away pt-loading' : 'pt-loading') + (colorblind() ? ' pt-cb' : '');
+  const data = { ...read_tables(), hotkey: hotkey(), logging_on: logging_on(), colorblind: colorblind(), nick: account.nick };
   root.innerHTML = `<style>${CSS}</style>${HTML}
-    <script type="application/json" id="pt-data">${JSON.stringify({ R: GM_getValue(S('R'), []), E: GM_getValue(S('E'), []), U: GM_getValue(S('U'), []), hotkey: hotkey(), on: on(), cb: GM_getValue('cb', false), nick: ME.nick }).replace(/</g, '\\u003c')}</script>`;
+    <script type="application/json" id="pt-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
   document.body.append(root);
-  requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) boot(root); })); // paint the loading state before the heavy part
+  requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) start_dashboard_app(root); })); // paint the loading state before the heavy part
   for (const [id, days] of [['pt-import', 90], ['pt-importall', 365]]) {
-    const b = document.getElementById(id);
-    b.onclick = () => runImport(b, days);
-    b.disabled = importing;
+    const button = document.getElementById(id);
+    button.onclick = () => run_import(button, days);
+    button.disabled = importing;
   }
-  syncUI();
+  render_sync_panel();
 }
-function boot(root) {
+function start_dashboard_app(root) {
   // chart.js + maplibre go into the page once, straight from tampermonkey's cache (the app falls back to the cdn)
-  for (const [id, tag, res] of [['pt-lib-chart', 'script', 'chartjs'], ['pt-lib-map', 'script', 'maplibre'], ['pt-lib-mapcss', 'style', 'maplibrecss']]) {
+  for (const [id, tag, resource] of [['pt-lib-chart', 'script', 'chartjs'], ['pt-lib-map', 'script', 'maplibre'], ['pt-lib-mapcss', 'style', 'maplibrecss']]) {
     if (document.getElementById(id)) continue;
-    const text = (() => { try { return GM_getResourceText(res); } catch { return null; } })();
+    const text = (() => { try { return GM_getResourceText(resource); } catch { return null; } })();
     if (text) document.head.append(Object.assign(document.createElement(tag), { id, textContent: text }));
   }
-  const s = document.createElement('script'); // page context: maps/charts need the real window
-  s.textContent = `(${app})()`;
-  root.append(s);
+  const script = document.createElement('script'); // page context: maps and charts need the real window
+  script.textContent = `(${dashboard_app})(${JSON.stringify(COLUMNS)})`;
+  root.append(script);
 }
 // build ahead of time when the browser is idle, but never during a game (geoguessr needs the cpu there)
-const playing = () => /^\/(duels|team-duels|game|challenge|battle-royale|live-challenge|bullseye|party|competitive)/.test(location.pathname);
-function prewarm() {
-  if (!ME || (dash() && !stale) || shown() || playing()) return;
-  (window.requestIdleCallback || setTimeout)(() => { if (!shown() && !playing() && (stale || !dash())) build(true); }, { timeout: 4000 });
+const in_game = () => /^\/(duels|team-duels|game|challenge|battle-royale|live-challenge|bullseye|party|competitive)/.test(location.pathname);
+function prebuild_dashboard() {
+  if (!account || (dashboard() && !dashboard_stale) || dashboard_open() || in_game()) return;
+  (window.requestIdleCallback || setTimeout)(() => { if (!dashboard_open() && !in_game() && (dashboard_stale || !dashboard())) build_dashboard(true); }, { timeout: 4000 });
 }
 
-// sync card + header chip are drawn from here (the userscript side), so passwords and tokens never pass through the page
-const ago = t => { const m = Math.round((Date.now() - t) / 6e4); return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`; };
-const escH = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-function syncUI(msg = '') {
+// ---------- sync panel ----------
+// the sync panel and header chip are drawn from here (the userscript side), so passwords and tokens never pass through the page
+const time_ago = t => {
+  const minutes = Math.round((Date.now() - t) / 6e4);
+  return minutes < 1 ? 'just now' : minutes < 60 ? `${minutes}m ago` : minutes < 1440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1440)}d ago`;
+};
+const escape_html = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+function render_sync_panel(message = '') {
   const box = document.getElementById('pt-sync'), chip = document.getElementById('pt-syncchip');
   if (!box) return;
-  const s = session(), last = GM_getValue(S('synced'), 0), waiting = GM_getValue(S('outbox'), []).length, err = GM_getValue(S('syncerr'), '');
+  const session = get_session(), last_sync = get_saved('synced', 0), waiting = get_saved('outbox', []).length, error = get_saved('syncerr', '');
   if (chip) {
-    chip.textContent = !s ? 'sign in to sync' : syncing ? 'syncing…' : waiting ? `${waiting} to upload` : last ? `synced ${ago(last)}` : 'not synced yet';
-    chip.classList.toggle('pt-off', !s);
-    chip.title = s ? `signed in as ${s.email}` : 'your duels are only in this browser. sign in to keep a copy in the cloud.';
-    // the sync panel opens right under the chip; click outside or press esc to close
-    const pop = document.getElementById('pt-syncpop'), show = v => { pop.hidden = !v; chip.setAttribute('aria-expanded', v); if (!session()) syncUI(); if (v) pop.querySelector('input,button')?.focus(); };
-    chip.onclick = () => show(pop.hidden);
-    if (!pop.dataset.wired) {
-      pop.dataset.wired = 1;
-      document.getElementById('pt').addEventListener('click', e => { if (!pop.hidden && !e.target.closest('.pt-syncwrap')) show(false); });
-      pop.addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); show(false); chip.focus(); } });
+    chip.textContent = !session ? 'sign in to sync' : sync_running ? 'syncing…' : waiting ? `${waiting} to upload` : last_sync ? `synced ${time_ago(last_sync)}` : 'not synced yet';
+    chip.classList.toggle('pt-off', !session);
+    chip.title = session ? `signed in as ${session.email}` : 'your duels are only in this browser. sign in to keep a copy in the cloud.';
+    // the panel opens right under the chip; a click outside or esc closes it
+    const popup = document.getElementById('pt-syncpop');
+    const set_open = open => { popup.hidden = !open; chip.setAttribute('aria-expanded', open); if (!get_session()) render_sync_panel(); if (open) popup.querySelector('input,button')?.focus(); };
+    chip.onclick = () => set_open(popup.hidden);
+    if (!popup.dataset.wired) {
+      popup.dataset.wired = 1;
+      document.getElementById('pt').addEventListener('click', event => { if (!popup.hidden && !event.target.closest('.pt-syncwrap')) set_open(false); });
+      popup.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); set_open(false); chip.focus(); } });
     }
   }
-  if (!s) {
+  if (!session) {
     // the email/password form only exists while the panel is open: a hidden one makes password managers (bitwarden) act up on every page
     if (document.getElementById('pt-syncpop')?.hidden) return box.replaceChildren();
     box.innerHTML = `<p class="pt-muted">pinsight keeps everything in this browser. make a free account to sync your games across devices and keep a copy in the cloud.</p>
@@ -515,599 +601,724 @@ function syncUI(msg = '') {
         <input class="pt-input" type="email" name="email" placeholder="email" autocomplete="email" required>
         <input class="pt-input" type="password" name="password" placeholder="password (8+ characters)" autocomplete="new-password" minlength="8" required>
         <div class="pt-row"><button class="pt-btn pt-sm" type="button" data-create>create account</button><button class="pt-btn pt-sm pt-sec" type="submit">sign in</button></div>
-      </form><p class="pt-note" id="pt-syncmsg">${escH(msg)}</p>`;
-    const f = box.querySelector('#pt-auth');
-    const go = async create => {
-      if (!f.reportValidity()) return;
-      const btns = f.querySelectorAll('button');
-      btns.forEach(b => (b.disabled = true));
-      box.querySelector('#pt-syncmsg').textContent = create ? 'creating your account…' : 'signing in…';
-      try { syncUI(await signIn(f.email.value.trim(), f.password.value, create)); }
-      catch (e) { syncUI(e.message); }
+      </form><p class="pt-note" id="pt-syncmsg">${escape_html(message)}</p>`;
+    const form = box.querySelector('#pt-auth');
+    const submit = async create_account => {
+      if (!form.reportValidity()) return;
+      form.querySelectorAll('button').forEach(button => (button.disabled = true));
+      box.querySelector('#pt-syncmsg').textContent = create_account ? 'creating your account…' : 'signing in…';
+      try { render_sync_panel(await sign_in(form.email.value.trim(), form.password.value, create_account)); }
+      catch (error) { render_sync_panel(error.message); }
     };
-    f.onsubmit = e => { e.preventDefault(); go(false); };
-    f.querySelector('[data-create]').onclick = () => go(true);
+    form.onsubmit = event => { event.preventDefault(); submit(false); };
+    form.querySelector('[data-create]').onclick = () => submit(true);
     return;
   }
-  box.innerHTML = `<p class="pt-muted">signed in as <b>${escH(s.email)}</b>. new games upload as you play; other devices pick them up when they open pinsight.</p>
-    <p class="pt-note ${err && !last ? 'pt-neg' : ''}" id="pt-syncmsg">${escH(msg || (syncing ? 'syncing…' : waiting ? `${waiting} game${waiting > 1 ? 's' : ''} waiting to upload` : last ? `last synced ${ago(last)}` : err))}</p>
+  const status = message || (sync_running ? 'syncing…' : waiting ? `${waiting} game${waiting > 1 ? 's' : ''} waiting to upload` : last_sync ? `last synced ${time_ago(last_sync)}` : error);
+  box.innerHTML = `<p class="pt-muted">signed in as <b>${escape_html(session.email)}</b>. new games upload as you play; other devices pick them up when they open pinsight.</p>
+    <p class="pt-note ${error && !last_sync ? 'pt-neg' : ''}" id="pt-syncmsg">${escape_html(status)}</p>
     <div class="pt-row pt-foot2"><button class="pt-link pt-danger" type="button" data-wipe>delete my cloud data</button>
       <div class="pt-row"><button class="pt-btn pt-sm pt-sec" type="button" data-out>sign out</button><button class="pt-btn pt-sm" type="button" data-now>sync now</button></div></div>`;
   box.querySelector('[data-now]').onclick = () => {
-    const up = GM_getValue(S('outbox'), []).length, had = GM_getValue(S('E'), []).length;
-    GM_setValue(S('cursor'), null); // start from the first cloud row, so anything missing here comes back
-    syncUI('syncing…');
+    const to_upload = get_saved('outbox', []).length, had = get_saved('E', []).length;
+    set_saved('cursor', null); // start from the first cloud row, so anything missing here comes back
+    render_sync_panel('syncing…');
     sync().then(() => {
-      const down = GM_getValue(S('E'), []).length - had, pl = n => `${n} duel${n === 1 ? '' : 's'}`;
-      if (down) { stale = true; open(); }
-      syncUI(!up && !down ? 'up to date: nothing waiting to upload, nothing in the cloud missing here.' : `synced: uploaded ${pl(up)}, downloaded ${pl(down)}.`);
-    }, e => syncUI(e.message));
+      const downloaded = get_saved('E', []).length - had, duels = n => `${n} duel${n === 1 ? '' : 's'}`;
+      if (downloaded) { dashboard_stale = true; open_dashboard(); }
+      render_sync_panel(!to_upload && !downloaded ? 'up to date: nothing waiting to upload, nothing in the cloud missing here.' : `synced: uploaded ${duels(to_upload)}, downloaded ${duels(downloaded)}.`);
+    }, error => render_sync_panel(error.message));
   };
-  box.querySelector('[data-out]').onclick = () => { GM_setValue('sb', null); syncUI('signed out. your games are still in this browser.'); };
+  box.querySelector('[data-out]').onclick = () => { GM_setValue('sb', null); render_sync_panel('signed out. your games are still in this browser.'); };
   box.querySelector('[data-wipe]').onclick = async () => {
     if (!confirm('delete every game pinsight has uploaded for this geoguessr account? games in this browser stay.')) return;
-    try { await wipeCloud(); syncUI('cloud copy deleted. games in this browser are untouched.'); } catch (e) { syncUI(e.message); }
+    try { await delete_cloud_games(); render_sync_panel('cloud copy deleted. games in this browser are untouched.'); } catch (error) { render_sync_panel(error.message); }
   };
 }
 
-window.addEventListener('message', e => {
-  if (e.origin !== location.origin || !e.data?.pt) return;
-  const m = JSON.parse(JSON.stringify(e.data)); // unwrap firefox xray before storing
-  if (m.pt === 'toggle') GM_setValue('on', !on());
-  if (m.pt === 'cb') GM_setValue('cb', !!m.on);
-  if (m.pt === 'close') close();
-  if (m.pt === 'hotkey' && typeof m.key === 'string' && m.key.length === 1) GM_setValue('hotkey', m.key);
-  if (m.pt === 'restore') {
-    const ids = [...new Set((Array.isArray(m.R) ? m.R : []).map(r => r?.[14]).filter(x => typeof x === 'string'))];
-    store(m); if (session()) { ids.forEach(queue); syncSoon(0); }
-    stale = true; open();
-  }
-  if (m.pt === 'backedup') GM_setValue(S('sincebk'), 0);
-  if (m.pt === 'forget') { GM_setValue(S('done'), {}); toast('skipped duels forgotten. run an import to recheck them.'); }
-  if (m.pt === 'wipe') {
-    for (const k of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged']) GM_deleteValue(S(k)); // the sync cursor stays, so the cloud copy isn't pulled straight back
-    GM_setValue(S('imported500'), Date.now()); // don't refill it straight away; import is a button away
-    stale = true; open(); toast('pinsight data in this browser deleted.');
+// ---------- messages from the dashboard app ----------
+window.addEventListener('message', event => {
+  if (event.origin !== location.origin || !event.data?.pt) return;
+  const message = JSON.parse(JSON.stringify(event.data)); // unwraps firefox's xray wrapper before storing
+  switch (message.pt) {
+    case 'toggle_logging': GM_setValue('on', !logging_on()); break;
+    case 'colorblind': GM_setValue('cb', !!message.on); break;
+    case 'close': close_dashboard(); break;
+    case 'hotkey': if (typeof message.key === 'string' && message.key.length === 1) GM_setValue('hotkey', message.key); break;
+    case 'restore': {
+      const game_ids = [...new Set((Array.isArray(message.R) ? message.R : []).map(row => row?.[ROUND.game_id]).filter(id => typeof id === 'string'))];
+      save_rows(message);
+      if (get_session()) { game_ids.forEach(queue_upload); sync_soon(0); }
+      dashboard_stale = true; open_dashboard();
+      break;
+    }
+    case 'backed_up': set_saved('sincebk', 0); break;
+    case 'retry_skipped': set_saved('done', {}); toast('skipped duels forgotten. run an import to recheck them.'); break;
+    case 'delete_local':
+      // the sync cursor stays, so the cloud copy isn't pulled straight back ('lastbk' is from older versions)
+      for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged']) delete_saved(name);
+      set_saved('imported500', Date.now()); // don't refill it straight away; import is a button away
+      dashboard_stale = true; open_dashboard(); toast('pinsight data in this browser deleted.');
+      break;
   }
 });
 
-const toggle = () => shown() ? close() : open();
+// ---------- startup ----------
+const toggle_dashboard = () => dashboard_open() ? close_dashboard() : open_dashboard();
 const hotkey = () => GM_getValue('hotkey', '`');
-GM_registerMenuCommand('open / close pinsight', toggle);
+GM_registerMenuCommand('open / close pinsight', toggle_dashboard);
 // only the hotkey itself is touched; every other key goes to the game
-addEventListener('keydown', e => {
-  if (e.key !== hotkey() || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.target.closest?.('input,textarea,select') || e.target.isContentEditable) return;
-  e.preventDefault(); toggle();
+addEventListener('keydown', event => {
+  if (event.key !== hotkey() || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.target.closest?.('input,textarea,select') || event.target.isContentEditable) return;
+  event.preventDefault(); toggle_dashboard();
 });
 // an open dashboard refreshes itself when a game is saved (in this tab or another)
-let reopen; // one save writes several keys; refresh once
-const watch = () => { for (const k of ['R', 'E', 'U']) GM_addValueChangeListener(S(k), () => {
-  stale = true;
-  if (importing) return; // the import refreshes once at the end
-  clearTimeout(reopen); reopen = setTimeout(() => shown() ? open() : prewarm(), 300);
-}); };
+let refresh_timer; // one save writes several keys: refresh once
+const watch_saved_tables = () => {
+  for (const table of TABLES) GM_addValueChangeListener(`${account.id}:${table}`, () => {
+    dashboard_stale = true;
+    if (importing) return; // the import refreshes once at the end
+    clearTimeout(refresh_timer); refresh_timer = setTimeout(refresh_dashboard, 300);
+  });
+};
 // refresh who's logged in once per page load (accounts can switch); start watching once we know
-whoami(() => {
-  if (!ME) return;
-  watch();
-  prewarm();
-  if (Date.now() - GM_getValue(S('synced'), 0) > 600e3) syncSoon(3000);
-  catchUp(); // first run: imports the last 100
+load_account(() => {
+  if (!account) return;
+  watch_saved_tables();
+  prebuild_dashboard();
+  if (Date.now() - get_saved('synced', 0) > 600e3) sync_soon(3000);
+  catch_up(); // first run: imports the last 100
   // rounds saved before guess countries were stored get them once, in the background
-  if (!GM_getValue(S('tagged'), 0)) setTimeout(() => { const R = GM_getValue(S('R'), []); if (tagCountries(R)) GM_setValue(S('R'), R); if (GEO) GM_setValue(S('tagged'), 1); }, 4000);
+  if (!get_saved('tagged', 0)) setTimeout(() => {
+    const rounds = get_saved('R', []);
+    if (tag_guess_countries(rounds)) set_saved('R', rounds);
+    if (country_shapes) set_saved('tagged', 1);
+  }, 4000);
 });
-
-
-let href = '';
+// geoguessr is a single-page app: watch the url for page changes
+let last_href = '';
 setInterval(() => {
-  if (location.href === href) return;
-  href = location.href;
-  check(); prewarm(); catchUp();
+  if (location.href === last_href) return;
+  last_href = location.href;
+  check_pending_duels(); prebuild_dashboard(); catch_up();
 }, 1000);
 
-// ---------- page-context app ----------
-function app() {
-  const D = JSON.parse(document.getElementById('pt-data').textContent);
+// ---------- the dashboard app (runs in the page) ----------
+// gets the stored tables as json (#pt-data) and the column names. it never writes storage itself: everything that
+// should stick is sent to the userscript with postMessage.
+function dashboard_app(COLUMNS) {
+  const data = JSON.parse(document.getElementById('pt-data').textContent);
+  const root = document.getElementById('pt');
+  const el = id => document.getElementById('pt-' + id);
+  const send = message => window.postMessage(message, location.origin);
+
+  // ---------- data: rows → objects, once ----------
+  const to_object = (names, row) => { const object = {}; for (let i = 0; i < names.length; i++) object[names[i]] = row[i]; return object; };
+  const all_ratings = data.E.map(row => to_object(COLUMNS.rating, row));
+  const all_duels = data.U.map(row => { const duel = to_object(COLUMNS.duel, row); duel.rounds = duel.rounds.map(r => to_object(COLUMNS.duel_round, r)); return duel; });
   // ranked solo duels only (a ranked duel is one with a rating change): anything else stored by older versions never shows
-  const ranked = new Set(D.E.map(e => e[10])), R = D.R.filter(r => r[3] === 'duel' && ranked.has(r[14])), solo = new Set(R.map(r => r[14]));
-  const E = D.E.filter(e => solo.has(e[10])), U = (D.U || []).filter(u => solo.has(u[1]));
-  // the ranked mode (from the rating change) wins over the mode read from movement options, which older saves could get wrong
-  { const md = Object.fromEntries(E.map(e => [e[10], e[1]])); for (const r of R) r[2] = md[r[14]] || r[2]; for (const u of U) u[3] = md[u[1]] || u[3]; }
-  for (const r of R) r.gc = r[17] === undefined ? undefined : r[17] || null; // guess country, tagged by the userscript when the round was saved
-  { // r.vs = your score minus your opponent's in that round (U holds both; match your score in order, since a round you didn't guess has no R row)
-    const per = Object.fromEntries((D.U || []).map(u => [u[1], u[6]])), at = {};
-    for (const r of R) {
-      const rr = per[r[14]]; if (!rr) continue;
-      let j = at[r[14]] ?? 0;
-      while (j < rr.length && rr[j][0] !== r[6]) j++;
-      if (j < rr.length) { r.vs = r[6] - rr[j][1]; at[r[14]] = j + 1; }
+  const ranked_ids = new Set(all_ratings.map(rating => rating.game_id));
+  const rounds = data.R.map(row => to_object(COLUMNS.round, row)).filter(round => round.kind === 'duel' && ranked_ids.has(round.game_id));
+  const logged_ids = new Set(rounds.map(round => round.game_id));
+  const ratings = all_ratings.filter(rating => logged_ids.has(rating.game_id)), duels = all_duels.filter(duel => logged_ids.has(duel.game_id));
+  { // the ranked mode (from the rating change) wins over the mode read from movement options, which older saves could get wrong
+    const mode_of = Object.fromEntries(ratings.map(rating => [rating.game_id, rating.mode]));
+    for (const round of rounds) round.mode = mode_of[round.game_id] || round.mode;
+    for (const duel of duels) duel.mode = mode_of[duel.game_id] || duel.mode;
+  }
+  // guess country, tagged by the userscript when the round was saved: undefined = not tagged, null = sea, else 'fr' etc.
+  for (const round of rounds) round.guess_country = round.guess_country === undefined ? undefined : round.guess_country || null;
+  { // round.vs = your score minus your opponent's in that round. the duel row holds both; match your score in order,
+    // since a round you didn't guess has no round row
+    const results_of = Object.fromEntries(all_duels.map(duel => [duel.game_id, duel.rounds])), next_index = {};
+    for (const round of rounds) {
+      const results = results_of[round.game_id];
+      if (!results) continue;
+      let j = next_index[round.game_id] ?? 0;
+      while (j < results.length && results[j].my_score !== round.score) j++;
+      if (j < results.length) { round.vs = round.score - results[j].their_score; next_index[round.game_id] = j + 1; }
     }
   }
+  const by_time = (a, b) => a.time - b.time;
+  duels.sort(by_time); rounds.sort(by_time); ratings.sort(by_time);
+  const rating_of = Object.fromEntries(ratings.map(rating => [rating.game_id, rating]));
+  const duel_of = Object.fromEntries(duels.map(duel => [duel.game_id, duel]));
+  const rounds_of = {}; for (const round of rounds) (rounds_of[round.game_id] ??= []).push(round); // in time order
+  if (data.nick) el('nick').textContent = data.nick;
 
-  if (D.nick) document.getElementById('pt-nick').textContent = D.nick;
-  U.sort((a, b) => a[0] - b[0]);
-  R.sort((a, b) => a[0] - b[0]); E.sort((a, b) => a[0] - b[0]);
-  const [T, MAP, MODE, , LAT, LNG, SC, KM, SEC, CC, PANO, HD, PT, ZM, GID, GLAT, GLNG] = [...Array(17).keys()];
-  const $ = id => document.getElementById('pt-' + id);
-  const root = document.getElementById('pt');
-  const post = m => window.postMessage(m, location.origin);
-  const avg = a => a.reduce((s, x) => s + x, 0) / (a.length || 1);
-  const med = a => { const b = [...a].sort((x, y) => x - y); return b.length ? b[b.length >> 1] : 0; };
-  const n0 = x => Math.round(x).toLocaleString();
+  // ---------- formatting ----------
+  // formatters are built once: toLocaleString / toLocaleDateString build a new one per call, which is slow over thousands of rows
+  const integer = new Intl.NumberFormat();
+  const format_int = x => integer.format(Math.round(x));
+  const mean = values => values.reduce((sum, x) => sum + x, 0) / (values.length || 1);
+  const median = values => { const sorted = [...values].sort((a, b) => a - b); return sorted.length ? sorted[sorted.length >> 1] : 0; };
+  const max_of = (values, start = -Infinity) => { let max = start; for (const x of values) max = Math.max(max, x); return max; }; // Math.max(...a) overflows the stack on big arrays
   // map names etc. come from geoguessr (and restore files): never put them in html unescaped
-  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-  const isCC = c => typeof c === 'string' && /^[a-z]{2}$/i.test(c);
-  // reused formatters: toLocaleDateString builds a new one per call, which is slow over thousands of rounds
-  const fmt = o => new Intl.DateTimeFormat(undefined, o).format, UTC = o => fmt({ ...o, timeZone: 'UTC' }), DAY = fmt({ month: 'short', day: 'numeric' }), WDAY = UTC({ weekday: 'short', month: 'short', day: 'numeric' }), MON = UTC({ month: 'short' });
-  const day = t => DAY(t * 1e3);
-  const regions = new Intl.DisplayNames(['en'], { type: 'region' });
-  const cname = c => { try { return isCC(c) ? esc(regions.of(c.toUpperCase())) : 'unknown'; } catch { return esc(c); } };
-  // shared bits of markup, so every card says things the same way
-  const byGid = Object.fromEntries(E.map(e => [e[10], e]));
-  const roundsOf = {}; for (const r of R) (roundsOf[r[14]] ??= []).push(r); // already in time order
+  const escape_html = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const is_country_code = code => typeof code === 'string' && /^[a-z]{2}$/i.test(code);
+  const date_format = options => new Intl.DateTimeFormat(undefined, options).format, utc_format = options => date_format({ ...options, timeZone: 'UTC' });
+  const SHORT_DATE = date_format({ month: 'short', day: 'numeric' }), WEEKDAY_DATE = utc_format({ weekday: 'short', month: 'short', day: 'numeric' }), MONTH = utc_format({ month: 'short' });
+  const CLOCK = date_format({ hour: 'numeric', minute: '2-digit' });
+  const short_date = seconds => SHORT_DATE(seconds * 1e3);
+  const when = seconds => `${short_date(seconds)} · ${CLOCK(seconds * 1e3)}`; // how a duel or round is labelled everywhere
+  const region_names = new Intl.DisplayNames(['en'], { type: 'region' }), country_names = {};
+  const country_name = code => country_names[code] ??= (() => { try { return is_country_code(code) ? escape_html(region_names.of(code.toUpperCase())) : 'unknown'; } catch { return escape_html(code); } })();
+  const count = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`; // '1 round', '1,204 rounds'
 
+  // ---------- shared bits of markup, so every card says things the same way ----------
   const tone = d => d > 0 ? 'pt-pos' : d < 0 ? 'pt-neg' : 'pt-dim';
   const signed = d => d == null ? '–' : (d > 0 ? '+' : '') + d;
-  const arrow = d => `<span class="${tone(d)}">${d >= 0 ? '▲' : '▼'} ${n0(Math.abs(d))}</span>`;
-  const emptyBox = t => `<div class="pt-emptybox">${t}</div>`;
+  const arrow = d => `<span class="${tone(d)}">${d >= 0 ? '▲' : '▼'} ${format_int(Math.abs(d))}</span>`;
+  const empty_box = text => `<div class="pt-emptybox">${text}</div>`;
   const kpi = (label, value, sub = '') => `<div class="pt-kpi"><div class="pt-label">${label}</div><div class="pt-lg tabular">${value}</div><div class="pt-meta tabular">${sub}</div></div>`;
   const stat = (label, value, cls = '') => `<div><div class="pt-label">${label}</div><div class="pt-md tabular ${cls}">${value}</div></div>`;
-  const flag = c => isCC(c) ? `<img class="pt-flag" src="https://flagcdn.com/w40/${c.toLowerCase()}.png" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : '<span class="pt-flag"></span>';
-  const tok = n => getComputedStyle(root).getPropertyValue('--' + n).trim();
-  const vs = u => { const e = byGid[u[1]], you = u[10] ?? e?.[2], them = u[8] ?? e?.[7];
-    return `${you ? n0(you) : '–'}<span class="pt-dim">vs</span>${u[9] ? flag(u[9]) : ''}${them ? n0(them) : '–'}`; };
-  const loads = window.__ptLoads ||= {};
-  const load = src => loads[src] ||= new Promise((ok, no) => {
-    const s = document.createElement('script'); s.src = src; s.onload = ok;
-    s.onerror = () => { delete loads[src]; s.remove(); no(); }; // let a later open retry
-    document.head.append(s);
+  const flag = code => is_country_code(code) ? `<img class="pt-flag" src="https://flagcdn.com/w40/${code.toLowerCase()}.png" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : '<span class="pt-flag"></span>';
+  const token = name => getComputedStyle(root).getPropertyValue('--' + name).trim(); // a css variable: colors follow the theme
+  const ratings_vs = duel => {
+    const rating = rating_of[duel.game_id], mine = duel.my_rating ?? rating?.rating_before, theirs = duel.their_rating ?? rating?.their_rating;
+    return `${mine ? format_int(mine) : '–'}<span class="pt-dim">vs</span>${flag(duel.their_country)}${theirs ? format_int(theirs) : '–'}`;
+  };
+  const rating_change = rating => rating && rating.rating_after - rating.rating_before;
+  const loads = window.__pinsight_scripts ||= {};
+  const load_script = src => loads[src] ||= new Promise((resolve, reject) => {
+    const script = document.createElement('script'); script.src = src; script.onload = resolve;
+    script.onerror = () => { delete loads[src]; script.remove(); reject(); }; // lets a later open retry
+    document.head.append(script);
   });
 
-  const appId = Math.random(); // tells this dashboard apart from a newer one sharing the map
-  let closed = false, mapNote = '', gmap, charts = {}, worst = [], range = 0, lastShown = [], lastPts = [], lastCol = () => [255, 255, 255], sortBy = 'lost', sortDir = 1, ccMetric = 'hit', prog = 'rating', gameSel = '';
+  // ---------- state ----------
+  const app_id = Math.random(); // tells this dashboard apart from a newer one sharing the map
+  let closed = false, map_note = '', map, charts = {}, worst = [];
+  let range_days = 0, sort_by = 'lost', sort_dir = 1, country_metric = 'hit', progress_view = 'rating', selected_game = '', selected_round = null;
   // always one mode (moving vs nm vs nmpz are too different to pool): your latest duel's; one you pick sticks (in this tab) until your next duel
-  const MODES = ['moving', 'nm', 'nmpz'], lastId = E.at(-1)?.[10], chosen = window.__ptMode;
-  let modeSel = chosen && chosen.last === lastId ? chosen.m : E.at(-1)?.[1] || 'moving';
-  // charts only rebuild when the data filters change (not for map-only switches like bad/meh/good)
-  let fkey = '';
-  const chart = (id, cfg) => {
-    if (charts[id]?.fkey === fkey) return;
-    charts[id]?.destroy(); charts[id] = Object.assign(new Chart($(id), cfg), { fkey });
+  const MODES = ['moving', 'nm', 'nmpz'], latest_id = ratings.at(-1)?.game_id, chosen = window.__pinsight_mode;
+  let mode = chosen && chosen.last === latest_id ? chosen.mode : ratings.at(-1)?.mode || 'moving';
+  // what the filters at the top select; recomputed only when mode or range change
+  let view = null;
+
+  // ---------- charts ----------
+  // a chart is only rebuilt when what it shows changed (its key), not for every redraw
+  const chart = (id, key, config) => {
+    if (charts[id]?.key === key) return;
+    charts[id]?.destroy(); charts[id] = Object.assign(new Chart(el(id), config), { key });
   };
+  const forget_charts = () => { for (const c of Object.values(charts)) c.key = null; }; // theme or fonts changed: redraw them all
   // a line never needs more points than the chart is wide
-  const thin = (a, n = 300) => a.length <= n ? a : a.filter((_, i) => i % Math.ceil(a.length / n) === 0 || i === a.length - 1);
-  const shut = () => {
+  const thin = (values, n = 300) => values.length <= n ? values : values.filter((_, i) => i % Math.ceil(values.length / n) === 0 || i === values.length - 1);
+  const axes = (x, y, y_extra = {}) => {
+    const title = text => ({ display: true, text, color: token('subtle'), font: { size: 11 } });
+    return { x: { ...CHART_OPTIONS.scales.x, title: title(x) }, y: { ...CHART_OPTIONS.scales.y, ...y_extra, title: title(y) } };
+  };
+  const CHART_OPTIONS = { maintainAspectRatio: false, animation: false, layout: { padding: { left: 4, right: 4 } }, interaction: { mode: 'index', intersect: false },
+    plugins: {
+      legend: { display: false },
+      tooltip: { backgroundColor: '#1e1e24', borderColor: 'rgba(255,255,255,.16)', borderWidth: 1, padding: 10, cornerRadius: 8, boxPadding: 4, titleFont: { weight: 500 } } },
+    scales: { x: { ticks: { maxTicksLimit: 6 }, grid: { display: false }, border: { display: false } },
+      y: { grid: { display: false }, border: { display: false }, ticks: { maxTicksLimit: 4 } } } };
+  const line = (label, values, color, fill) => ({ label, data: values, borderColor: color, backgroundColor: fill || color, fill: !!fill,
+    pointRadius: 0, pointHoverRadius: 4, borderWidth: 2, tension: .35, spanGaps: true });
+  const rolling_mean = (values, window_size) => { // O(n)
+    let total = 0;
+    return values.map((x, i) => (total += x - (i >= window_size ? values[i - window_size] : 0)) / Math.min(i + 1, window_size));
+  };
+  const close_app = () => {
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
-    ['pts', 'lines', 'guesses', 'ring'].forEach(k => put(k, [])); // nothing left drawing while closed
-    if (window.__ptMap?.app === appId) window.__ptMap.pick = null;
+    ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
+    if (window.__pinsight_map?.app === app_id) window.__pinsight_map.pick = null;
     closed = true;
-    document.removeEventListener('keydown', pickKeys, true);
+    document.removeEventListener('keydown', on_escape, true);
   };
-  root.addEventListener('pt-close', shut);
+  root.addEventListener('pt-close', close_app);
 
-  const FC = features => ({ type: 'FeatureCollection', features });
-  const put = (id, features) => gmap?.getSource(id)?.setData(FC(features));
-  const pt = (xy, props = {}, id) => ({ type: 'Feature', id, properties: props, geometry: { type: 'Point', coordinates: xy } });
+  // ---------- map ----------
+  const collection = features => ({ type: 'FeatureCollection', features });
+  const put = (source, features) => map?.getSource(source)?.setData(collection(features));
+  const point = (lng_lat, properties = {}, id) => ({ type: 'Feature', id, properties, geometry: { type: 'Point', coordinates: lng_lat } });
   // lines take the short way round: a guess across the pacific shouldn't draw across the whole map
-  const near = (lng, g) => g - lng > 180 ? g - 360 : lng - g > 180 ? g + 360 : g;
-  const gline = (r, o, w) => ({ type: 'Feature', properties: { o, w }, geometry: { type: 'LineString', coordinates: [[r[LNG], r[LAT]], [near(r[LNG], r[GLNG]), r[GLAT]]] } });
+  const near = (lng, guess_lng) => guess_lng - lng > 180 ? guess_lng - 360 : lng - guess_lng > 180 ? guess_lng + 360 : guess_lng;
+  const guess_point = round => [near(round.lng, round.guess_lng), round.guess_lat];
+  const guess_line = (round, opacity, width) => ({ type: 'Feature', properties: { o: opacity, w: width }, geometry: { type: 'LineString', coordinates: [[round.lng, round.lat], guess_point(round)] } });
   // basemap: openfreemap vector tiles (free, no key), drawn with just what we need: land, water, borders, country names
-  const STYLE = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+  const map_style = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
-      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(k => [k, { type: 'geojson', data: FC([]) }])) },
+      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
     layers: [
-      { id: 'land', type: 'background', paint: { 'background-color': tok('map-land') } },
-      { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': tok('map-water') } },
+      { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
+      { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
       { id: 'borders', type: 'line', source: 'omt', 'source-layer': 'boundary',
         filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
-        paint: { 'line-color': '#3a3a41', 'line-width': ['interpolate', ['linear'], ['zoom'], 1, .5, 6, 1.2] } },
+        paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, .5, 6, 1.2] } },
       { id: 'countries', type: 'symbol', source: 'omt', 'source-layer': 'place', filter: ['==', ['get', 'class'], 'country'],
         layout: { 'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']], 'text-font': ['Noto Sans Regular'],
           'text-size': ['interpolate', ['linear'], ['zoom'], 1, 10, 5, 13], 'text-max-width': 8 },
-        paint: { 'text-color': tok('subtle'), 'text-halo-color': tok('map-land'), 'text-halo-width': 1 } },
+        paint: { 'text-color': token('subtle'), 'text-halo-color': token('map-land'), 'text-halo-width': 1 } },
       // our data, bottom to top: glow, lines to guesses, guess pins, the selected ring, then the dots (on top, so all stay clickable)
       { id: 'glow', type: 'circle', source: 'pts', paint: { 'circle-radius': 6, 'circle-color': ['get', 'c'], 'circle-opacity': .16 } },
       { id: 'lines', type: 'line', source: 'lines', paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
       { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': '#fff',
-        'circle-stroke-color': '#141418', 'circle-stroke-width': 1.5 } },
+        'circle-stroke-color': token('surface'), 'circle-stroke-width': 1.5 } },
       { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': 6.5, 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } },
       { id: 'dots', type: 'circle', source: 'pts', paint: { 'circle-radius': ['case', ['boolean', ['feature-state', 'hover'], false], 5.5, 3.5],
         'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': ['case', ['boolean', ['feature-state', 'hover'], false], 1.5, 0] } },
     ] });
-  const fit = (pts, maxZoom) => {
-    if (!gmap || !pts.length) return;
-    const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
-    gmap.fitBounds([[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]], { padding: 60, maxZoom, duration: 500 });
+  const fit = (lng_lats, max_zoom) => {
+    if (!map || !lng_lats.length) return;
+    let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
+    for (const [lng, lat] of lng_lats) { west = Math.min(west, lng); south = Math.min(south, lat); east = Math.max(east, lng); north = Math.max(north, lat); }
+    map.fitBounds([[west, south], [east, north]], { padding: 60, maxZoom: max_zoom, duration: 500 });
   };
+  // score → color, along the bad → good ramp (pink, peach, yellow, mint). rebuilt when the theme changes
+  let palette = {}, ramp = [];
+  const read_palette = () => {
+    palette = Object.fromEntries(['blue', 'lav', 'pink', 'peach', 'mint', 'yellow'].map(name => [name, token('p-' + name)]));
+    ramp = [palette.pink, palette.peach, palette.yellow, palette.mint].map(hex => hex.match(/\w\w/g).map(x => parseInt(x, 16)));
+  };
+  const color_cache = new Map();
+  const score_color = round => {
+    const t = Math.min(1, Math.max(0, round.score / 5000)) * 3, i = Math.min(2, t | 0), f = t - i;
+    return ramp[i].map((c, j) => Math.round(c + (ramp[i + 1][j] - c) * f));
+  };
+  const score_rgb = round => { let rgb = color_cache.get(round.score); if (!rgb) color_cache.set(round.score, rgb = `rgb(${score_color(round)})`); return rgb; };
+  let map_rounds = [], map_points = []; // what the map shows now (point i = map_rounds[i])
 
-  // axis titles, so it's clear what each axis counts
-  const axes = (x, y, yExtra = {}) => { const t = text => ({ display: true, text, color: tok('subtle'), font: { size: 11 } });
-    return { x: { ...OPTS.scales.x, title: t(x) }, y: { ...OPTS.scales.y, ...yExtra, title: t(y) } }; };
-  const OPTS = { maintainAspectRatio: false, animation: false, layout: { padding: { left: 4, right: 4 } }, interaction: { mode: 'index', intersect: false },
-    plugins: { legend: { align: 'end', labels: { boxWidth: 8, boxHeight: 8, useBorderRadius: true, borderRadius: 4, padding: 14 } },
-      tooltip: { backgroundColor: '#26262b', borderColor: '#3a3a40', borderWidth: 1, padding: 10, cornerRadius: 10, boxPadding: 4 } },
-    scales: { x: { ticks: { maxTicksLimit: 6 }, grid: { display: false }, border: { display: false } },
-      y: { grid: { display: false }, border: { display: false }, ticks: { maxTicksLimit: 4 } } } };
-  const line = (label, data, color, fill) => ({ label, data, borderColor: color, backgroundColor: fill || color, fill: !!fill,
-    pointRadius: 0, pointHoverRadius: 4, borderWidth: 2, tension: .35, spanGaps: true });
-  const roll = (a, W) => { let t = 0; return a.map((x, i) => (t += x - (i >= W ? a[i - W] : 0)) / Math.min(i + 1, W)); }; // running mean, O(n)
-
-  function applyTheme() {
-    Chart.defaults.color = tok('muted');
-    Chart.defaults.borderColor = 'transparent';
-    Chart.defaults.font.family = '"Geist Variable", system-ui';
-    for (const c of Object.values(charts)) c.fkey = null; // fonts/theme changed: redraw them all
-    draw();
-  }
-
-  function draw() {
+  // ---------- rendering ----------
+  // render_all: after a filter or theme change. every other control re-renders only the cards it affects.
+  function render_all() {
     if (!window.Chart || closed) return;
-    const t0 = range ? Date.now() / 1e3 - range * 86400 : 0;
-    const inF = (t, md) => t >= t0 && md === modeSel;
-    const rs = R.filter(r => inF(r[T], r[MODE])), es = E.filter(e => inF(e[0], e[1])), ud = U.filter(u => inF(u[0], u[3]));
-    fkey = [t0, modeSel, prog].join('|');
-    const mapRows = gameSel ? R.filter(r => r[GID] === gameSel) : rs; // a focused duel only changes the map, not the stats
-    $('gchip').hidden = !gameSel;
-    if (gameSel) $('gchip').innerHTML = `${(u => u ? `${day(u[0])} · ${esc(u[3])}` : 'duel')(U.find(u => u[1] === gameSel))}<span aria-hidden="true">✕</span>`;
-    const sc = rs.map(r => r[SC]), mean = avg(sc);
-    const loss = r => 5000 - r[SC];
-    worst = [...rs].sort((a, b) => loss(b) - loss(a)).slice(0, +$('n').value || 0);
-    $('export').disabled = !worst.length;
-    const P = ['p-blue', 'p-lav', 'p-pink', 'p-peach', 'p-mint', 'p-yellow'].reduce((o, k) => (o[k.slice(2)] = tok(k), o), {});
-    if (!mapNote) $('stat').textContent = (n => `${n.toLocaleString()} duel${n === 1 ? '' : 's'} · ${rs.length.toLocaleString()} round${rs.length === 1 ? '' : 's'}`)(new Set(rs.map(r => r[GID])).size);
-
-    // ---------- overview: the selected mode's own rating, plus every mode's current rating ----------
-    const after = e => e[5] ?? e[3], before = e => e[4] ?? e[2];
-    const last = es.at(-1), dl = last ? after(last) - before(last) : 0;
-    $('elo-title').textContent = `${modeSel} rating`;
-    $('elo-now').textContent = last ? after(last) : '–';
-    $('elo-d').innerHTML = last ? `${arrow(dl)} last duel` : `no ranked ${modeSel} duels${range ? ' in this range' : ' yet'}`;
-    const modeNow = {}; // each mode's latest rating, whatever the filters
-    for (const e of E) if (e[5] != null) modeNow[e[1]] = e[5];
-    $('elo-modes').innerHTML = MODES.map((m, i) =>
-      `<button class="pt-pill${modeSel === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${[P.peach, P.mint, P.pink][i]}" title="show ${m}"><span>${m}</span><b class="tabular">${modeNow[m] ?? '–'}</b></button>`).join('');
-    const wk = es.filter(e => e[0] > Date.now() / 1e3 - 7 * 86400);
-    $('elo-foot').innerHTML = stat('peak', es.length ? Math.max(...es.map(after)) : '–') +
-      stat('last 7 days', wk.length ? signed(after(last) - before(wk[0])) : '–', wk.length ? tone(after(last) - before(wk[0])) : '') +
-      stat('overall rating', E.length ? E.at(-1)[3] : '–'); // across modes, as geoguessr shows it
-
-    // ---------- overview: the numbers ----------
-    const uw = ud.filter(u => u[2]).length, ur = ud.flatMap(u => u[6]); // ur: per-round [mine, theirs, ...]
-    const pct = (n, of) => of ? Math.round(100 * n / of) + '%' : '–';
-    const named = rs.filter(r => r.gc != null && r[CC]), dAvg = avg(sc.slice(-50)) - mean;
-    $('stats').innerHTML = [
-      kpi('win rate', pct(uw, ud.length), ud.length ? `${uw}–${ud.length - uw}` : ''),
-      kpi('avg score', rs.length ? n0(mean) : '–', sc.length > 75 ? `${arrow(dAvg)} last 50` : ''),
-      kpi('rounds won', pct(ur.filter(x => x[0] > x[1]).length, ur.length), ur.length ? `of ${ur.length.toLocaleString()}` : ''),
-      kpi('4,500+', pct(sc.filter(x => x >= 4500).length, rs.length), rs.length ? `${rs.filter(r => r[KM] < 1).length} perfect 5ks` : ''),
-      kpi('vs opponent', ur.length ? signed(Math.round(avg(ur.map(x => x[0] - x[1])))) : '–', ur.length ? 'avg points per round' : ''),
-      kpi('right country', pct(named.filter(r => r.gc === r[CC]).length, named.length), ''),
-    ].join('');
-
-    // ---------- activity: streak + the last 26 weeks, in utc days like geoguessr's own streak ----------
-    const perDay = {};
-    for (const r of R) (perDay[Math.floor(r[T] / 86400)] ??= []).push(r[SC]); // days played: every mode and every date (a streak is a streak)
-    const today = Math.floor(Date.now() / 864e5), start = today - 7 * 25 - new Date(today * 864e5).getUTCDay(); // a sunday, 26 columns
-    const counts = Object.entries(perDay).filter(([n]) => n >= start).map(([, a]) => a.length).sort((a, b) => a - b);
-    const q = f => counts[Math.floor(f * (counts.length - 1))] || 1;
-    const level = n => !n ? 0 : n <= q(.25) ? 1 : n <= q(.5) ? 2 : n <= q(.75) ? 3 : 4;
-    let cells = '', months = '', lastM = -1, lastLabel = -9;
-    for (let n = start; n <= today; n++) {
-      const a = perDay[n] || [], d = new Date(n * 864e5), i = n - start;
-      cells += `<i class="pt-l${level(a.length)}${n === today ? ' pt-today' : ''}" title="${WDAY(d)} · ${a.length ? `${a.length} rounds · avg ${n0(avg(a))}` : 'no games'}"></i>`;
-      if (d.getUTCDay() === 0 && d.getUTCMonth() !== lastM) {
-        const col = i / 7 | 0;
-        if (col - lastLabel >= 3) months += `<span style="grid-column:${col + 1}">${MON(d).toLowerCase()}</span>`, lastLabel = col;
-        lastM = d.getUTCMonth();
-      }
-    }
-    // streaks over every day ever played; today doesn't break it until it's over
-    const days = Object.keys(perDay).map(Number).sort((a, b) => a - b);
-    let run = 0, best = 0;
-    days.forEach((n, i) => { run = i && n === days[i - 1] + 1 ? run + 1 : 1; best = Math.max(best, run); });
-    const cur = days.length && days.at(-1) >= today - 1 ? run : 0;
-    $('cal').innerHTML = cells;
-    $('cal-m').innerHTML = months;
-    $('streak').textContent = cur;
-    $('cal-sum').innerHTML = days.length ? `best <b>${best}</b> · <b>${days.filter(n => n >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
-
-    // ---------- map: every round as a dot colored by score ----------
-    const hex = h => h.match(/\w\w/g).map(x => parseInt(x, 16));
-    const RAMP = [P.pink, P.peach, P.yellow, P.mint].map(hex);
-    const col = r => { // 0 = bad, 1 = good
-      const t = Math.min(1, Math.max(0, r[SC] / 5000)) * 3, i = Math.min(2, t | 0), f = t - i;
-      return RAMP[i].map((c, j) => Math.round(c + (RAMP[i + 1][j] - c) * f));
-    };
-    const pos = r => [r[LNG], r[LAT]];
-    $('map-empty').hidden = !!mapRows.length;
-    $('map-empty').textContent = 'no rounds in these filters.';
-    lastShown = mapRows; lastCol = col;
-    // the map can arrive after the charts; the sources simply fill in once it's there
-    put('pts', lastPts = mapRows.map((r, i) => pt([r[LNG], r[LAT]], { c: `rgb(${col(r)})` }, i)));
-    drawSel();
-
-    // ---------- countries ----------
-    const C = {};
-    for (const r of rs) (C[r[CC] || ''] ??= []).push(r);
-    const cs = Object.entries(C).map(([c, a]) => {
-      const s = a.map(r => r[SC]);
-      return { c, n: a.length, s: avg(s), good: s.filter(x => x >= 4500).length / a.length,
-        // points lost (5,000 minus your score), split by whether your guess landed in the country (untagged rounds count only in the total)
-        lt: a.reduce((t, r) => t + 5000 - r[SC], 0), lw: a.reduce((t, r) => t + (r.gc !== undefined && r.gc !== c ? 5000 - r[SC] : 0), 0),
-        lr: a.reduce((t, r) => t + (r.gc === c ? 5000 - r[SC] : 0), 0),
-        hit: (g => g.length ? g.filter(r => r.gc === c).length / g.length : null)(a.filter(r => r.gc != null)),
-        // region guessing: how far off you were in the rounds you got the country right (median, km)
-        region: (g => g.length >= 3 ? med(g.map(r => r[KM])) : null)(a.filter(r => r.gc != null && r.gc === c)),
-        vs: (v => v.length ? avg(v) : null)(a.filter(r => r.vs != null).map(r => r.vs)) };
-    });
-    // best/worst by one plain stat at a time, picked with the switch; a country needs a few rounds to be ranked
-    const M = {
-      hit: { get: x => x.hit, fmt: v => Math.round(100 * v) + '%', bar: v => v, up: true, sub: 'how often your guess lands in the country' },
-      region: { get: x => x.region, fmt: v => n0(v) + ' km', bar: (v, mx) => 1 - v / (mx * 1.1), up: false, sub: 'median km off, in rounds you got the country right' },
-      s: { get: x => x.s, fmt: n0, bar: v => v / 5000, up: true, sub: 'avg score per round' },
-      good: { get: x => x.good, fmt: v => Math.round(100 * v) + '%', bar: v => v, up: true, sub: 'share of rounds scoring 4,500+' },
-      vs: { get: x => x.vs, fmt: v => signed(Math.round(v)), bar: v => (v + 2000) / 4000, up: true, sub: 'avg points you gain or lose vs your opponent per round (the damage you deal)' },
-    }[ccMetric];
-    const minN = Math.min(5, Math.max(1, ...cs.map(x => x.n)));
-    const ranked = cs.filter(x => x.n >= minN && x.c && M.get(x) != null).sort((a, b) => (M.up ? 1 : -1) * (M.get(b) - M.get(a)) || b.n - a.n);
-    const mx = Math.max(...ranked.map(M.get), 1);
-    const row = (x, i, color) => `<div class="pt-crow"><span class="pt-rank">${i + 1}</span>${flag(x.c)}
-      <span class="pt-cname">${cname(x.c)}<small>${x.n} round${x.n > 1 ? 's' : ''}</small></span>
-      <span class="pt-meter"><span style="width:${100 * Math.min(1, M.bar(M.get(x), mx))}%;background:${color}"></span></span><b class="tabular">${M.fmt(M.get(x))}</b></div>`;
-    const nb = Math.min(5, Math.ceil(ranked.length / 2)); // split so a country never shows up in both lists
-    const none = emptyBox(rs.length ? 'a country shows up here after a few rounds in it.' : 'no rounds in these filters.');
-    $('best').innerHTML = ranked.slice(0, nb).map((x, i) => row(x, i, P.mint)).join('') || none;
-    $('worst').innerHTML = ranked.slice(nb).reverse().slice(0, 5).map((x, i) => row(x, i, P.pink)).join('') || none;
-    $('minn').textContent = `${M.sub} · min ${minN} round${minN > 1 ? 's' : ''}`;
-    const key = { name: x => cname(x.c), n: x => -x.n, s: x => -x.s, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lt }[sortBy];
-    cs.sort((a, b) => { const p = key(a), q = key(b); return sortDir * (typeof p === 'string' ? p.localeCompare(q) : p - q); });
-    allLost = cs.reduce((t, x) => t + x.lt, 0); maxLost = Math.max(1, ...cs.map(x => x.lt));
-    allCC = cs; renderCC();
-    root.querySelectorAll('th[data-s]').forEach(th => { th.classList.toggle('pt-on', th.dataset.s === sortBy); th.classList.toggle('pt-asc', th.dataset.s === sortBy && sortDir < 0); });
-
-    // ---------- progress: one chart, rating or score ----------
-    const os = E.filter(e => e[0] >= t0); // overall: every mode
-    const progEmpty = prog === 'rating' ? es.length < 2 : prog === 'overall' ? os.length < 2 : rs.length < 2;
-    $('prog-empty').hidden = !progEmpty; $('prog').style.visibility = progEmpty ? 'hidden' : '';
-    if (prog !== 'score') {
-      // one evenly spaced point per logged duel (its rating after). every duel also stores the rating before it: when that
-      // doesn't match the previous logged duel's "after", the rating moved in between (decay, or a duel pinsight didn't log),
-      // so the step into that duel is drawn dotted. the difference is never counted as a duel's result
-      const ov = prog === 'overall', src = ov ? os : es, A = ov ? e => e[3] : after, B = ov ? e => e[2] : before;
-      const pts = thin(src.map((e, i) => ({ e, y: A(e), g: i ? B(e) - A(src[i - 1]) : 0 })), 400);
-      const color = ov ? P.lav : { moving: P.peach, nm: P.mint, nmpz: P.pink }[modeSel];
-      const tip = { ...OPTS.plugins.tooltip, callbacks: { footer: ([c]) => { const p = c && pts[c.dataIndex]; return p?.g ? `${signed(p.g)} between the previous logged duel and this one` : ''; } } };
-      chart('prog', { type: 'line', options: { ...OPTS, plugins: { ...OPTS.plugins, tooltip: tip }, scales: axes('duels, oldest → newest', 'rating') }, data: { labels: pts.map(p => day(p.e[0])),
-        datasets: [{ ...line(ov ? 'overall rating' : `${modeSel} rating`, pts.map(p => p.y), color, color + '1c'), segment: { borderDash: k => pts[k.p1DataIndex]?.g ? [3, 4] : undefined } }] } });
-    } else {
-      const W = Math.min(50, Math.max(5, rs.length >> 2));
-      chart('prog', { type: 'line', options: { ...OPTS, scales: axes('rounds, oldest → newest', `avg score (last ${W} rounds)`, { min: 0, max: 5000 }) },
-        data: { labels: thin(rs).map(r => day(r[T])), datasets: [line(`avg score · rolling ${W} rounds`, thin(roll(sc, W)), P.blue, P.blue + '22')] } });
-    }
-    $('n-max').textContent = rs.length.toLocaleString();
-    if (rs.length && +$('n').value > rs.length) $('n').value = rs.length; // never "50 of 27"
-
-    allDuels = ud.slice().reverse(); renderDuels();
+    read_palette(); color_cache.clear();
+    const since = range_days ? Date.now() / 1e3 - range_days * 86400 : 0;
+    const in_view = row => row.time >= since && row.mode === mode;
+    view = { since, rounds: rounds.filter(in_view), ratings: ratings.filter(in_view), duels: duels.filter(in_view) };
+    view.scores = view.rounds.map(round => round.score);
+    view.countries = country_stats(view.rounds);
+    view.key = since + '|' + mode;
+    if (!map_note) el('stat').textContent = `${count(new Set(view.rounds.map(round => round.game_id)).size, 'duel')} · ${count(view.rounds.length, 'round')}`;
+    render_rating_card();
+    render_kpis();
+    render_activity();
+    render_map();
+    render_best_worst();
+    render_country_table();
+    render_progress();
+    render_worst_export();
+    el('n-max').textContent = view.rounds.length.toLocaleString();
+    if (view.rounds.length && +el('n').value > view.rounds.length) el('n').value = view.rounds.length; // never "50 of 27"
+    render_duel_list();
     root.classList.remove('pt-loading');
   }
 
+  // overview: the selected mode's own rating, plus every mode's current rating
+  const rating_after = rating => rating.mode_rating_after ?? rating.rating_after, rating_before = rating => rating.mode_rating_before ?? rating.rating_before;
+  const current_mode_ratings = {}; // each mode's latest rating, whatever the filters
+  for (const rating of ratings) if (rating.mode_rating_after != null) current_mode_ratings[rating.mode] = rating.mode_rating_after;
+  function render_rating_card() {
+    const shown = view.ratings, last = shown.at(-1), last_change = last ? rating_after(last) - rating_before(last) : 0;
+    el('elo-title').textContent = `${mode} rating`;
+    el('elo-now').textContent = last ? format_int(rating_after(last)) : '–';
+    el('elo-d').innerHTML = last ? `${arrow(last_change)} last duel` : `no ranked ${mode} duels${range_days ? ' in this range' : ' yet'}`;
+    el('elo-modes').innerHTML = MODES.map((m, i) =>
+      `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${[palette.peach, palette.mint, palette.pink][i]}" title="show ${m}"><span>${m}</span><b class="tabular">${current_mode_ratings[m] != null ? format_int(current_mode_ratings[m]) : '–'}</b></button>`).join('');
+    const this_week = shown.filter(rating => rating.time > Date.now() / 1e3 - 7 * 86400);
+    const week_change = this_week.length ? rating_after(last) - rating_before(this_week[0]) : 0;
+    el('elo-foot').innerHTML = stat('peak', shown.length ? format_int(max_of(shown.map(rating_after))) : '–') +
+      stat('last 7 days', this_week.length ? signed(week_change) : '–', this_week.length ? tone(week_change) : '') +
+      stat('overall rating', ratings.length ? format_int(ratings.at(-1).rating_after) : '–'); // across modes, as geoguessr shows it
+  }
+
+  // overview: the numbers
+  function render_kpis() {
+    const { rounds: shown, scores, duels: shown_duels } = view, average = mean(scores);
+    const percent = (n, of) => of ? Math.round(100 * n / of) + '%' : '–';
+    const wins = shown_duels.filter(duel => duel.win).length, duel_rounds = shown_duels.flatMap(duel => duel.rounds);
+    const tagged = shown.filter(round => round.guess_country != null && round.country), recent_change = mean(scores.slice(-50)) - average;
+    el('stats').innerHTML = [
+      kpi('win rate', percent(wins, shown_duels.length), shown_duels.length ? `${wins}–${shown_duels.length - wins}` : ''),
+      kpi('avg score', shown.length ? format_int(average) : '–', scores.length > 75 ? `${arrow(recent_change)} last 50` : ''),
+      kpi('rounds won', percent(duel_rounds.filter(r => r.my_score > r.their_score).length, duel_rounds.length), duel_rounds.length ? `of ${duel_rounds.length.toLocaleString()}` : ''),
+      kpi('4,500+', percent(scores.filter(x => x >= 4500).length, shown.length), shown.length ? count(shown.filter(round => round.km < 1).length, 'perfect 5k') : ''),
+      kpi('vs opponent', duel_rounds.length ? signed(Math.round(mean(duel_rounds.map(r => r.my_score - r.their_score)))) : '–', duel_rounds.length ? 'avg points per round' : ''),
+      kpi('right country', percent(tagged.filter(round => round.guess_country === round.country).length, tagged.length), ''),
+    ].join('');
+  }
+
+  // activity: streak + the last 26 weeks, in utc days like geoguessr's own streak. every mode and every date counts,
+  // so it doesn't depend on the filters: it's only redrawn when the day changes
+  const scores_by_day = {};
+  for (const round of rounds) (scores_by_day[Math.floor(round.time / 86400)] ??= []).push(round.score);
+  const days_played = Object.keys(scores_by_day).map(Number).sort((a, b) => a - b);
+  let activity_day = null;
+  function render_activity() {
+    const today = Math.floor(Date.now() / 864e5);
+    if (today === activity_day) return;
+    activity_day = today;
+    const start = today - 7 * 25 - new Date(today * 864e5).getUTCDay(); // a sunday, 26 columns back
+    const counts = days_played.filter(day => day >= start).map(day => scores_by_day[day].length).sort((a, b) => a - b);
+    const quantile = f => counts[Math.floor(f * (counts.length - 1))] || 1;
+    const level = n => !n ? 0 : n <= quantile(.25) ? 1 : n <= quantile(.5) ? 2 : n <= quantile(.75) ? 3 : 4;
+    let cells = '', months = '', last_month = -1, last_label = -9;
+    for (let day = start; day <= today; day++) {
+      const scores = scores_by_day[day] || [], date = new Date(day * 864e5), column = (day - start) / 7 | 0;
+      cells += `<i class="pt-l${level(scores.length)}${day === today ? ' pt-today' : ''}" title="${WEEKDAY_DATE(date)} · ${scores.length ? `${count(scores.length, 'round')} · avg ${format_int(mean(scores))}` : 'no games'}"></i>`;
+      if (date.getUTCDay() === 0 && date.getUTCMonth() !== last_month) {
+        if (column - last_label >= 3) months += `<span style="grid-column:${column + 1}">${MONTH(date).toLowerCase()}</span>`, last_label = column;
+        last_month = date.getUTCMonth();
+      }
+    }
+    // streaks over every day ever played; today doesn't break it until it's over
+    let run = 0, best = 0;
+    days_played.forEach((day, i) => { run = i && day === days_played[i - 1] + 1 ? run + 1 : 1; best = Math.max(best, run); });
+    const current = days_played.length && days_played.at(-1) >= today - 1 ? run : 0;
+    el('cal').innerHTML = cells;
+    el('cal-m').innerHTML = months;
+    el('streak').textContent = current;
+    el('cal-sum').innerHTML = days_played.length ? `best <b>${best}</b> · <b>${days_played.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
+  }
+
+  // map: every round as a dot colored by score (a focused duel only changes the map, not the stats)
+  function render_map() {
+    map_rounds = selected_game ? rounds_of[selected_game] || [] : view.rounds;
+    el('map-empty').hidden = !!map_rounds.length;
+    map_points = map_rounds.map((round, i) => point([round.lng, round.lat], { c: score_rgb(round) }, i));
+    put('pts', map_points); // the map can arrive after the charts; the sources simply fill in once it's there
+    draw_selection();
+    render_game_chip();
+  }
+  function render_game_chip() {
+    el('gchip').hidden = !selected_game;
+    if (selected_game) el('gchip').innerHTML = `${(duel => duel ? when(duel.time) : 'duel')(duel_of[selected_game])}<span aria-hidden="true">✕</span>`;
+  }
+
+  // countries: one pass over the rounds per country
+  function country_stats(shown) {
+    const by_country = {};
+    for (const round of shown) (by_country[round.country || ''] ??= []).push(round);
+    return Object.entries(by_country).map(([code, list]) => {
+      let score_sum = 0, good = 0, lost = 0, lost_wrong = 0, lost_right = 0, tagged = 0, right = 0;
+      const right_km = [], vs = [];
+      for (const round of list) {
+        const round_lost = 5000 - round.score;
+        score_sum += round.score; lost += round_lost;
+        if (round.score >= 4500) good++;
+        // points lost, split by whether your guess landed in the country (untagged rounds count only in the total)
+        if (round.guess_country !== undefined && round.guess_country !== code) lost_wrong += round_lost;
+        if (round.guess_country === code) { lost_right += round_lost; if (round.guess_country != null) right_km.push(round.km); }
+        if (round.guess_country != null) { tagged++; if (round.guess_country === code) right++; }
+        if (round.vs != null) vs.push(round.vs);
+      }
+      return { code, n: list.length, avg: score_sum / list.length, good: good / list.length, lost, lost_wrong, lost_right,
+        hit: tagged ? right / tagged : null,
+        region: right_km.length >= 3 ? median(right_km) : null, // region guessing: median km off in the rounds you got the country right
+        vs: vs.length ? mean(vs) : null };
+    });
+  }
+  // best/worst by one plain stat at a time, picked with the switch; a country needs a few rounds to be ranked
+  const METRICS = {
+    hit: { get: x => x.hit, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'how often your guess lands in the country' },
+    region: { get: x => x.region, format: v => format_int(v) + ' km', bar: (v, max) => 1 - v / (max * 1.1), higher_is_better: false, sub: 'median km off, in rounds you got the country right' },
+    s: { get: x => x.avg, format: format_int, bar: v => v / 5000, higher_is_better: true, sub: 'avg score per round' },
+    good: { get: x => x.good, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'share of rounds scoring 4,500+' },
+    vs: { get: x => x.vs, format: v => signed(Math.round(v)), bar: v => (v + 2000) / 4000, higher_is_better: true, sub: 'avg points you gain or lose vs your opponent per round (the damage you deal)' },
+  };
+  function render_best_worst() {
+    const metric = METRICS[country_metric], countries = view.countries;
+    const min_rounds = Math.min(5, max_of(countries.map(x => x.n), 1));
+    const ranked = countries.filter(x => x.n >= min_rounds && x.code && metric.get(x) != null)
+      .sort((a, b) => (metric.higher_is_better ? 1 : -1) * (metric.get(b) - metric.get(a)) || b.n - a.n);
+    const max = max_of(ranked.map(metric.get), 1);
+    const row = (x, i, color) => `<div class="pt-crow"><span class="pt-rank">${i + 1}</span>${flag(x.code)}
+      <span class="pt-cname">${country_name(x.code)}<small>${count(x.n, 'round')}</small></span>
+      <span class="pt-meter"><span style="width:${100 * Math.min(1, metric.bar(metric.get(x), max))}%;background:${color}"></span></span><b class="tabular">${metric.format(metric.get(x))}</b></div>`;
+    const best_count = Math.min(5, Math.ceil(ranked.length / 2)); // split so a country never shows up in both lists
+    const none = empty_box(view.rounds.length ? 'a country shows up here after a few rounds in it.' : 'no rounds in these filters.');
+    el('best').innerHTML = ranked.slice(0, best_count).map((x, i) => row(x, i, palette.mint)).join('') || none;
+    el('worst').innerHTML = ranked.slice(best_count).reverse().slice(0, 5).map((x, i) => row(x, i, palette.pink)).join('') || none;
+    el('minn').textContent = `${metric.sub} · min ${count(min_rounds, 'round')}`;
+  }
+
+  // the "every country" table: sortable, paged
+  let table_rows = [], table_page = 0, duel_rows = [], duel_page = 0, total_lost = 1, max_lost = 1;
+  const TABLE_PAGE_SIZE = 10, DUEL_PAGE_SIZE = 6;
+  const SORT_KEYS = { name: x => country_name(x.code), n: x => -x.n, s: x => -x.avg, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lost };
+  function render_country_table() {
+    const key = SORT_KEYS[sort_by];
+    table_rows = view.countries.slice().sort((a, b) => { const p = key(a), q = key(b); return sort_dir * (typeof p === 'string' ? p.localeCompare(q) : p - q); });
+    total_lost = 0; max_lost = 1;
+    for (const x of table_rows) { total_lost += x.lost; max_lost = Math.max(max_lost, x.lost); }
+    render_table_page();
+    root.querySelectorAll('th[data-s]').forEach(th => { th.classList.toggle('pt-on', th.dataset.s === sort_by); th.classList.toggle('pt-asc', th.dataset.s === sort_by && sort_dir < 0); });
+  }
   // pages: a fixed number of rows (padded), so the cards keep their height while you flip through
-  let allCC = [], allDuels = [], ccPage = 0, duelPage = 0, allLost = 1, maxLost = 1;
-  const CC_N = 10, DUEL_N = 6;
-  function pager(id, n, per, page, go) {
-    const pages = Math.max(1, Math.ceil(n / per)), el = $(id);
-    el.hidden = pages < 2;
+  function pager(id, count, per_page, page, go_to) {
+    const pages = Math.max(1, Math.ceil(count / per_page)), box = el(id);
+    box.hidden = pages < 2;
     page = Math.min(page, pages - 1); // filters can shrink the list under you
-    el.innerHTML = `<button data-p="-1" aria-label="previous page"${page ? '' : ' disabled'}>‹</button><span class="pt-meta tabular">${page + 1} / ${pages}</span>` +
+    box.innerHTML = `<button data-p="-1" aria-label="previous page"${page ? '' : ' disabled'}>‹</button><span class="pt-meta tabular">${page + 1} / ${pages}</span>` +
       `<button data-p="1" aria-label="next page"${page < pages - 1 ? '' : ' disabled'}>›</button>`;
-    el.onclick = e => { const b = e.target.closest('[data-p]'); if (b && !b.disabled) go(page + +b.dataset.p); };
+    box.onclick = event => { const button = event.target.closest('[data-p]'); if (button && !button.disabled) go_to(page + +button.dataset.p); };
     return page;
   }
-  function renderCC() {
-    ccPage = pager('cc-pages', allCC.length, CC_N, ccPage, p => { ccPage = p; renderCC(); });
-    const rows = allCC.slice(ccPage * CC_N, ccPage * CC_N + CC_N);
-    $('cc').innerHTML = rows.map(x => `<tr><td><span class="pt-cell">${flag(x.c)}${cname(x.c)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${n0(x.lw)} · wrong region ${n0(x.lr)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lt / maxLost}%">${x.lw ? `<span class="pt-sw-wrong" style="flex:${x.lw}"></span>` : ''}${x.lr ? `<span class="pt-sw-right" style="flex:${x.lr}"></span>` : ''}</span></span><span class="pt-w tabular">${n0(x.lt)}</span><span class="pt-share tabular">${Math.round(100 * x.lt / (allLost || 1))}%</span></td>
-      <td class="pt-num"><span class="pt-bar" style="--v:${x.s / 50}%"></span><span class="pt-w">${n0(x.s)}</span></td><td class="pt-num">${Math.round(100 * x.good)}%</td>
-      <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : n0(x.region) + ' km'}</td></tr>`).join('') +
-      (allCC.length ? '' : '<tr class="pt-emptyrow"><td colspan="7">no rounds in these filters.</td></tr>') +
-      (allCC.length > CC_N ? '<tr class="pt-pad"><td colspan="7">&nbsp;</td></tr>'.repeat(CC_N - rows.length) : '');
-  }
-  function renderDuels() {
-    duelPage = pager('duel-pages', allDuels.length, DUEL_N, duelPage, p => { duelPage = p; renderDuels(); });
-    const P = { pink: tok('p-pink'), mint: tok('p-mint') }, rows = allDuels.slice(duelPage * DUEL_N, duelPage * DUEL_N + DUEL_N);
-    // hp by round: every duel fills the full width, one equal step per round (the duration is in the text);
-    // hp drops where each round ends, and a faint tick marks every round boundary
-    const len = u => u[7] ?? (g => g.length ? Math.max(...g.map(r => r[T])) - u[0] : null)(roundsOf[u[1]] || []); // older duels: estimate from your last guess
-    const W = 160, Y = (u, h) => (30 - Math.max(0, h) / u[5] * 28).toFixed(1);
-    const hp = (u, k, xs) => u[6].reduce((p, x, i) => p + ` ${xs[i]},${Y(u, i ? u[6][i - 1][k] : u[5])} ${xs[i]},${Y(u, x[k])}`, `0,${Y(u, u[5])}`);
-    $('duels').innerHTML = rows.map(u => {
-      const e = byGid[u[1]], d = e && e[3] - e[2];
-      const secs = len(u), xs = u[6].map((_, i) => ((i + 1) / u[6].length * W).toFixed(1));
-      return `<div class="pt-drow${gameSel === u[1] ? ' pt-on' : ''}" data-game="${esc(u[1])}" title="show this duel on the map">
-        <span class="pt-cname" title="${esc(u[4])}">${day(u[0])} · ${esc(u[3])}<small>${u[6].length} rounds${secs ? ` · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}` : ''}</small></span>
-        <svg viewBox="0 0 160 32" class="pt-hp" aria-hidden="true">${xs.slice(0, -1).map(x => `<line x1="${x}" y1="0" x2="${x}" y2="31" class="pt-hptick"/>`).join('')}
-          <line x1="0" y1="30.5" x2="${xs.at(-1)}" y2="30.5" class="pt-hp0"/><polyline points="${hp(u, 3, xs)}" stroke="${P.pink}"/><polyline points="${hp(u, 2, xs)}" stroke="${P.mint}"/></svg>
-        <span class="pt-opp">${vs(u)}</span>
-        <b class="tabular ${tone(d)}">${signed(d)}</b></div>`;
-    }).join('') + (allDuels.length > DUEL_N ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_N - rows.length) : '') ||
-      emptyBox('play a ranked duel and it shows up here.');
+  function render_table_page() {
+    table_page = pager('cc-pages', table_rows.length, TABLE_PAGE_SIZE, table_page, page => { table_page = page; render_table_page(); });
+    const page_rows = table_rows.slice(table_page * TABLE_PAGE_SIZE, (table_page + 1) * TABLE_PAGE_SIZE);
+    el('cc').innerHTML = page_rows.map(x => `<tr><td><span class="pt-cell">${flag(x.code)}${country_name(x.code)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${format_int(x.lost_wrong)} · wrong region ${format_int(x.lost_right)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / max_lost}%">${x.lost_wrong ? `<span class="pt-sw-wrong" style="flex:${x.lost_wrong}"></span>` : ''}${x.lost_right ? `<span class="pt-sw-right" style="flex:${x.lost_right}"></span>` : ''}</span></span><span class="pt-w tabular">${format_int(x.lost)}</span><span class="pt-share tabular">${Math.round(100 * x.lost / (total_lost || 1))}%</span></td>
+      <td class="pt-num"><span class="pt-bar" style="--v:${x.avg / 50}%"></span><span class="pt-w">${format_int(x.avg)}</span></td><td class="pt-num">${Math.round(100 * x.good)}%</td>
+      <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : format_int(x.region) + ' km'}</td></tr>`).join('') +
+      (table_rows.length ? '' : '<tr class="pt-emptyrow"><td colspan="7">no rounds in these filters.</td></tr>') +
+      (table_rows.length > TABLE_PAGE_SIZE ? '<tr class="pt-pad"><td colspan="7">&nbsp;</td></tr>'.repeat(TABLE_PAGE_SIZE - page_rows.length) : '');
   }
 
-  // the panel under the map: a round (click a dot) or a whole duel (click a duel)
+  // progress: one chart, rating or score
+  function render_progress() {
+    const { since, ratings: shown, rounds: shown_rounds, scores } = view;
+    const all_modes = ratings.filter(rating => rating.time >= since); // overall rating: every mode
+    const empty = progress_view === 'rating' ? shown.length < 2 : progress_view === 'overall' ? all_modes.length < 2 : shown_rounds.length < 2;
+    el('prog-empty').hidden = !empty; el('prog').style.visibility = empty ? 'hidden' : '';
+    const key = view.key + '|' + progress_view;
+    if (progress_view !== 'score') {
+      // one evenly spaced point per logged duel (its rating after). every duel also stores the rating before it: when that
+      // doesn't match the previous logged duel's "after", the rating moved in between (decay, or a duel pinsight didn't log),
+      // so the step into that duel is drawn dotted. the difference is never counted as a duel's result
+      const overall = progress_view === 'overall', source = overall ? all_modes : shown;
+      const after = overall ? rating => rating.rating_after : rating_after, before = overall ? rating => rating.rating_before : rating_before;
+      const points = thin(source.map((rating, i) => ({ rating, y: after(rating), gap: i ? before(rating) - after(source[i - 1]) : 0 })), 400);
+      const color = overall ? palette.lav : { moving: palette.peach, nm: palette.mint, nmpz: palette.pink }[mode];
+      const tooltip = { ...CHART_OPTIONS.plugins.tooltip, filter: item => item.datasetIndex === 1, // the fill layer has no tooltip
+        callbacks: { footer: ([item]) => { const p = item && points[item.dataIndex]; return p?.gap ? `${signed(p.gap)} between the previous logged duel and this one` : ''; } } };
+      const values = points.map(p => p.y), label = overall ? 'overall rating' : `${mode} rating`;
+      chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
+        data: { labels: points.map(p => short_date(p.rating.time)),
+          // a dashed segment splits chart.js's fill into strips, so the fill is its own borderless layer under the line
+          datasets: [{ ...line(label, values, 'transparent', color + '1c'), borderWidth: 0, pointHoverRadius: 0 },
+            { ...line(label, values, color), segment: { borderDash: s => points[s.p1DataIndex]?.gap ? [3, 4] : undefined } }] } });
+    } else {
+      const window_size = Math.min(50, Math.max(5, shown_rounds.length >> 2));
+      chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, scales: axes('rounds, oldest → newest', `avg score (last ${window_size} rounds)`, { min: 0, max: 5000 }) },
+        data: { labels: thin(shown_rounds).map(round => short_date(round.time)), datasets: [line(`avg score · rolling ${window_size} rounds`, thin(rolling_mean(scores, window_size)), palette.blue, palette.blue + '22')] } });
+    }
+  }
+
+  // practice map: the n worst rounds in the filters
+  function render_worst_export() {
+    worst = view.rounds.slice().sort((a, b) => a.score - b.score).slice(0, +el('n').value || 0);
+    el('export').disabled = !worst.length;
+  }
+
+  // duel history: hp by round. every duel fills the full width, one equal step per round (the duration is in the text);
+  // hp drops where each round ends, and a faint tick marks every round boundary
+  function render_duel_list() {
+    duel_rows = view.duels.slice().reverse();
+    render_duel_page();
+  }
+  function render_duel_page() {
+    duel_page = pager('duel-pages', duel_rows.length, DUEL_PAGE_SIZE, duel_page, page => { duel_page = page; render_duel_page(); });
+    const page_rows = duel_rows.slice(duel_page * DUEL_PAGE_SIZE, (duel_page + 1) * DUEL_PAGE_SIZE);
+    const length = duel => duel.seconds ?? (list => list.length ? max_of(list.map(round => round.time)) - duel.time : null)(rounds_of[duel.game_id] || []); // older duels: estimated from your last guess
+    const WIDTH = 160, y = (duel, hp) => (30 - Math.max(0, hp) / duel.start_hp * 28).toFixed(1);
+    const hp_line = (duel, side, xs) => duel.rounds.reduce((points, r, i) => points + ` ${xs[i]},${y(duel, i ? duel.rounds[i - 1][side] : duel.start_hp)} ${xs[i]},${y(duel, r[side])}`, `0,${y(duel, duel.start_hp)}`);
+    el('duels').innerHTML = page_rows.map(duel => {
+      const change = rating_change(rating_of[duel.game_id]), seconds = length(duel);
+      const xs = duel.rounds.map((_, i) => ((i + 1) / duel.rounds.length * WIDTH).toFixed(1));
+      return `<div class="pt-drow${selected_game === duel.game_id ? ' pt-on' : ''}" data-game="${escape_html(duel.game_id)}" title="show this duel on the map">
+        <span class="pt-cname" title="${escape_html(duel.map)}">${when(duel.time)}<small>${count(duel.rounds.length, 'round')}${seconds ? ` · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : ''}</small></span>
+        <svg viewBox="0 0 160 32" class="pt-hp" aria-hidden="true">${xs.slice(0, -1).map(x => `<line x1="${x}" y1="0" x2="${x}" y2="31" class="pt-hptick"/>`).join('')}
+          <line x1="0" y1="30.5" x2="${xs.at(-1)}" y2="30.5" class="pt-hp0"/><polyline points="${hp_line(duel, 'their_hp', xs)}" stroke="${palette.pink}"/><polyline points="${hp_line(duel, 'my_hp', xs)}" stroke="${palette.mint}"/></svg>
+        <span class="pt-opp">${ratings_vs(duel)}</span>
+        <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
+    }).join('') + (duel_rows.length > DUEL_PAGE_SIZE ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_PAGE_SIZE - page_rows.length) : '') ||
+      empty_box('play a ranked duel and it shows up here.');
+  }
+
+  // ---------- selection: a round (click a dot) or a whole duel (click a duel) ----------
   const panel = (title, sub, stats, link) => {
-    $('detail').classList.remove('pt-idle');
-    $('pinfo').innerHTML = `<div class="pt-pmain"><div class="pt-ptitle">${title}</div>${sub}</div><div class="pt-pstats">${stats.join('')}</div>
+    el('detail').classList.remove('pt-idle');
+    el('pinfo').innerHTML = `<div class="pt-pmain"><div class="pt-ptitle">${title}</div>${sub}</div><div class="pt-pstats">${stats.join('')}</div>
       ${link}<button class="pt-pclose" data-unpick aria-label="close" title="close (esc)">✕</button>`;
   };
-  let psel = null;
-  function pick(r) {
-    psel = r;
-    const miss = r.gc && r.gc !== r[CC];
-    const gm = `https://www.google.com/maps/@?api=1&map_action=pano&pano=${encodeURIComponent(r[PANO] || '')}&viewpoint=${r[LAT]},${r[LNG]}&heading=${r[HD] || 0}`;
-    panel(`${flag(r[CC])}<span>${cname(r[CC])}</span>`,
-      `${r.gc ? `<div class="pt-pguess ${miss ? 'pt-miss' : 'pt-hit'}">${miss ? `${flag(r.gc)}you guessed ${cname(r.gc)}` : 'right country'}</div>` : ''}
-       <span class="pt-label">${day(r[T])} · ${esc(r[MODE])}</span>`,
-      [stat('score', `<i class="pt-sw" style="background:rgb(${lastCol(r)})"></i>${n0(r[SC])}`), stat('off by', `${n0(r[KM])} km`), stat('time', `${r[SEC]}s`)],
-      `<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${gm}">open in google maps ↗</a>`);
-    drawSel();
+  function show_round(round) {
+    selected_round = round;
+    const missed = round.guess_country && round.guess_country !== round.country;
+    const street_view = `https://www.google.com/maps/@?api=1&map_action=pano&pano=${encodeURIComponent(round.pano || '')}&viewpoint=${round.lat},${round.lng}&heading=${round.heading || 0}`;
+    panel(`${flag(round.country)}<span>${country_name(round.country)}</span>`,
+      `${round.guess_country ? `<div class="pt-pguess ${missed ? 'pt-miss' : 'pt-hit'}">${missed ? `${flag(round.guess_country)}you guessed ${country_name(round.guess_country)}` : 'right country'}</div>` : ''}
+       <span class="pt-label">${when(round.time)} · ${escape_html(round.mode)}</span>`,
+      [stat('score', `<i class="pt-sw" style="background:${score_rgb(round)}"></i>${format_int(round.score)}`), stat('off by', `${format_int(round.km)} km`), stat('time', `${round.seconds}s`)],
+      `<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${street_view}">open in google maps ↗</a>`);
+    draw_selection();
   }
-  function gameInfo() {
-    const u = U.find(u => u[1] === gameSel), e = byGid[gameSel];
-    if (!u) return;
-    panel(`<span>${day(u[0])} · ${esc(u[3])}</span>`, `<span class="pt-label">${u[6].length} rounds · click a dot for that round</span>`,
-      [stat('avg score', n0(avg(R.filter(r => r[GID] === gameSel).map(r => r[SC])))), stat('you vs them', vs(u), 'pt-opp'), stat('rating', signed(e && e[3] - e[2]), tone(e && e[3] - e[2]))],
-      `<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(u[1])}/summary">duel summary ↗</a>`);
+  function show_game() {
+    const duel = duel_of[selected_game], change = rating_change(rating_of[selected_game]);
+    if (!duel) return;
+    panel(`<span>${when(duel.time)}</span>`, `<span class="pt-label">${escape_html(duel.mode)} · ${count(duel.rounds.length, 'round')} · click a dot for that round</span>`,
+      [stat('avg score', format_int(mean((rounds_of[selected_game] || []).map(round => round.score)))), stat('you vs them', ratings_vs(duel), 'pt-opp'), stat('rating', signed(change), tone(change))],
+      `<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(duel.game_id)}/summary">duel summary ↗</a>`);
   }
-  const selectGame = id => {
-    gameSel = gameSel === id ? '' : id; psel = null;
-    draw();
-    if (!gameSel) return unpick();
-    gameInfo();
+  const render_game_selection = () => { render_map(); render_duel_page(); };
+  function select_game(id) { // the same duel again: back to all rounds
+    selected_game = selected_game === id ? '' : id; selected_round = null;
+    render_game_selection();
+    if (!selected_game) return deselect();
+    show_game();
     root.querySelector('.pt-mapcard').scrollIntoView({ behavior: 'smooth', block: 'start' });
-    fit(R.filter(r => r[GID] === gameSel).flatMap(r => r[GLAT] != null ? [[r[LNG], r[LAT]], [r[GLNG], r[GLAT]]] : [[r[LNG], r[LAT]]]), 5);
-  };
-
-  // the selected round: its dot drawn bigger with a white edge, plus a small white dot for the guess and the line (drawn under the dots, so every other dot stays clickable)
-  function drawSel() {
-    const r = psel, g = gameSel ? R.filter(x => x[GID] === gameSel && x[GLAT] != null) : [];
-    const sel = r && r[GLAT] != null && !g.includes(r) ? [r] : [];
-    put('ring', r ? [pt([r[LNG], r[LAT]], { c: `rgb(${lastCol(r)})` })] : []);
-    put('lines', [...g.map(x => gline(x, x === r ? .85 : .45, x === r ? 2 : 1.25)), ...sel.map(x => gline(x, .85, 2))]);
-    put('guesses', [...g.map(x => pt([near(x[LNG], x[GLNG]), x[GLAT]], { r: x === r ? 4 : 3 })), ...sel.map(x => pt([near(x[LNG], x[GLNG]), x[GLAT]], { r: 4 }))]);
+    fit((rounds_of[selected_game] || []).flatMap(round => round.guess_lat != null ? [[round.lng, round.lat], [round.guess_lng, round.guess_lat]] : [[round.lng, round.lat]]), 5);
   }
-  function unpick() {
-    if (psel && gameSel) { psel = null; drawSel(); return gameInfo(); }
-    if (gameSel) { gameSel = ''; psel = null; $('detail').classList.add('pt-idle'); return draw(); }
-    $('detail').classList.add('pt-idle'); psel = null;
-    drawSel();
+  // the selected round: its dot drawn bigger with a white edge, plus a small white dot for the guess and the line
+  // (drawn under the dots, so every other dot stays clickable). a selected duel shows every round's guess
+  function draw_selection() {
+    const round = selected_round, game_rounds = selected_game ? (rounds_of[selected_game] || []).filter(r => r.guess_lat != null) : [];
+    const lone = round && round.guess_lat != null && !game_rounds.includes(round) ? [round] : [];
+    put('ring', round ? [point([round.lng, round.lat], { c: score_rgb(round) })] : []);
+    put('lines', [...game_rounds.map(r => guess_line(r, r === round ? .85 : .45, r === round ? 2 : 1.25)), ...lone.map(r => guess_line(r, .85, 2))]);
+    put('guesses', [...game_rounds.map(r => point(guess_point(r), { r: r === round ? 4 : 3 })), ...lone.map(r => point(guess_point(r), { r: 4 }))]);
   }
-  $('pinfo').addEventListener('click', e => {
-    const b = e.target.closest('button'); if (!b) return;
-    if ('unpick' in b.dataset) unpick();
-  });
-  const pickKeys = e => {
-    if (root.classList.contains('pt-away') || $('detail').classList.contains('pt-idle') || e.target.closest?.('input,textarea')) return;
-    if (e.key === 'Escape') unpick(); else return;
-    e.preventDefault(); e.stopPropagation();
+  function deselect() { // one step back: round in a duel → the duel → nothing
+    if (selected_round && selected_game) { selected_round = null; draw_selection(); return show_game(); }
+    el('detail').classList.add('pt-idle');
+    if (selected_game) { selected_game = ''; selected_round = null; return render_game_selection(); }
+    selected_round = null;
+    draw_selection();
+  }
+  el('pinfo').addEventListener('click', event => { if (event.target.closest('[data-unpick]')) deselect(); });
+  const on_escape = event => {
+    if (event.key !== 'Escape' || root.classList.contains('pt-away') || el('detail').classList.contains('pt-idle') || event.target.closest?.('input,textarea')) return;
+    event.preventDefault(); event.stopPropagation();
+    deselect();
   };
-  document.addEventListener('keydown', pickKeys, true);
+  document.addEventListener('keydown', on_escape, true);
 
   // ---------- controls ----------
-  const bar = root.querySelector('.pt-filterbar');
-  root.querySelector('.pt-scroller').addEventListener('scroll', e => bar.classList.toggle('pt-stuck', e.target.scrollTop > bar.offsetTop - 1), { passive: true });
-  const setLog = () => { $('log').textContent = D.on ? 'auto import on' : 'auto import off'; $('log').title = D.on ? 'ranked duels are saved as you play, and missed ones are picked up from your activity feed. click to pause' : 'click to turn auto import back on'; $('log').classList.toggle('pt-off', !D.on); };
-  setLog();
-  $('close').onclick = () => post({ pt: 'close' });
-  $('log').onclick = () => { post({ pt: 'toggle' }); D.on = !D.on; setLog(); };
-  const seg = (attr, fn) => root.querySelectorAll(`[${attr}]`).forEach(b => b.onclick = () => {
-    fn(b.getAttribute(attr));
-    root.querySelectorAll(`[${attr}]`).forEach(x => x.classList.toggle('pt-on', x === b));
-    draw();
+  const filter_bar = root.querySelector('.pt-filterbar');
+  root.querySelector('.pt-scroller').addEventListener('scroll', event => filter_bar.classList.toggle('pt-stuck', event.target.scrollTop > filter_bar.offsetTop - 1), { passive: true });
+  const show_logging = () => {
+    el('log').textContent = data.logging_on ? 'auto import on' : 'auto import off';
+    el('log').title = data.logging_on ? 'ranked duels are saved as you play, and missed ones are picked up from your activity feed. click to pause' : 'click to turn auto import back on';
+    el('log').classList.toggle('pt-off', !data.logging_on);
+  };
+  show_logging();
+  el('close').onclick = () => send({ pt: 'close' });
+  el('log').onclick = () => { send({ pt: 'toggle_logging' }); data.logging_on = !data.logging_on; show_logging(); };
+  // a segmented control: one button per value, the picked one highlighted
+  const segmented = (attribute, on_pick) => root.querySelectorAll(`[${attribute}]`).forEach(button => button.onclick = () => {
+    root.querySelectorAll(`[${attribute}]`).forEach(other => other.classList.toggle('pt-on', other === button));
+    on_pick(button.getAttribute(attribute));
   });
-  seg('data-prog', v => (prog = v));
-  seg('data-ccm', v => (ccMetric = v));
-  root.querySelector(`[data-cb="${D.cb ? 1 : 0}"]`).classList.add('pt-on');
-  seg('data-cb', v => { root.classList.toggle('pt-cb', v === '1'); post({ pt: 'cb', on: v === '1' }); for (const c of Object.values(charts)) c.fkey = null; });
-  root.querySelector(`[data-mode="${modeSel}"]`).classList.add('pt-on');
-  seg('data-mode', v => { modeSel = v; window.__ptMode = { m: v, last: lastId }; });
-  $('elo-modes').onclick = e => { const b = e.target.closest('[data-pickmode]'); if (b) root.querySelector(`[data-mode="${b.dataset.pickmode}"]`).click(); };
+  segmented('data-mode', value => { mode = value; window.__pinsight_mode = { mode: value, last: latest_id }; render_all(); });
+  root.querySelector(`[data-mode="${mode}"]`).classList.add('pt-on');
+  segmented('data-range', value => { range_days = +value; render_all(); });
+  segmented('data-prog', value => { progress_view = value; render_progress(); });
+  segmented('data-ccm', value => { country_metric = value; render_best_worst(); });
+  root.querySelector(`[data-cb="${data.colorblind ? 1 : 0}"]`).classList.add('pt-on');
+  segmented('data-cb', value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forget_charts(); render_all(); });
+  el('elo-modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) root.querySelector(`[data-mode="${pill.dataset.pickmode}"]`).click(); };
   // the chart's info button: a <details>, closed again by any click outside it
-  root.addEventListener('click', e => root.querySelectorAll('details.pt-info[open]').forEach(d => d.contains(e.target) || d.removeAttribute('open')));
-  $('gchip').onclick = () => selectGame(gameSel);
-  $('duels').addEventListener('click', e => { const g = e.target.closest('[data-game]'); if (g) selectGame(g.dataset.game); });
+  root.addEventListener('click', event => root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')));
+  el('gchip').onclick = () => select_game(selected_game);
+  el('duels').addEventListener('click', event => { const row = event.target.closest('[data-game]'); if (row) select_game(row.dataset.game); });
+  root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { // click again to flip
+    sort_dir = sort_by === th.dataset.s ? -sort_dir : 1; sort_by = th.dataset.s; table_page = 0;
+    render_country_table();
+  });
+  el('n').onchange = render_worst_export;
 
-  seg('data-range', v => (range = +v));
-  root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { sortDir = sortBy === th.dataset.s ? -sortDir : 1; sortBy = th.dataset.s; ccPage = 0; draw(); }); // click again to flip
-  $('n').onchange = draw;
-
-  $('export').onclick = () => save(`pinsight-worst-${worst.length}.json`, { name: `${D.nick || 'pinsight'} · worst locations`,
-    customCoordinates: worst.map(r => ({ lat: r[LAT], lng: r[LNG], heading: r[HD], pitch: r[PT], zoom: r[ZM], panoId: r[PANO] })) });
-  $('backup').onclick = () => { save(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: D.R, E: D.E, U: D.U }); post({ pt: 'backedup' }); };
-  $('backup').disabled = !R.length;
+  el('export').onclick = () => download(`pinsight-worst-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · worst locations`,
+    customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
+  el('backup').onclick = () => { download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: data.R, E: data.E, U: data.U }); send({ pt: 'backed_up' }); };
+  el('backup').disabled = !rounds.length;
   // shortcut: click, then press the key you want (esc cancels)
-  const showKey = () => { $('hotkey').textContent = D.hotkey || '`'; $('close').title = `close (${D.hotkey || '`'})`; };
-  showKey();
-  $('hotkey').onclick = () => {
-    $('hotkey').textContent = 'press a key…';
-    addEventListener('keydown', function grab(e) {
-      removeEventListener('keydown', grab, true);
+  const show_hotkey = () => { el('hotkey').textContent = data.hotkey; el('close').title = `close (${data.hotkey})`; };
+  show_hotkey();
+  el('hotkey').onclick = () => {
+    el('hotkey').textContent = 'press a key…';
+    addEventListener('keydown', function capture_key(event) {
+      removeEventListener('keydown', capture_key, true);
       if (closed || root.classList.contains('pt-away')) return; // closed before a key came: that key belongs to the page
-      e.preventDefault(); e.stopPropagation();
-      if (e.key !== 'Escape' && e.key.length === 1) { D.hotkey = e.key; post({ pt: 'hotkey', key: e.key }); }
-      showKey();
+      event.preventDefault(); event.stopPropagation();
+      if (event.key !== 'Escape' && event.key.length === 1) { data.hotkey = event.key; send({ pt: 'hotkey', key: event.key }); }
+      show_hotkey();
     }, true);
   };
-  const twoStep = (btn, ask, go) => btn.onclick = () => {
-    if (!btn.classList.contains('pt-arm')) { const t = btn.textContent; btn.classList.add('pt-arm'); btn.textContent = ask;
-      return setTimeout(() => { if (btn.isConnected) { btn.classList.remove('pt-arm'); btn.textContent = t; } }, 4000); }
-    go();
+  const confirm_first = (button, question, action) => button.onclick = () => { // first click arms, a second within 4 s confirms
+    if (!button.classList.contains('pt-arm')) {
+      const label = button.textContent;
+      button.classList.add('pt-arm'); button.textContent = question;
+      return setTimeout(() => { if (button.isConnected) { button.classList.remove('pt-arm'); button.textContent = label; } }, 4000);
+    }
+    action();
   };
-  twoStep($('wipe'), 'click to confirm', () => post({ pt: 'wipe' }));
-  $('wipe').disabled = !D.R.length && !D.E.length;
-  $('forget').onclick = () => { post({ pt: 'forget' }); $('forget').textContent = 'done'; $('forget').disabled = true; };
-  $('restore').onchange = async e => {
-    const f = e.target.files[0];
-    if (!f) return;
-    try { const j = JSON.parse(await f.text()); post({ pt: 'restore', R: j.R, E: j.E, U: j.U }); }
-    catch { $('stat').textContent = "couldn't read that file. pick a pinsight backup."; }
+  confirm_first(el('wipe'), 'click to confirm', () => send({ pt: 'delete_local' }));
+  el('wipe').disabled = !data.R.length && !data.E.length;
+  el('forget').onclick = () => { send({ pt: 'retry_skipped' }); el('forget').textContent = 'done'; el('forget').disabled = true; };
+  el('restore').onchange = async event => {
+    const file = event.target.files[0];
+    if (!file) return;
+    try { const backup = JSON.parse(await file.text()); send({ pt: 'restore', R: backup.R, E: backup.E, U: backup.U }); }
+    catch { el('stat').textContent = "couldn't read that file. pick a pinsight backup."; }
   };
-  $('stored').textContent = `${U.length.toLocaleString()} ranked duel${U.length === 1 ? '' : 's'} · ${R.length.toLocaleString()} rounds saved in this browser`;
-  function save(name, obj) {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(obj)], { type: 'application/json' }));
-    a.download = name; a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1e4);
+  el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${rounds.length.toLocaleString()} rounds saved in this browser`;
+  function download(name, object) {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(object)], { type: 'application/json' }));
+    link.download = name; link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1e4);
   }
 
-  // everything loads in parallel; charts draw as soon as chart.js is in, the map joins when maplibre is in
-  if (!document.getElementById('pt-font')) {
-    const l = document.createElement('link'); l.id = 'pt-font'; l.rel = 'stylesheet';
-    l.href = 'https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5/index.css'; document.head.append(l);
-  }
+  // ---------- loading libraries ----------
+  // everything loads in parallel; charts draw as soon as chart.js is in, the map joins when maplibre is in.
   // chart.js + maplibre normally arrive pre-injected from tampermonkey's cache; the cdn is only a fallback
-  const CDN = 'https://cdn.jsdelivr.net/npm/';
-  const chartJs = window.Chart ? Promise.resolve() : load(CDN + 'chart.js@4/dist/chart.umd.min.js');
-  if (!document.getElementById('pt-mapcss') && !document.getElementById('pt-lib-mapcss')) {
-    const l = document.createElement('link'); l.id = 'pt-mapcss'; l.rel = 'stylesheet';
-    l.href = CDN + 'maplibre-gl@5/dist/maplibre-gl.css'; document.head.append(l);
+  if (!document.getElementById('pt-font')) {
+    const font = document.createElement('link'); font.id = 'pt-font'; font.rel = 'stylesheet';
+    font.href = 'https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5/index.css'; document.head.append(font);
   }
-  const mapJs = window.maplibregl ? Promise.resolve() : load(CDN + 'maplibre-gl@5/dist/maplibre-gl.js');
-  chartJs.then(() => {
-    applyTheme();
+  const CDN = 'https://cdn.jsdelivr.net/npm/';
+  const chart_js = window.Chart ? Promise.resolve() : load_script(CDN + 'chart.js@4/dist/chart.umd.min.js');
+  if (!document.getElementById('pt-mapcss') && !document.getElementById('pt-lib-mapcss')) {
+    const css = document.createElement('link'); css.id = 'pt-mapcss'; css.rel = 'stylesheet';
+    css.href = CDN + 'maplibre-gl@5/dist/maplibre-gl.css'; document.head.append(css);
+  }
+  const maplibre_js = window.maplibregl ? Promise.resolve() : load_script(CDN + 'maplibre-gl@5/dist/maplibre-gl.js');
+  const apply_theme = () => {
+    Chart.defaults.color = token('muted');
+    Chart.defaults.borderColor = 'transparent';
+    Chart.defaults.font.family = '"Geist Variable", system-ui';
+    forget_charts();
+    render_all();
+  };
+  chart_js.then(() => {
+    apply_theme();
     // charts measure text when drawn; redraw once geist arrives so labels use it and don't clip
-    const F = '500 12px "Geist Variable"';
-    if (!document.fonts.check(F)) document.fonts.load(F).then(() => applyTheme()).catch(() => {});
-  }, () => { root.classList.remove('pt-loading'); $('stat').textContent = "couldn't load charts. you're offline or a script was blocked."; });
-  mapJs.then(async () => {
+    const font = '500 12px "Geist Variable"';
+    if (!document.fonts.check(font)) document.fonts.load(font).then(apply_theme).catch(() => {});
+  }, () => { root.classList.remove('pt-loading'); el('stat').textContent = "couldn't load charts. you're offline or a script was blocked."; });
+  maplibre_js.then(async () => {
     if (closed) return; // a newer dashboard owns the shared map now
-    // one map + one webgl context per tab: re-opening moves the same map node in instead of building a new one
-    if (!window.__ptMap) {
-      const el = document.createElement('div'); el.style.cssText = 'position:absolute;inset:0';
-      $('gmap').append(el); // attached first so the map can measure itself
-      const m = new maplibregl.Map({ container: el, style: STYLE(), center: [10, 20], zoom: 1.2, minZoom: .5,
+    // one map + one webgl context per tab: reopening moves the same map node in instead of building a new one
+    if (!window.__pinsight_map) {
+      const container = document.createElement('div'); container.style.cssText = 'position:absolute;inset:0';
+      el('gmap').append(container); // attached first so the map can measure itself
+      const new_map = new maplibregl.Map({ container, style: map_style(), center: [10, 20], zoom: 1.2, minZoom: .5,
         dragRotate: false, pitchWithRotate: false, attributionControl: { compact: true } });
-      m.touchZoomRotate.disableRotation();
-      const M = window.__ptMap = { el, m, pick: null, hover: null };
+      new_map.touchZoomRotate.disableRotation();
+      const shared = window.__pinsight_map = { container, map: new_map, pick: null, hover: null };
       // events are registered once and call whichever dashboard is open now
-      m.on('click', 'dots', e => M.pick?.(e.features[0].id));
-      m.on('mousemove', 'dots', e => {
-        const id = e.features[0].id;
-        if (M.hover !== id) { if (M.hover != null) m.setFeatureState({ source: 'pts', id: M.hover }, { hover: false }); m.setFeatureState({ source: 'pts', id }, { hover: true }); M.hover = id; }
-        m.getCanvas().style.cursor = 'pointer';
+      const set_hover = (id, on) => new_map.setFeatureState({ source: 'pts', id }, { hover: on });
+      new_map.on('click', 'dots', event => shared.pick?.(event.features[0].id));
+      new_map.on('mousemove', 'dots', event => {
+        const id = event.features[0].id;
+        if (shared.hover !== id) { if (shared.hover != null) set_hover(shared.hover, false); set_hover(id, true); shared.hover = id; }
+        new_map.getCanvas().style.cursor = 'pointer';
       });
-      m.on('mouseleave', 'dots', () => { if (M.hover != null) m.setFeatureState({ source: 'pts', id: M.hover }, { hover: false }); M.hover = null; m.getCanvas().style.cursor = ''; });
-    } else { $('gmap').append(window.__ptMap.el); window.__ptMap.m.resize(); }
-    gmap = window.__ptMap.m;
-    window.__ptMap.app = appId;
-    window.__ptMap.pick = i => lastShown[i] && (lastShown[i] === psel ? unpick() : pick(lastShown[i])); // same dot again: deselect
+      new_map.on('mouseleave', 'dots', () => { if (shared.hover != null) set_hover(shared.hover, false); shared.hover = null; new_map.getCanvas().style.cursor = ''; });
+    } else { el('gmap').append(window.__pinsight_map.container); window.__pinsight_map.map.resize(); }
+    map = window.__pinsight_map.map;
+    window.__pinsight_map.app = app_id;
+    window.__pinsight_map.pick = i => map_rounds[i] && (map_rounds[i] === selected_round ? deselect() : show_round(map_rounds[i])); // the same dot again: deselect
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
-    await new Promise(ok => { const t = () => gmap.getSource('pts') ? ok() : setTimeout(t, 30); t(); });
-    if (!closed) { put('pts', lastPts); drawSel(); } // whatever draw() already worked out
+    await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
+    if (!closed) { put('pts', map_points); draw_selection(); } // whatever render_all already worked out
   }, () => {
-    mapNote = "couldn't load the map. you're offline or a script was blocked.";
-    $('stat').textContent = mapNote;
-    $('gmap').innerHTML = `<div class="pt-empty"><div class="pt-lg">map's off</div><p class="pt-muted">${mapNote}</p></div>`;
+    map_note = "couldn't load the map. you're offline or a script was blocked.";
+    el('stat').textContent = map_note;
+    el('gmap').innerHTML = `<div class="pt-empty"><div class="pt-lg">map's off</div><p class="pt-muted">${map_note}</p></div>`;
   });
 }
 
@@ -1178,7 +1389,7 @@ const HTML = `
     <article class="pt-card pt-mapcard">
       <div id="pt-mapbox">
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
-        <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden></p>
+        <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden>no rounds in these filters.</p>
         <div class="pt-float pt-tl pt-row">
           <div class="pt-legend"><span class="pt-meta">0</span><span class="pt-ramp"></span><span class="pt-meta">5,000</span></div>
         </div>
@@ -1208,7 +1419,7 @@ const HTML = `
   <section class="pt-section"><h2>options</h2>
     <div class="pt-grid pt-optgrid">
       <div class="pt-optcol">
-        <article class="pt-card pt-settings"><h3 class="pt-sh">your data</h3>
+        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>your data</h3></header>
           <div class="pt-set"><div><h3 id="pt-stored"></h3><p class="pt-note">download everything as a file.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-backup">download</button></div>
           <div class="pt-set"><div><h3>load a file</h3><p class="pt-note">adds the duels from a pinsight download. nothing already saved is overwritten.</p></div>
@@ -1216,20 +1427,20 @@ const HTML = `
           <div class="pt-set"><div><h3>delete data in this browser</h3><p class="pt-note">removes every duel saved here. your cloud copy isn't touched: sync now brings it back.</p></div>
             <button class="pt-btn pt-sm pt-danger-btn" type="button" id="pt-wipe">delete</button></div>
         </article>
-        <article class="pt-card pt-settings"><h3 class="pt-sh">practice</h3>
+        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>practice</h3></header>
           <div class="pt-set"><div><h3>practice map</h3><p class="pt-note">your worst rounds (with the filters at the top) as a map file for the geoguessr map maker.</p></div>
             <div class="pt-row"><label class="pt-field"><input id="pt-n" type="number" value="50" min="1"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-export">export</button></div></div>
         </article>
       </div>
       <div class="pt-optcol">
-        <article class="pt-card pt-settings"><h3 class="pt-sh">import</h3>
+        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>import</h3></header>
           <div class="pt-set"><div><h3>import the last year</h3><p class="pt-note">import duels (top right) takes the last 3 months. this goes back a year, as far as geoguessr's activity feed reaches. duels you already have are skipped.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-importall">import year</button></div>
           <div class="pt-set"><div><h3>retry skipped duels</h3><p class="pt-note">forgets which duels pinsight checked and skipped (unranked, team, not finished loading), so the next import looks at them again.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-forget">retry</button></div>
         </article>
-        <article class="pt-card pt-settings"><h3 class="pt-sh">preferences</h3>
+        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>preferences</h3></header>
           <div class="pt-set"><div><h3>keyboard shortcut</h3><p class="pt-note">opens and closes pinsight on geoguessr. click, then press the key you want.</p></div>
             <button class="pt-btn pt-sm pt-sec pt-key" type="button" id="pt-hotkey">\`</button></div>
           <div class="pt-set"><div><h3>colors</h3><p class="pt-note">colorblind uses blue and orange instead of green and pink for good / bad, wins / losses and the map.</p></div>
@@ -1249,7 +1460,7 @@ const CSS = `
 /* tokens */
 #pt{position:fixed;inset:0;z-index:2147483000;overflow:hidden;color-scheme:dark;
   --bg:rgb(8 8 12/.62);--surface:#141418;--raised:#1e1e24;--hover:#26262d;--wash:rgb(255 255 255/.06);--wash-2:rgb(255 255 255/.1);
-  --line:rgb(255 255 255/.09);--line-strong:rgb(255 255 255/.16);--map-land:#232329;--map-water:#141418;
+  --line:rgb(255 255 255/.09);--line-strong:rgb(255 255 255/.16);--map-land:#232329;--map-water:#141418;--map-border:#3a3a41;
   --fg:#f4f4f6;--muted:#c2c3ca;--subtle:#8e909a;
   --p-blue:#9db4ff;--p-lav:#c4b2ff;--p-pink:#f7a8c4;--p-peach:#ffc49e;--p-mint:#97e3c2;--p-yellow:#f3dc8a;
   --accent:#c4b2ff;--accent-hover:#d4c6ff;--accent-fg:#16122a;--pos:#97e3c2;--wrong:#f7a8c4;
@@ -1268,7 +1479,7 @@ const CSS = `
 #pt .pt-spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--wash-2);border-top-color:var(--p-lav);animation:pt-spin .8s linear infinite}
 @keyframes pt-spin{to{transform:rotate(360deg)}}
 #pt .pt-maploading{position:absolute;inset:0;display:grid;place-items:center}
-#pt h1,#pt h2,#pt h3,#pt p{margin:0}
+#pt h2,#pt h3,#pt p{margin:0}
 
 /* layout */
 #pt .pt-scroller{position:absolute;inset:0;overflow:auto} /* scroll here: the blur makes #pt the box fixed children sit in. no mask on this: a full-screen mask is a huge offscreen layer in firefox */
@@ -1283,9 +1494,9 @@ const CSS = `
 #pt .pt-field{display:flex;align-items:center;gap:8px}
 
 /* header + filter bar */
-#pt .pt-top{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:-16px;position:relative;z-index:25}
+#pt .pt-top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px 16px;margin-bottom:-16px;position:relative;z-index:25}
 #pt .pt-syncwrap{position:relative}
-#pt .pt-pop{position:absolute;top:calc(100% + 8px);right:0;width:340px;display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:var(--r-card);
+#pt .pt-pop{position:absolute;top:calc(100% + 8px);right:0;width:min(340px,calc(100vw - 32px));display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:var(--r-card);
   background:var(--surface);border:1px solid var(--line-strong);box-shadow:var(--sh)}
 #pt .pt-brand{display:flex;align-items:baseline;gap:8px;font-size:20px;font-weight:600;letter-spacing:-.03em}
 #pt .pt-slash{color:var(--subtle);font-weight:400}
@@ -1299,7 +1510,7 @@ const CSS = `
 
 /* card */
 #pt .pt-card{position:relative;display:flex;flex-direction:column;gap:14px;min-width:0;padding:20px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line)}
-#pt .pt-ch{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:24px}
+#pt .pt-ch{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 12px;min-height:24px}
 #pt .pt-ch h3{font-size:13px;font-weight:500;color:var(--muted)}
 
 /* type */
@@ -1312,22 +1523,20 @@ const CSS = `
 #pt .pt-bwh{margin-bottom:4px}
 #pt #pt-minn{margin-top:-8px}
 #pt .pt-btn.pt-key{font-family:ui-monospace,monospace;min-width:64px}
-#pt .pt-ch input[type=number]{height:30px;width:60px;border-radius:var(--r-in)}
-#pt .pt-ch .pt-btn{height:30px;padding:0 12px;font-size:12px;border-radius:var(--r-in)}
 #pt .pt-ch .pt-pager{height:30px}
-#pt .pt-foot{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--subtle);text-align:center}#pt .pt-foot a{color:var(--muted)}#pt .pt-foot b{color:var(--muted);font-weight:500}
+#pt .pt-foot{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--subtle);text-align:center}#pt .pt-foot a{color:var(--muted)}
 #pt .pt-settings{gap:0;padding:4px 20px}
 #pt .pt-set{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:16px 0;border-top:1px solid var(--line)}
 #pt .pt-set:first-child{border-top:0}
 #pt .pt-optcol{display:flex;flex-direction:column;gap:12px;min-width:0}#pt .pt-optcol>.pt-card:last-child{flex:1} /* both columns end on the same line */
-#pt .pt-sh{padding:16px 0 4px;font-size:12px!important;font-weight:600!important;letter-spacing:.06em;color:var(--subtle)!important}
+#pt .pt-sh{padding:16px 0 4px}
 #pt .pt-sh+.pt-set{border-top:0}
 #pt .pt-emptybox{display:grid;place-items:center;min-height:72px;padding:16px;border:1px solid var(--line);border-radius:var(--r-inner);background:var(--wash);font-size:13px;color:var(--subtle);text-align:center}
 #pt .pt-set h3{font-size:14px;font-weight:500;color:var(--fg);margin-bottom:2px}
 #pt .pt-set>div:first-child{flex:1;min-width:0}#pt .pt-set>.pt-row{flex:none;flex-wrap:nowrap}
 #pt .pt-set .pt-btn{flex:none;min-width:88px;height:30px;padding:0 12px;font-size:12px;border-radius:var(--r-in)}
 #pt .pt-set input[type=number]{height:30px;width:64px;border-radius:var(--r-in)}
-#pt .pt-btn.pt-danger-btn{background:transparent;color:var(--wrong);border:1px solid rgb(247 168 196/.35)}
+#pt .pt-btn.pt-danger-btn{background:transparent;color:var(--wrong);border:1px solid color-mix(in srgb,var(--wrong) 35%,transparent)}
 #pt .pt-btn.pt-danger-btn:hover,#pt .pt-btn.pt-danger-btn.pt-arm{background:var(--wrong);color:#141418}
 #pt .pt-muted{font-size:14px;color:var(--muted)}
 #pt .pt-note{font-size:12px;color:var(--subtle)}
@@ -1353,8 +1562,8 @@ const CSS = `
 #pt .pt-ccchip::before{display:none}
 #pt .pt-ccchip span{color:var(--subtle);font-size:11px}
 #pt .pt-iconbtn{width:var(--h);height:var(--h);border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--muted);cursor:pointer;font-size:13px}
-#pt .pt-seg{display:flex;align-items:center;height:var(--h);padding:3px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
-#pt .pt-seg button{height:28px;padding:0 12px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:13px;font-weight:500;cursor:pointer}
+#pt .pt-seg{display:flex;align-items:center;max-width:100%;overflow-x:auto;scrollbar-width:none;height:var(--h);padding:3px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
+#pt .pt-seg button{flex:none;white-space:nowrap;height:28px;padding:0 12px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:13px;font-weight:500;cursor:pointer}
 #pt .pt-seg button:hover{color:var(--fg)}
 #pt .pt-seg .pt-on{background:var(--wash-2);color:var(--fg)}
 #pt .pt-input,#pt input[type=number]{height:var(--h);padding:0 14px;border-radius:var(--r-ctl);border:1px solid var(--line-strong);background:var(--raised);color:var(--fg);
@@ -1367,8 +1576,8 @@ const CSS = `
 #pt :is(.pt-btn,.pt-seg button,.pt-chip,.pt-iconbtn,.pt-link,th):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
 
 /* overview */
-#pt .pt-modes{display:flex;gap:6px}
-#pt .pt-pill{display:flex;gap:6px;align-items:center;height:24px;padding:0 8px;border-radius:var(--r-in);background:var(--raised);border:1px solid var(--line);font-size:12px;color:var(--subtle)}
+#pt .pt-modes{display:flex;gap:4px}
+#pt .pt-pill{display:flex;gap:5px;align-items:center;height:24px;padding:0 7px;border-radius:var(--r-in);background:var(--raised);border:1px solid var(--line);font-size:12px;color:var(--subtle)}
 #pt .pt-pill::before{content:"";width:6px;height:6px;border-radius:2px;background:var(--k)}
 #pt .pt-pill b{color:var(--fg);font-weight:600}
 #pt button.pt-pill{font-family:inherit;cursor:pointer}#pt button.pt-pill:hover{background:var(--hover)}
@@ -1377,10 +1586,10 @@ const CSS = `
 #pt .pt-ov2{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:12px}
 #pt .pt-duo{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line)}
 #pt .pt-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:0;padding:4px 0}
-#pt .pt-kpi{display:flex;flex-direction:column;gap:2px;padding:14px 20px}
+#pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
 #pt .pt-kpi:nth-child(3n+2),#pt .pt-kpi:nth-child(3n){border-left:1px solid var(--line)}
 #pt .pt-kpi:nth-child(n+4){border-top:1px solid var(--line)}
-#pt .pt-kpi .pt-meta{min-height:18px}
+#pt .pt-kpi .pt-meta{min-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #pt .pt-seg.pt-sm{height:30px;padding:2px}#pt .pt-seg.pt-sm button{height:24px;padding:0 10px;font-size:12px}
 
 /* activity */
@@ -1391,19 +1600,18 @@ const CSS = `
 #pt .pt-cal i{display:block;aspect-ratio:1;border-radius:3px;background:var(--wash)}
 #pt .pt-cal i:hover{outline:1px solid var(--fg);outline-offset:1px}
 #pt .pt-cal .pt-today{outline:1px solid var(--subtle);outline-offset:1px}
-#pt .pt-l1{background:#c4b2ff38!important}#pt .pt-l2{background:#c4b2ff70!important}#pt .pt-l3{background:#c4b2ffb0!important}#pt .pt-l4{background:var(--p-lav)!important}
+#pt .pt-l1{background:color-mix(in srgb,var(--p-lav) 22%,transparent)!important}#pt .pt-l2{background:color-mix(in srgb,var(--p-lav) 44%,transparent)!important}#pt .pt-l3{background:color-mix(in srgb,var(--p-lav) 69%,transparent)!important}#pt .pt-l4{background:var(--p-lav)!important}
 #pt #pt-cal-sum b{color:var(--fg);font-weight:600}
 
 /* lists: duels + countries share one row rhythm */
 #pt .pt-drow,#pt .pt-crow{display:grid;align-items:center;gap:12px;padding:8px;margin:0 -8px;border-radius:var(--r-inner);border-top:1px solid var(--line)}
 #pt .pt-drow:first-child,#pt .pt-crow:first-child{border-top-color:transparent}
-#pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;cursor:pointer}
+#pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;height:56px;cursor:pointer}
 #pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 96px 72px}
 #pt .pt-drow:hover,#pt .pt-drow.pt-on,#pt .pt-crow:hover{background:var(--wash)}
 #pt .pt-drow b,#pt .pt-crow b{text-align:right;font-weight:600;font-size:14px;white-space:nowrap}
 #pt .pt-cname{display:flex;flex-direction:column;font-size:14px;font-weight:500;line-height:1.25;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cname small{font-size:12px;font-weight:400;color:var(--subtle)}
-#pt .pt-drow{height:56px}
 #pt .pt-drow .pt-cname small{overflow:hidden;text-overflow:ellipsis}
 #pt .pt-pad{pointer-events:none}#pt .pt-pad td{border-top-color:transparent}#pt div.pt-pad{border-top-color:transparent}
 #pt .pt-pager{display:flex;align-items:center;gap:2px;height:28px;padding:0 2px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
@@ -1425,13 +1633,12 @@ const CSS = `
 #pt .pt-flag{width:28px;height:20px;object-fit:contain;object-position:center;display:inline-block;flex:none} /* contain: nepal etc. keep their shape */
 #pt .pt-cell{display:flex;align-items:center;gap:10px}
 #pt .pt-cell .pt-flag{width:22px;height:16px}
-#pt .pt-kpi{min-width:0}#pt .pt-kpi .pt-meta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* points lost: parts sit 2px apart, each 5.8:1+ against the card; wrong = colour, right = neutral grey, so they differ in lightness too (1.7:1, 1.6:1 colorblind), not just hue */
 #pt .pt-split{display:inline-flex;gap:2px;height:8px;vertical-align:middle}#pt .pt-split span{border-radius:2px;min-width:2px}
 #pt .pt-sw-wrong{background:var(--wrong)}#pt .pt-sw-right{background:var(--subtle)}
 #pt .pt-losttd{width:1%;padding-left:24px!important;padding-right:24px!important}#pt .pt-lostth{padding-left:24px!important}
-#pt .pt-lost{display:inline-flex;width:160px;height:8px;margin-right:12px;border-radius:2px;background:var(--wash);vertical-align:middle}#pt .pt-lost .pt-split{height:8px}
+#pt .pt-lost{display:inline-flex;width:160px;height:8px;margin-right:12px;border-radius:2px;background:var(--wash);vertical-align:middle}
 #pt .pt-losttd .pt-w{min-width:64px;text-align:right}
 #pt .pt-share{display:inline-block;min-width:36px;margin-left:10px;text-align:right;color:var(--subtle)}
 #pt .pt-key i.pt-sw-wrong,#pt .pt-key i.pt-sw-right{width:8px;height:8px;border-radius:2px}
@@ -1467,7 +1674,7 @@ const CSS = `
 #pt .pt-mapnote{top:60px;bottom:auto;height:calc(100% - 60px)}
 
 /* map */
-#pt .pt-mapcard{padding:0;gap:0;overflow:hidden;background:var(--map-water)}
+#pt .pt-mapcard{padding:0;gap:0;overflow:hidden;background:var(--map-water);scroll-margin-top:72px} /* clears the sticky filter bar */
 #pt #pt-mapbox{position:relative}
 #pt #pt-gmap{position:relative;height:clamp(380px,56vh,640px);background:var(--map-water)}
 #pt .maplibregl-ctrl-attrib{background:rgb(20 20 24/.75)!important;color:var(--subtle);font-size:10px}
@@ -1476,8 +1683,7 @@ const CSS = `
 #pt .pt-empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-align:center;padding:24px}
 #pt .pt-float{position:absolute;z-index:2}
 #pt .pt-tl{top:12px;left:12px}
-#pt .pt-float .pt-seg,#pt .pt-legend{box-shadow:var(--sh)}
-#pt .pt-legend{display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
+#pt .pt-legend{box-shadow:var(--sh);display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
 #pt .pt-detail{border-top:1px solid var(--line);background:var(--surface)}
 #pt .pt-dempty{display:none;padding:20px 24px;font-size:13px;color:var(--subtle);text-align:center}
@@ -1502,10 +1708,15 @@ const CSS = `
 #pt .pt-form{display:flex;flex-direction:column;gap:8px}
 
 @media (max-width:1000px){#pt .pt-ov{grid-template-columns:1fr}}
-@media (max-width:920px){#pt .pt-ov2{grid-template-columns:1fr}#pt .pt-pinfo{grid-template-columns:1fr}#pt .pt-pstats{border:0;padding:0}
-  }
-@media (max-width:760px){#pt .pt-grid,#pt .pt-ov2,#pt .pt-bw#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}
+@media (max-width:920px){#pt .pt-ov2{grid-template-columns:1fr}#pt .pt-pinfo{grid-template-columns:1fr}#pt .pt-pstats{border:0;padding:0}}
+@media (max-width:760px){#pt .pt-grid,#pt .pt-ov2,#pt .pt-bw{grid-template-columns:1fr}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}
   #pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
-  #pt .pt-drow{grid-template-columns:minmax(0,1fr) 96px auto 40px;gap:12px}#pt .pt-hp{width:96px}#pt .pt-kpis{grid-template-columns:1fr 1fr}}
+  #pt .pt-kpis{grid-template-columns:1fr 1fr}
+  #pt .pt-wrap{padding:16px 12px 48px;gap:24px}#pt .pt-card:not(.pt-kpis,.pt-mapcard,.pt-settings){padding:16px}#pt .pt-settings{padding:4px 16px}
+  #pt .pt-brand{padding-right:48px}#pt #pt-close{position:absolute;top:0;right:0} /* close stays on the brand line */
+  /* a duel row becomes two lines: when + rating change, then hp + ratings */
+  #pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";height:auto;min-height:84px;gap:6px 12px}
+  #pt .pt-drow>.pt-cname{grid-area:when}#pt .pt-drow>b{grid-area:change}#pt .pt-drow>.pt-hp{grid-area:hp;width:100%;max-width:200px}#pt .pt-drow>.pt-opp{grid-area:ratings}
+  #pt .pt-bw{gap:16px}}
 @media (prefers-reduced-motion:reduce){#pt *{transition:none!important;animation:none!important}}
 `;
