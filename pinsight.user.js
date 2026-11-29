@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.4.0
+// @version      1.4.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -728,19 +728,15 @@ function dashboard_app(COLUMNS) {
   }
   // guess country, tagged by the userscript when the round was saved: undefined = not tagged, null = sea, else 'fr' etc.
   for (const round of rounds) round.guess_country = round.guess_country === undefined ? undefined : round.guess_country || null;
-  { // round.vs = your score minus your opponent's in that round; round.hp_lost = the health that round cost you
-    // (the duel's real damage, multiplier included). the duel row holds both scores and both hp; match your score in
-    // order, since a round you didn't guess has no round row
-    const duel_with = Object.fromEntries(all_duels.map(duel => [duel.game_id, duel])), next_index = {};
+  { // round.vs = your score minus your opponent's in that round. the duel row holds both; match your score in order,
+    // since a round you didn't guess has no round row
+    const results_of = Object.fromEntries(all_duels.map(duel => [duel.game_id, duel.rounds])), next_index = {};
     for (const round of rounds) {
-      const duel = duel_with[round.game_id], results = duel?.rounds;
+      const results = results_of[round.game_id];
       if (!results) continue;
       let j = next_index[round.game_id] ?? 0;
       while (j < results.length && results[j].my_score !== round.score) j++;
-      if (j === results.length) continue;
-      round.vs = round.score - results[j].their_score; next_index[round.game_id] = j + 1;
-      const hp_before = j ? results[j - 1].my_hp : duel.start_hp, hp_after = results[j].my_hp;
-      if (typeof hp_before === 'number' && typeof hp_after === 'number') round.hp_lost = Math.max(0, hp_before - hp_after);
+      if (j < results.length) { round.vs = round.score - results[j].their_score; next_index[round.game_id] = j + 1; }
     }
   }
   const by_time = (a, b) => a.time - b.time;
@@ -792,8 +788,8 @@ function dashboard_app(COLUMNS) {
 
   // ---------- state ----------
   const app_id = Math.random(); // tells this dashboard apart from a newer one sharing the map
-  let closed = false, map_note = '', map, charts = {};
-  let range_days = 0, sort_by = 'lost', sort_dir = 1, country_metric = 'hit', progress_view = 'rating', selected_game = '', selected_country = '', selected_round = null;
+  let closed = false, map_note = '', map, charts = {}, worst = [];
+  let range_days = 0, sort_by = 'lost', sort_dir = 1, country_metric = 'hit', progress_view = 'rating', selected_game = '', selected_round = null;
   // always one mode (moving vs nm vs nmpz are too different to pool): your latest duel's; one you pick sticks (in this tab) until your next duel
   const MODES = ['moving', 'nm', 'nmpz'], latest_id = ratings.at(-1)?.game_id, chosen = window.__pinsight_mode;
   let mode = chosen && chosen.last === latest_id ? chosen.mode : ratings.at(-1)?.mode || 'moving';
@@ -828,7 +824,7 @@ function dashboard_app(COLUMNS) {
   const close_app = () => {
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
-    ['pts', 'lines', 'guesses', 'ring', 'heat'].forEach(source => put(source, [])); // nothing left drawing while closed
+    ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
     if (window.__pinsight_map?.app === app_id) window.__pinsight_map.pick = null;
     closed = true;
     document.removeEventListener('keydown', on_escape, true);
@@ -846,7 +842,7 @@ function dashboard_app(COLUMNS) {
   // basemap: openfreemap vector tiles (free, no key), drawn with just what we need: land, water, borders, country names
   const map_style = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
-      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring', 'heat'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
+      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
     layers: [
       { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
@@ -858,12 +854,6 @@ function dashboard_app(COLUMNS) {
           'text-size': ['interpolate', ['linear'], ['zoom'], 1, 10, 5, 13], 'text-max-width': 8 },
         paint: { 'text-color': token('subtle'), 'text-halo-color': token('map-land'), 'text-halo-width': 1 } },
       // our data, bottom to top: glow, lines to guesses, guess pins, the selected ring, then the dots (on top, so all stay clickable)
-      // a focused country: where you guessed, as heat (density) with each guess as a faint dot on top
-      { id: 'heat', type: 'heatmap', source: 'heat', paint: { 'heatmap-radius': ['interpolate', ['linear'], ['zoom'], 1, 12, 6, 30],
-        'heatmap-intensity': ['interpolate', ['linear'], ['zoom'], 1, .5, 6, 1.1], 'heatmap-opacity': .8,
-        // capped at lavender, never white, so the round dots on top stay readable where you guess a lot
-        'heatmap-color': ['interpolate', ['linear'], ['heatmap-density'], 0, 'rgba(0,0,0,0)', .2, rgba(token('p-lav'), .18), .6, rgba(token('p-lav'), .45), 1, rgba(token('p-lav'), .75)] } },
-      { id: 'heat-dots', type: 'circle', source: 'heat', paint: { 'circle-radius': 2, 'circle-color': '#fff', 'circle-opacity': .55 } },
       { id: 'glow', type: 'circle', source: 'pts', paint: { 'circle-radius': 6, 'circle-color': ['get', 'c'], 'circle-opacity': .16 } },
       { id: 'lines', type: 'line', source: 'lines', paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
       { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': '#fff',
@@ -872,7 +862,6 @@ function dashboard_app(COLUMNS) {
       { id: 'dots', type: 'circle', source: 'pts', paint: { 'circle-radius': ['case', ['boolean', ['feature-state', 'hover'], false], 5.5, 3.5],
         'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': ['case', ['boolean', ['feature-state', 'hover'], false], 1.5, 0] } },
     ] });
-  const rgba = (hex, alpha) => `rgba(${hex.match(/\w\w/g).map(x => parseInt(x, 16)).join(',')},${alpha})`;
   const fit = (lng_lats, max_zoom) => {
     if (!map || !lng_lats.length) return;
     let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
@@ -891,7 +880,7 @@ function dashboard_app(COLUMNS) {
     return ramp[i].map((c, j) => Math.round(c + (ramp[i + 1][j] - c) * f));
   };
   const score_rgb = round => { let rgb = color_cache.get(round.score); if (!rgb) color_cache.set(round.score, rgb = `rgb(${score_color(round)})`); return rgb; };
-  let map_rounds = [], map_points = [], heat_points = []; // what the map shows now (point i = map_rounds[i])
+  let map_rounds = [], map_points = []; // what the map shows now (point i = map_rounds[i])
 
   // ---------- rendering ----------
   // render_all: after a filter or theme change. every other control re-renders only the cards it affects.
@@ -912,9 +901,10 @@ function dashboard_app(COLUMNS) {
     render_best_worst();
     render_country_table();
     render_progress();
-    render_practice();
+    render_worst_export();
+    el('n-max').textContent = view.rounds.length.toLocaleString();
+    if (view.rounds.length && +el('n').value > view.rounds.length) el('n').value = view.rounds.length; // never "50 of 27"
     render_duel_list();
-    if (selected_country && !selected_round) show_country(); // its numbers follow the filters
     root.classList.remove('pt-loading');
   }
 
@@ -987,22 +977,16 @@ function dashboard_app(COLUMNS) {
 
   // map: every round as a dot colored by score (a focused duel only changes the map, not the stats)
   function render_map() {
-    map_rounds = selected_game ? rounds_of[selected_game] || [] : selected_country ? view.rounds.filter(round => round.country === selected_country) : view.rounds;
+    map_rounds = selected_game ? rounds_of[selected_game] || [] : view.rounds;
     el('map-empty').hidden = !!map_rounds.length;
     map_points = map_rounds.map((round, i) => point([round.lng, round.lat], { c: score_rgb(round) }, i));
-    heat_points = selected_country ? map_rounds.filter(round => round.guess_lat != null).map(round => point([round.guess_lng, round.guess_lat])) : [];
-    put('pts', map_points); put('heat', heat_points); // the map can arrive after the charts; the sources simply fill in once it's there
-    el('heatkey').hidden = !selected_country;
+    put('pts', map_points); // the map can arrive after the charts; the sources simply fill in once it's there
     draw_selection();
-    render_focus_chip();
+    render_game_chip();
   }
-  // the chip in the filter bar names what the map is focused on (a duel or a country); clicking it clears that
-  function render_focus_chip() {
-    const chip = el('gchip');
-    chip.hidden = !selected_game && !selected_country;
-    chip.title = selected_game ? 'clear duel' : 'clear country';
-    if (selected_game) chip.innerHTML = `${(duel => duel ? when(duel.time) : 'duel')(duel_of[selected_game])}<span aria-hidden="true">✕</span>`;
-    else if (selected_country) chip.innerHTML = `${flag(selected_country)}${country_name(selected_country)}<span aria-hidden="true">✕</span>`;
+  function render_game_chip() {
+    el('gchip').hidden = !selected_game;
+    if (selected_game) el('gchip').innerHTML = `${(duel => duel ? when(duel.time) : 'duel')(duel_of[selected_game])}<span aria-hidden="true">✕</span>`;
   }
 
   // countries: one pass over the rounds per country
@@ -1010,7 +994,7 @@ function dashboard_app(COLUMNS) {
     const by_country = {};
     for (const round of shown) (by_country[round.country || ''] ??= []).push(round);
     return Object.entries(by_country).map(([code, list]) => {
-      let score_sum = 0, good = 0, lost = 0, lost_wrong = 0, lost_right = 0, tagged = 0, right = 0, hp_lost = 0, hp_known = 0;
+      let score_sum = 0, good = 0, lost = 0, lost_wrong = 0, lost_right = 0, tagged = 0, right = 0;
       const right_km = [], vs = [];
       for (const round of list) {
         const round_lost = 5000 - round.score;
@@ -1021,9 +1005,8 @@ function dashboard_app(COLUMNS) {
         if (round.guess_country === code) { lost_right += round_lost; if (round.guess_country != null) right_km.push(round.km); }
         if (round.guess_country != null) { tagged++; if (round.guess_country === code) right++; }
         if (round.vs != null) vs.push(round.vs);
-        if (round.hp_lost != null) { hp_lost += round.hp_lost; hp_known++; }
       }
-      return { code, n: list.length, avg: score_sum / list.length, good: good / list.length, lost, lost_wrong, lost_right, hp_lost: hp_known ? hp_lost : null,
+      return { code, n: list.length, avg: score_sum / list.length, good: good / list.length, lost, lost_wrong, lost_right,
         hit: tagged ? right / tagged : null,
         region: right_km.length >= 3 ? median(right_km) : null, // region guessing: median km off in the rounds you got the country right
         vs: vs.length ? mean(vs) : null };
@@ -1043,7 +1026,7 @@ function dashboard_app(COLUMNS) {
     const ranked = countries.filter(x => x.n >= min_rounds && x.code && metric.get(x) != null)
       .sort((a, b) => (metric.higher_is_better ? 1 : -1) * (metric.get(b) - metric.get(a)) || b.n - a.n);
     const max = max_of(ranked.map(metric.get), 1);
-    const row = (x, i, color) => `<div class="pt-crow${x.code === selected_country ? ' pt-on' : ''}" data-country="${x.code}" title="show ${country_name(x.code)} on the map"><span class="pt-rank">${i + 1}</span>${flag(x.code)}
+    const row = (x, i, color) => `<div class="pt-crow"><span class="pt-rank">${i + 1}</span>${flag(x.code)}
       <span class="pt-cname">${country_name(x.code)}<small>${count(x.n, 'round')}</small></span>
       <span class="pt-meter"><span style="width:${100 * Math.min(1, metric.bar(metric.get(x), max))}%;background:${color}"></span></span><b class="tabular">${metric.format(metric.get(x))}</b></div>`;
     const best_count = Math.min(5, Math.ceil(ranked.length / 2)); // split so a country never shows up in both lists
@@ -1056,7 +1039,7 @@ function dashboard_app(COLUMNS) {
   // the "every country" table: sortable, paged
   let table_rows = [], table_page = 0, duel_rows = [], duel_page = 0, total_lost = 1, max_lost = 1;
   const TABLE_PAGE_SIZE = 10, DUEL_PAGE_SIZE = 6;
-  const SORT_KEYS = { name: x => country_name(x.code), n: x => -x.n, s: x => -x.avg, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lost, hp: x => -(x.hp_lost ?? -1) };
+  const SORT_KEYS = { name: x => country_name(x.code), n: x => -x.n, s: x => -x.avg, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lost };
   function render_country_table() {
     const key = SORT_KEYS[sort_by];
     table_rows = view.countries.slice().sort((a, b) => { const p = key(a), q = key(b); return sort_dir * (typeof p === 'string' ? p.localeCompare(q) : p - q); });
@@ -1078,12 +1061,11 @@ function dashboard_app(COLUMNS) {
   function render_table_page() {
     table_page = pager('cc-pages', table_rows.length, TABLE_PAGE_SIZE, table_page, page => { table_page = page; render_table_page(); });
     const page_rows = table_rows.slice(table_page * TABLE_PAGE_SIZE, (table_page + 1) * TABLE_PAGE_SIZE);
-    el('cc').innerHTML = page_rows.map(x => `<tr${x.code ? ` data-country="${x.code}" title="show ${country_name(x.code)} on the map"` : ''}${x.code && x.code === selected_country ? ' class="pt-on"' : ''}><td><span class="pt-cell">${flag(x.code)}${country_name(x.code)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${format_int(x.lost_wrong)} · wrong region ${format_int(x.lost_right)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / max_lost}%">${x.lost_wrong ? `<span class="pt-sw-wrong" style="flex:${x.lost_wrong}"></span>` : ''}${x.lost_right ? `<span class="pt-sw-right" style="flex:${x.lost_right}"></span>` : ''}</span></span><span class="pt-w tabular">${format_int(x.lost)}</span><span class="pt-share tabular">${Math.round(100 * x.lost / (total_lost || 1))}%</span></td>
-      <td class="pt-num">${x.hp_lost == null ? '<span class="pt-dim">–</span>' : format_int(x.hp_lost)}</td>
+    el('cc').innerHTML = page_rows.map(x => `<tr><td><span class="pt-cell">${flag(x.code)}${country_name(x.code)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${format_int(x.lost_wrong)} · wrong region ${format_int(x.lost_right)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / max_lost}%">${x.lost_wrong ? `<span class="pt-sw-wrong" style="flex:${x.lost_wrong}"></span>` : ''}${x.lost_right ? `<span class="pt-sw-right" style="flex:${x.lost_right}"></span>` : ''}</span></span><span class="pt-w tabular">${format_int(x.lost)}</span><span class="pt-share tabular">${Math.round(100 * x.lost / (total_lost || 1))}%</span></td>
       <td class="pt-num"><span class="pt-bar" style="--v:${x.avg / 50}%"></span><span class="pt-w">${format_int(x.avg)}</span></td><td class="pt-num">${Math.round(100 * x.good)}%</td>
       <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : format_int(x.region) + ' km'}</td></tr>`).join('') +
-      (table_rows.length ? '' : '<tr class="pt-emptyrow"><td colspan="8">no rounds in these filters.</td></tr>') +
-      (table_rows.length > TABLE_PAGE_SIZE ? '<tr class="pt-pad"><td colspan="8">&nbsp;</td></tr>'.repeat(TABLE_PAGE_SIZE - page_rows.length) : '');
+      (table_rows.length ? '' : '<tr class="pt-emptyrow"><td colspan="7">no rounds in these filters.</td></tr>') +
+      (table_rows.length > TABLE_PAGE_SIZE ? '<tr class="pt-pad"><td colspan="7">&nbsp;</td></tr>'.repeat(TABLE_PAGE_SIZE - page_rows.length) : '');
   }
 
   // progress: one chart, rating or score
@@ -1116,24 +1098,10 @@ function dashboard_app(COLUMNS) {
     }
   }
 
-  // practice map: your n worst rounds in the filters (so always one mode). with a country focused: that country's worst
-  // rounds, plus bait: every round elsewhere where you guessed that country (canada rounds you called usa), so the map
-  // also tests telling it apart from what you mistake for it
-  let practice = { rounds: [], bait: [] };
-  function render_practice() {
-    const pool = selected_country ? view.rounds.filter(round => round.country === selected_country) : view.rounds;
-    if (pool.length && +el('n').value > pool.length) el('n').value = pool.length; // never "50 of 27"
-    const by_score = (a, b) => a.score - b.score, worst = pool.slice().sort(by_score).slice(0, +el('n').value || 0);
-    // bait is capped at half the country's rounds (your worst misses first), so the map stays mostly about the country
-    const bait = selected_country ? view.rounds.filter(round => round.guess_country === selected_country && round.country !== selected_country)
-      .sort(by_score).slice(0, Math.ceil(worst.length / 2)) : [];
-    practice = { rounds: worst, bait };
-    el('n-max').textContent = pool.length.toLocaleString();
-    el('export').disabled = !practice.rounds.length;
-    const name = selected_country ? country_name(selected_country) : '';
-    el('practice-note').innerHTML = selected_country
-      ? `your worst ${name} rounds in ${mode}${bait.length ? `, plus ${count(bait.length, 'round')} elsewhere you guessed as ${name}` : ''}. a map file for the geoguessr map maker.`
-      : `your worst ${mode} rounds as a map file for the geoguessr map maker. click a country in the table for a map of just that country.`;
+  // practice map: the n worst rounds in the filters
+  function render_worst_export() {
+    worst = view.rounds.slice().sort((a, b) => a.score - b.score).slice(0, +el('n').value || 0);
+    el('export').disabled = !worst.length;
   }
 
   // duel history: hp by round. every duel fills the full width, one equal step per round (the duration is in the text);
@@ -1185,28 +1153,10 @@ function dashboard_app(COLUMNS) {
       [stat('avg score', format_int(mean((rounds_of[selected_game] || []).map(round => round.score)))), stat('you vs them', ratings_vs(duel), 'pt-opp'), stat('rating', signed(change), tone(change))],
       `<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(duel.game_id)}/summary">duel summary ↗</a>`);
   }
-  function show_country() {
-    const stats = view.countries.find(x => x.code === selected_country), guessed = map_rounds.filter(round => round.guess_lat != null).length;
-    panel(`${flag(selected_country)}<span>${country_name(selected_country)}</span>`,
-      `<span class="pt-label">${mode} · ${count(map_rounds.length, 'round')} · the glow is where you guessed${guessed < map_rounds.length ? ` (${guessed} tagged)` : ''}</span>`,
-      [stat('right country', stats?.hit == null ? '–' : Math.round(100 * stats.hit) + '%'), stat('region miss', stats?.region == null ? '–' : format_int(stats.region) + ' km'),
-       stat('hp lost', stats?.hp_lost == null ? '–' : format_int(stats.hp_lost))],
-      `<button class="pt-btn pt-sm" type="button" data-export${practice.rounds.length ? '' : ' disabled'}>practice map ↓</button>`);
-  }
-  const render_focus = () => { render_map(); render_duel_page(); render_table_page(); render_best_worst(); render_practice(); };
-  function select_country(code) { // the same country again: back to all rounds
-    selected_country = selected_country === code ? '' : code; selected_game = ''; selected_round = null;
-    render_focus();
-    if (!selected_country) return deselect();
-    show_country();
-    root.querySelector('.pt-mapcard').scrollIntoView({ behavior: 'smooth', block: 'start' });
-    fit(map_rounds.map(round => [round.lng, round.lat]), 6);
-  }
   const render_game_selection = () => { render_map(); render_duel_page(); };
   function select_game(id) { // the same duel again: back to all rounds
-    const had_country = selected_country;
-    selected_game = selected_game === id ? '' : id; selected_country = ''; selected_round = null;
-    if (had_country) render_focus(); else render_game_selection();
+    selected_game = selected_game === id ? '' : id; selected_round = null;
+    render_game_selection();
     if (!selected_game) return deselect();
     show_game();
     root.querySelector('.pt-mapcard').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -1221,18 +1171,14 @@ function dashboard_app(COLUMNS) {
     put('lines', [...game_rounds.map(r => guess_line(r, r === round ? .85 : .45, r === round ? 2 : 1.25)), ...lone.map(r => guess_line(r, .85, 2))]);
     put('guesses', [...game_rounds.map(r => point(guess_point(r), { r: r === round ? 4 : 3 })), ...lone.map(r => point(guess_point(r), { r: 4 }))]);
   }
-  function deselect() { // one step back: round in a duel or country → the duel or country → nothing
-    if (selected_round && (selected_game || selected_country)) { selected_round = null; draw_selection(); return selected_game ? show_game() : show_country(); }
+  function deselect() { // one step back: round in a duel → the duel → nothing
+    if (selected_round && selected_game) { selected_round = null; draw_selection(); return show_game(); }
     el('detail').classList.add('pt-idle');
     if (selected_game) { selected_game = ''; selected_round = null; return render_game_selection(); }
-    if (selected_country) { selected_country = ''; selected_round = null; return render_focus(); }
     selected_round = null;
     draw_selection();
   }
-  el('pinfo').addEventListener('click', event => {
-    if (event.target.closest('[data-unpick]')) deselect();
-    if (event.target.closest('[data-export]')) el('export').click();
-  });
+  el('pinfo').addEventListener('click', event => { if (event.target.closest('[data-unpick]')) deselect(); });
   const on_escape = event => {
     if (event.key !== 'Escape' || root.classList.contains('pt-away') || el('detail').classList.contains('pt-idle') || event.target.closest?.('input,textarea')) return;
     event.preventDefault(); event.stopPropagation();
@@ -1266,20 +1212,16 @@ function dashboard_app(COLUMNS) {
   el('elo-modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) root.querySelector(`[data-mode="${pill.dataset.pickmode}"]`).click(); };
   // the chart's info button: a <details>, closed again by any click outside it
   root.addEventListener('click', event => root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')));
-  el('gchip').onclick = () => selected_game ? select_game(selected_game) : select_country(selected_country);
-  for (const list of ['cc', 'best', 'worst']) el(list).addEventListener('click', event => { const row = event.target.closest('[data-country]'); if (row?.dataset.country) select_country(row.dataset.country); });
+  el('gchip').onclick = () => select_game(selected_game);
   el('duels').addEventListener('click', event => { const row = event.target.closest('[data-game]'); if (row) select_game(row.dataset.game); });
   root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { // click again to flip
     sort_dir = sort_by === th.dataset.s ? -sort_dir : 1; sort_by = th.dataset.s; table_page = 0;
     render_country_table();
   });
-  el('n').onchange = render_practice;
+  el('n').onchange = render_worst_export;
 
-  el('export').onclick = () => {
-    const place = selected_country ? region_names.of(selected_country.toUpperCase()) : 'worst rounds', all = [...practice.rounds, ...practice.bait];
-    download(`pinsight-${mode}-${selected_country || 'worst'}-${all.length}.json`, { name: `${data.nick || 'pinsight'} · ${place} · ${mode}`,
-      customCoordinates: all.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
-  };
+  el('export').onclick = () => download(`pinsight-worst-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · worst locations`,
+    customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
   el('backup').onclick = () => { download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: data.R, E: data.E, U: data.U }); send({ pt: 'backed_up' }); };
   el('backup').disabled = !rounds.length;
   // shortcut: click, then press the key you want (esc cancels)
@@ -1372,7 +1314,7 @@ function dashboard_app(COLUMNS) {
     window.__pinsight_map.pick = i => map_rounds[i] && (map_rounds[i] === selected_round ? deselect() : show_round(map_rounds[i])); // the same dot again: deselect
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
-    if (!closed) { put('pts', map_points); put('heat', heat_points); draw_selection(); } // whatever render_all already worked out
+    if (!closed) { put('pts', map_points); draw_selection(); } // whatever render_all already worked out
   }, () => {
     map_note = "couldn't load the map. you're offline or a script was blocked.";
     el('stat').textContent = map_note;
@@ -1450,12 +1392,11 @@ const HTML = `
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden>no rounds in these filters.</p>
         <div class="pt-float pt-tl pt-row">
           <div class="pt-legend"><span class="pt-meta">0</span><span class="pt-ramp"></span><span class="pt-meta">5,000</span></div>
-          <div class="pt-legend" id="pt-heatkey" hidden><span class="pt-heatswatch"></span><span class="pt-meta">where you guessed</span></div>
         </div>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
         <div class="pt-pinfo" id="pt-pinfo"></div>
-        <p class="pt-dempty">click a dot to see that round and where you guessed, or a country below to see where you guess in it.</p>
+        <p class="pt-dempty">click any dot to see that round and where you guessed.</p>
       </div>
     </article>
   </section>
@@ -1470,7 +1411,7 @@ const HTML = `
     <div class="pt-grid">
       <article class="pt-card pt-wide">
         <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
-        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country, and its share of all the points you lost. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="hp" class="pt-num" title="health you lost to your opponent in rounds in this country: the real duel damage, multipliers included. sort by it to see where duels slip away.">hp lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
+        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country, and its share of all the points you lost. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
       </article>
     </div>
   </section>
@@ -1487,7 +1428,7 @@ const HTML = `
             <button class="pt-btn pt-sm pt-danger-btn" type="button" id="pt-wipe">delete</button></div>
         </article>
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>practice</h3></header>
-          <div class="pt-set"><div><h3>practice map</h3><p class="pt-note" id="pt-practice-note"></p></div>
+          <div class="pt-set"><div><h3>practice map</h3><p class="pt-note">your worst rounds (with the filters at the top) as a map file for the geoguessr map maker.</p></div>
             <div class="pt-row"><label class="pt-field"><input id="pt-n" type="number" value="50" min="1"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-export">export</button></div></div>
         </article>
@@ -1619,10 +1560,7 @@ const CSS = `
 #pt .pt-chip:hover,#pt .pt-iconbtn:hover{background:var(--hover);color:var(--fg)}
 #pt .pt-ccchip{padding:0 12px}
 #pt .pt-ccchip::before{display:none}
-#pt .pt-ccchip>span{color:var(--subtle);font-size:11px}#pt .pt-ccchip .pt-flag{width:18px;height:13px}
-#pt tr[data-country],#pt .pt-crow[data-country]{cursor:pointer}
-#pt tbody tr.pt-on td,#pt .pt-crow.pt-on{background:var(--wash-2)}
-#pt .pt-heatswatch{width:40px;height:6px;border-radius:3px;background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--p-lav) 75%,transparent))}
+#pt .pt-ccchip span{color:var(--subtle);font-size:11px}
 #pt .pt-iconbtn{width:var(--h);height:var(--h);border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--muted);cursor:pointer;font-size:13px}
 #pt .pt-seg{display:flex;align-items:center;max-width:100%;overflow-x:auto;scrollbar-width:none;height:var(--h);padding:3px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-seg button{flex:none;white-space:nowrap;height:28px;padding:0 12px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:13px;font-weight:500;cursor:pointer}
