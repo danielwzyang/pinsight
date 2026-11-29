@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.7.2
+// @version      1.8.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -325,8 +325,10 @@ function collect_duel_ids(entry, ids) {
 let importing = false;
 // walks the feed newest → oldest until it has max_duels ranked duels or reaches `days` back.
 // quick: a catch-up after missed duels (played on another device, or while pinsight was off): it stops at the first
-// feed page with nothing new instead of walking back the whole range. resolves to how many duels it added.
-async function import_recent(max_duels = Infinity, on_progress = () => {}, quick = false, days = 90) {
+// feed page with nothing new instead of walking back the whole range. only_ids: skip the feed, fetch just these duels.
+// duels that fail to load (geoguessr errors, times out, or sends something unreadable) are kept in 'broken' for a retry.
+// resolves to { added, failed }: new duels, and how many failed in this run.
+async function import_recent(max_duels = Infinity, on_progress = () => {}, quick = false, days = 90, only_ids = null) {
   if (importing || !account) return null;
   importing = true;
   try {
@@ -334,7 +336,8 @@ async function import_recent(max_duels = Infinity, on_progress = () => {}, quick
     const logged = new Set(get_saved('E', []).map(row => row[RATING.game_id])), checked = get_saved('done', {}), seen = new Set();
     // duels saved without their rating change (fetched before geoguessr had written it): fetch those again
     const missing_rating = new Set(get_saved('U', []).map(row => row[DUEL.game_id]).filter(id => !logged.has(id)));
-    let found = 0, checked_count = 0, added = 0, past_cutoff = false, page_token = '';
+    const broken = new Set(get_saved('broken', []));
+    let found = 0, checked_count = 0, added = 0, failed = 0, past_cutoff = false, page_token = '';
     on_progress(0, max_duels);
     const fetch_duels = async ids => {
       const rows = { R: [], E: [], U: [] }, finished = [];
@@ -344,24 +347,27 @@ async function import_recent(max_duels = Infinity, on_progress = () => {}, quick
           const id = ids[next++];
           try {
             const duel = await geoguessr_get(duel_api_url(id));
+            broken.delete(id);
             if (duel.status !== 'Finished') continue;
             if (duel.rounds?.[0] && unix_seconds(duel.rounds[0].startTime) * 1e3 < cutoff && !missing_rating.has(id)) { past_cutoff = true; continue; }
             const game = parse_duel(duel);
             if (game && !game.E.length) continue; // ranked but its progress isn't written yet: leave it for next time
             finished.push(id);
             if (game) { for (const table of TABLES) rows[table].push(...game[table]); found++; on_progress(Math.min(found, max_duels), max_duels); }
-          } catch {} // one broken duel shouldn't stop the rest
+          } catch { broken.add(id); failed++; } // one broken duel shouldn't stop the rest
           finally { on_progress(Math.min(found, max_duels), max_duels, undefined, ++checked_count); }
         }
       };
       await Promise.all([worker(), worker()]);
       added += save_rows(rows); // one write per batch, so a closed tab keeps what's done
+      set_saved('broken', [...broken]);
       const done = get_saved('done', {});
       for (const id of finished) done[id] = checked[id] = 1;
       set_saved('done', done);
       if (get_session()) new Set(rows.R.map(row => row[ROUND.game_id])).forEach(queue_upload);
     };
-    for (let page = 0; page < (quick ? 10 : 1000) && !past_cutoff && found < max_duels; page++) {
+    if (only_ids) await fetch_duels(only_ids.filter(id => !logged.has(id)));
+    for (let page = 0; !only_ids && page < (quick ? 10 : 1000) && !past_cutoff && found < max_duels; page++) {
       const feed = await geoguessr_get(`https://www.geoguessr.com/api/v4/feed/private${page_token ? `?paginationToken=${encodeURIComponent(page_token)}` : ''}`);
       const ids = new Set();
       for (const entry of feed.entries || []) {
@@ -382,10 +388,10 @@ async function import_recent(max_duels = Infinity, on_progress = () => {}, quick
       if (!feed.entries?.length || !feed.paginationToken || feed.paginationToken === page_token) break;
       page_token = feed.paginationToken;
     }
-    await fetch_duels([...missing_rating].filter(id => !seen.has(id))); // half-saved duels older than the feed reaches
-    if (!quick) set_saved('imported500', Date.now());
+    if (!only_ids) await fetch_duels([...missing_rating].filter(id => !seen.has(id))); // half-saved duels older than the feed reaches
+    if (!quick && !only_ids) set_saved('imported500', Date.now());
     if (added && get_session()) sync_soon(0);
-    return added;
+    return { added, failed };
   } finally { importing = false; }
 }
 // first run: imports the last 100 ranked duels. after that: at most once an hour, silently; says something only when it found duels
@@ -394,7 +400,7 @@ async function catch_up() {
   if (!get_saved('imported500', 0)) return run_import(null, 90, 100);
   if (!get_saved('E', []).length || Date.now() - get_saved('caught', 0) < 3600e3) return;
   set_saved('caught', Date.now());
-  const added = await import_recent(500, () => {}, true).catch(() => null);
+  const added = (await import_recent(500, () => {}, true).catch(() => null))?.added;
   if (added) { toast(`logged ${added} duel${added > 1 ? 's' : ''} pinsight had missed`); dashboard_stale = true; refresh_dashboard(); }
 }
 let import_progress = null; // { found, max, page, checked } while an import runs
@@ -405,9 +411,22 @@ function show_import_progress() { // one notice that updates in place
   const text = !max ? 'finding your duels…' : max === Infinity ? `${found} found` : `${found} of up to ${max}`;
   show_note('importing ranked duels', text + (page ? ` · activity page ${page}` : '') + (checked ? ` · ${checked.toLocaleString()} duels checked` : ''), { id: 'imp', ms: 0, bar: percent });
 }
-const set_import_buttons_disabled = disabled => document.querySelectorAll('#pt-import,#pt-importall').forEach(button => (button.disabled = disabled));
-// the top-bar button: the last 3 months. options: the last year (as far back as the feed goes). first run: the last 100.
-function run_import(button, days = 90, max_duels = Infinity) {
+const set_import_buttons_disabled = disabled => {
+  document.querySelectorAll('#pt-import,#pt-importall,#pt-retrybroken').forEach(button => (button.disabled = disabled));
+  if (!disabled) render_broken_row();
+};
+// the options row for duels that failed to load
+function render_broken_row() {
+  const note = document.getElementById('pt-broken-note'), button = document.getElementById('pt-retrybroken');
+  if (!note) return;
+  const n = get_saved('broken', []).length;
+  note.textContent = n ? `${n} duel${n > 1 ? 's' : ''} failed to load in earlier imports (geoguessr errored or took too long). retry fetches just those.`
+    : 'none: every duel pinsight tried to import loaded fine.';
+  button.disabled = !n || importing;
+}
+// the top-bar button: the last 3 months. options: the last year (as far back as the feed goes), or just the duels that
+// failed to load before (only_ids). first run: the last 100.
+function run_import(button, days = 90, max_duels = Infinity, only_ids = null) {
   if (importing) return;
   const label = button?.textContent;
   set_import_buttons_disabled(true);
@@ -417,9 +436,13 @@ function run_import(button, days = 90, max_duels = Infinity) {
     show_import_progress();
     if (button) button.textContent = `importing ${found}…`;
   };
-  import_recent(max_duels, on_progress, false, days)
-    .then(added => {
-      if (added != null) toast(added ? `imported ${added} ranked duel${added > 1 ? 's' : ''}` : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`);
+  import_recent(max_duels, on_progress, false, days, only_ids)
+    .then(result => {
+      if (result) {
+        const { added, failed } = result, duels = n => `${n} ranked duel${n > 1 ? 's' : ''}`;
+        const summary = only_ids ? (added ? `imported ${duels(added)}` : 'nothing new imported') : added ? `imported ${duels(added)}` : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`;
+        toast(summary + (failed ? ` · ${failed} ${only_ids ? 'still ' : ''}couldn't be read${only_ids ? '' : ': retry them in options'}` : ''));
+      }
       dashboard_stale = true; refresh_dashboard();
     }, error => toast(`import stopped: ${error.message}`))
     .finally(() => {
@@ -561,6 +584,9 @@ function build_dashboard(hidden = false) {
     button.onclick = () => run_import(button, days);
     button.disabled = importing;
   }
+  const retry = document.getElementById('pt-retrybroken');
+  retry.onclick = () => run_import(retry, 36500, Infinity, get_saved('broken', [])); // any age: they were in range when they failed
+  render_broken_row();
   render_sync_panel();
 }
 function start_dashboard_app(root) {
@@ -686,7 +712,7 @@ window.addEventListener('message', event => {
     case 'retry_skipped': set_saved('done', {}); toast('skipped duels forgotten. run an import to recheck them.'); break;
     case 'delete_local':
       // the sync cursor stays, so the cloud copy isn't pulled straight back ('lastbk' is from older versions)
-      for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged', 'marks']) delete_saved(name);
+      for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged', 'marks', 'broken']) delete_saved(name);
       set_saved('imported500', Date.now()); // don't refill it straight away; import is a button away
       dashboard_stale = true; open_dashboard(); toast('pinsight data in this browser deleted.');
       break;
@@ -1148,14 +1174,15 @@ function dashboard_app(COLUMNS, show_load_error) {
         data: { labels: points.map(p => short_date(p.rating.time)), datasets: [line('win rate', points.map(p => rates[p.i]), palette.mint, palette.mint + '1c')] } });
     } else if (progress_view !== 'score') {
       // one evenly spaced point per logged duel (its rating after). every duel also stores the rating before it: when that
-      // doesn't match the previous logged duel's "after", the rating moved in between (decay, or a duel pinsight didn't log),
+      // doesn't match the previous logged duel's "after", the rating moved in between (decay, a new season or rating reset,
+      // or a duel pinsight didn't log),
       // so the step into that duel is drawn dotted. the difference is never counted as a duel's result
       const overall = progress_view === 'overall', source = overall ? all_modes : shown;
       const after = overall ? rating => rating.rating_after : rating_after, before = overall ? rating => rating.rating_before : rating_before;
       const points = thin(source.map((rating, i) => ({ rating, y: after(rating), gap: i ? before(rating) - after(source[i - 1]) : 0 })), 400);
       const color = overall ? palette.lav : { moving: palette.peach, nm: palette.mint, nmpz: palette.pink }[mode];
       const tooltip = { ...CHART_OPTIONS.plugins.tooltip, filter: item => item.datasetIndex === 1, // the fill layer has no tooltip
-        callbacks: { footer: ([item]) => { const p = item && points[item.dataIndex]; return p?.gap ? `${signed(p.gap)} between the previous logged duel and this one` : ''; } } };
+        callbacks: { footer: ([item]) => { const p = item && points[item.dataIndex]; return p?.gap ? `${signed(p.gap)} between the previous logged duel and this one\n(decay, a new season, or a duel pinsight didn't log)` : ''; } } };
       const values = points.map(p => p.y), label = overall ? 'overall rating' : `${mode} rating`;
       chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
         data: { labels: points.map(p => short_date(p.rating.time)),
@@ -1468,7 +1495,7 @@ const HTML = `
       <article class="pt-card">
         <header class="pt-ch"><h3>progress</h3><div class="pt-row"><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
             <p>one point per logged duel: your rating after it. points are evenly spaced, not by date.</p>
-            <p><b>dotted</b>: the step into a duel whose starting rating doesn't match where the previous logged duel ended. the difference happened in between: decay, or a duel pinsight didn't log. it's never counted as a duel's result.</p></div></details>
+            <p><b>dotted</b>: the step into a duel whose starting rating doesn't match where the previous logged duel ended. the difference happened in between: decay, a new season or a rating reset by geoguessr, or a duel pinsight didn't log. it's never counted as a duel's result.</p></div></details>
           <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></div></header>
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden>no ranked duels in these filters.</p></div>
       </article>
@@ -1544,8 +1571,10 @@ const HTML = `
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>import</h3></header>
           <div class="pt-set"><div><h3>import the last year</h3><p class="pt-note">import duels (top right) takes the last 3 months. this goes back a year, as far as geoguessr's activity feed reaches. duels you already have are skipped.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-importall">import year</button></div>
-          <div class="pt-set"><div><h3>retry skipped duels</h3><p class="pt-note">forgets which duels pinsight checked and skipped (unranked, team, not finished loading), so the next import looks at them again.</p></div>
-            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-forget">retry</button></div>
+          <div class="pt-set"><div><h3>duels that couldn't be read</h3><p class="pt-note" id="pt-broken-note"></p></div>
+            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-retrybroken">retry</button></div>
+          <div class="pt-set"><div><h3>recheck skipped duels</h3><p class="pt-note">forgets which duels pinsight checked and skipped (unranked, team, not finished loading), so the next import looks at them again.</p></div>
+            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-forget">recheck</button></div>
         </article>
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>preferences</h3></header>
           <div class="pt-set"><div><h3>keyboard shortcut</h3><p class="pt-note">opens and closes pinsight on geoguessr. click, then press the key you want.</p></div>
