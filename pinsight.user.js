@@ -1011,6 +1011,49 @@ function app() {
   root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { sortDir = sortBy === th.dataset.s ? -sortDir : 1; sortBy = th.dataset.s; ccPage = 0; draw(); }); // click again to flip
   $('n').onchange = draw;
 
+  // export png: a 1200×675 stats card drawn on a canvas from what's on screen (mode, date range, progress chart).
+  // flags are left out: images from another site would block saving the canvas
+  $('png').onclick = async () => {
+    await document.fonts.ready;
+    const W = 1200, H = 675, c = document.createElement('canvas'); c.width = W * 2; c.height = H * 2;
+    const x = c.getContext('2d'); x.scale(2, 2);
+    const F = (w, px) => `${w} ${px}px "Geist Variable", system-ui, sans-serif`;
+    const txt = (s, X, Y, f, color, align = 'left') => { x.font = f; x.fillStyle = color; x.textAlign = align; x.fillText(s, X, Y); };
+    const card = (X, Y, w, h) => { x.beginPath(); x.roundRect(X + .5, Y + .5, w - 1, h - 1, 12); x.fillStyle = tok('surface') || '#141418'; x.fill(); x.strokeStyle = 'rgba(255,255,255,.09)'; x.lineWidth = 1; x.stroke(); };
+    const fg = tok('fg'), muted = tok('muted'), subtle = tok('subtle'), toneCol = el => el?.classList.contains('pt-pos') ? tok('pos') : el?.classList.contains('pt-neg') ? tok('wrong') : fg;
+    const rng = root.querySelector('[data-range].pt-on')?.textContent, when = rng === 'all' ? 'all time' : `last ${rng}`;
+    x.fillStyle = '#0c0c10'; x.fillRect(0, 0, W, H);
+    // header
+    txt('pinsight', 48, 70, F(600, 26), fg); const pw = x.measureText('pinsight').width;
+    txt(`/ ${D.nick || ''}`, 48 + pw + 10, 70, F(500, 26), muted);
+    txt(`${modeSel} · ${when} · ${$('stat').textContent}`, W - 48, 70, F(400, 15), subtle, 'right');
+    // rating card
+    card(48, 100, 372, 236);
+    txt($('elo-title').textContent, 72, 136, F(500, 15), muted);
+    txt($('elo-now').textContent, 72, 210, F(600, 64), fg);
+    const dEl = $('elo-d').querySelector('span'); txt($('elo-d').textContent.trim(), 72, 246, F(500, 15), toneCol(dEl));
+    [...$('elo-foot').children].forEach((el, i) => { txt(el.children[0].textContent, 72 + i * 112, 290, F(500, 13), subtle); txt(el.children[1].textContent, 72 + i * 112, 316, F(600, 20), toneCol(el.children[1])); });
+    // overview numbers, 3 × 2
+    card(436, 100, 716, 236);
+    [...$('stats').children].forEach((el, i) => {
+      const X = 460 + (i % 3) * 232, Y = 136 + Math.floor(i / 3) * 110, [l, v, sub] = el.children;
+      txt(l.textContent, X, Y, F(500, 13), subtle); txt(v.textContent, X, Y + 38, F(600, 30), fg); txt(sub.textContent, X, Y + 62, F(400, 13), subtle);
+    });
+    // progress chart, as drawn on screen
+    card(48, 352, 1104, 275);
+    txt(`progress · ${root.querySelector('[data-prog].pt-on')?.textContent || ''}`, 72, 388, F(500, 15), muted);
+    const live = Chart.getChart($('prog'));
+    if (live && $('prog').style.visibility !== 'hidden') { // redraw the chart at this size (stretching the on-screen one distorts its text)
+      const cv = Object.assign(document.createElement('canvas'), { width: 1056, height: 205 });
+      const copy = new Chart(cv, { type: live.config.type, data: { labels: live.data.labels && [...live.data.labels], datasets: live.data.datasets.map(d => ({ ...d, data: [...d.data] })) },
+        options: { ...live.config.options, responsive: false, animation: false, devicePixelRatio: 2 } });
+      x.drawImage(cv, 72, 404, 1056, 205); copy.destroy();
+    }
+    else txt('not enough duels in these filters yet.', 600, 500, F(400, 14), subtle, 'center');
+    txt('pinsight · not affiliated with geoguessr', W - 48, H - 20, F(400, 12), subtle, 'right');
+    c.toBlob(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+      a.download = `pinsight-${modeSel}-${rng === 'all' ? 'all' : rng}-${new Date().toLocaleDateString('sv')}.png`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1e4); });
+  };
   $('export').onclick = () => save(`pinsight-worst-${worst.length}.json`, { name: `${D.nick || 'pinsight'} · worst locations`,
     customCoordinates: worst.map(r => ({ lat: r[LAT], lng: r[LNG], heading: r[HD], pitch: r[PT], zoom: r[ZM], panoId: r[PANO] })) });
   $('backup').onclick = () => { save(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: D.R, E: D.E, U: D.U }); post({ pt: 'backedup' }); };
@@ -1090,7 +1133,7 @@ function app() {
     } else { $('gmap').append(window.__ptMap.el); window.__ptMap.m.resize(); }
     gmap = window.__ptMap.m;
     window.__ptMap.app = appId;
-    window.__ptMap.pick = i => lastShown[i] && pick(lastShown[i]);
+    window.__ptMap.pick = i => lastShown[i] && (lastShown[i] === psel ? unpick() : pick(lastShown[i])); // same dot again: deselect
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(ok => { const t = () => gmap.getSource('pts') ? ok() : setTimeout(t, 30); t(); });
     if (!closed) { put('pts', lastPts); drawSel(); } // whatever draw() already worked out
@@ -1113,6 +1156,7 @@ const HTML = `
       <div class="pt-syncwrap"><button class="pt-chip" id="pt-syncchip" aria-haspopup="dialog" aria-expanded="false"></button>
         <div class="pt-pop" id="pt-syncpop" role="dialog" aria-label="sync" hidden><header class="pt-ch"><h3>sync</h3><span class="pt-meta">optional</span></header><div class="pt-syncbox" id="pt-sync"></div></div></div>
       <button class="pt-chip" id="pt-log"></button>
+      <button class="pt-btn pt-sec" type="button" id="pt-png" title="save the stats you're looking at (mode + date range) as an image">export png</button>
       <button class="pt-btn" type="button" id="pt-import" title="ranked duels from the last 12 months (up to 500) that aren't saved yet">import duels</button>
       <button class="pt-iconbtn" id="pt-close" aria-label="close" title="close (\`)">✕</button>
     </div>
