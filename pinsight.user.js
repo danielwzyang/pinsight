@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.7.1
+// @version      1.7.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -827,7 +827,7 @@ function dashboard_app(COLUMNS, show_load_error) {
   // ---------- state ----------
   const app_id = Math.random(); // tells this dashboard apart from a newer one sharing the map
   let closed = false, map_note = '', map, charts = {}, worst = [];
-  let range_days = 0, sort_by = 'lost', sort_dir = 1, country_metric = 'hit', progress_view = 'rating', selected_game = '', selected_round = null;
+  let range_days = 30, sort_by = 'lost', sort_dir = 1, country_metric = 'hit', progress_view = 'rating', selected_game = '', selected_round = null;
   let duel_result = 'all', duel_opponent = 'any', practice_source = 'worst';
   const bookmarks = new Set(data.bookmarks || []), round_key = round => `${round.game_id}:${round.time}`;
   // always one mode (moving vs nm vs nmpz are too different to pool): your latest duel's; one you pick sticks (in this tab) until your next duel
@@ -1450,7 +1450,7 @@ const HTML = `
     </div>
     <div class="pt-row">
       <span class="pt-meta tabular" id="pt-stat">loading…</span>
-      <div class="pt-seg"><button data-range="7">7d</button><button data-range="30">30d</button><button data-range="90">90d</button><button data-range="0" class="pt-on">all</button></div>
+      <div class="pt-seg"><button data-range="7">7d</button><button data-range="30" class="pt-on">30d</button><button data-range="90">90d</button><button data-range="0">all</button></div>
     </div>
   </div>
 
