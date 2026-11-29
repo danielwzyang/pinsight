@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.19.0
+// @version      1.20.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -436,6 +436,7 @@ function renderImportRows() {
 function runWithProgress(button, title, task, summarize) {
   if (importing) return;
   const label = button?.textContent;
+  if (button) button.style.minWidth = `${button.offsetWidth}px`; // the count replaces the label: keep the width so the header doesn't shift
   setImportButtonsDisabled(true);
   importProgress = { title, found: 0, max: 0 }; showImportProgress();
   const onProgress = (found, max, page, checked) => {
@@ -448,7 +449,7 @@ function runWithProgress(button, title, task, summarize) {
     .finally(() => {
       importProgress = null; showImportProgress();
       setImportButtonsDisabled(false);
-      if (button?.isConnected) button.textContent = label;
+      if (button?.isConnected) { button.textContent = label; button.style.minWidth = ''; }
     });
 }
 // the top-bar button: the last 3 months. options: the last year (as far back as the feed goes), or just the duels that
@@ -555,21 +556,27 @@ function destroyDashboard() { // tells the page-side app to free its charts and 
   dashboard()?.dispatchEvent(new CustomEvent('pt-close'));
   dashboard()?.remove();
 }
-function closeDashboard() { // also folds the sync panel, which drops the sign-in form (see renderSyncPanel)
-  const popup = document.getElementById('pt-syncpop');
-  if (popup && !popup.hidden) { popup.hidden = true; renderSyncPanel(); }
-  dashboard()?.classList.add('pt-away');
+function closeDashboard() {
+  setSyncOpen(false); // drops the sign-in form (see renderSyncPanel)
+  const root = dashboard();
+  if (root?.contains(document.activeElement)) document.activeElement.blur(); // a hidden button must not keep the keyboard
+  root?.classList.add('pt-away');
 }
 function openDashboard() {
   if (!account) return loadAccount(problem => account ? openDashboard() : toast(problem || 'sign in to geoguessr first.'));
   if (dashboardStale || !dashboard()) buildDashboard();
   dashboard().classList.remove('pt-away');
+  dashboard().querySelector('.pt-scroller').focus({ preventScroll: true }); // so the keyboard (space, page down, arrows) scrolls the dashboard, not the page under it
   GM_setValue('opened', true); // no more hotkey hints
+  if (getSession()) sync().catch(() => {}).finally(renderSyncPanel); // started first, so the chip already says 'syncing…'
   renderSyncPanel();
-  if (getSession()) sync().catch(() => {}).finally(renderSyncPanel);
 }
-const refreshDashboard = () => dashboardOpen() ? openDashboard() : prebuildDashboard();
+// stored data changed: rebuild (in place if it's open, keeping scroll and selection), or in the background if it's closed
+const refreshDashboard = () => !dashboardStale ? null : dashboardOpen() ? buildDashboard() : prebuildDashboard();
 function buildDashboard(hidden = false) {
+  // a rebuild of one already on screen keeps what you were doing: the app restores scroll, selection and pages, and
+  // the sync panel stays open. the libraries are already in the page then, so it draws in this same task: no loading flash
+  const rebuilding = !!dashboard(), syncWasOpen = document.getElementById('pt-syncpop')?.hidden === false;
   destroyDashboard();
   dashboardStale = false;
   const root = document.createElement('div');
@@ -580,13 +587,17 @@ function buildDashboard(hidden = false) {
     <script type="application/json" id="pt-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
   root.querySelector('#pt-nick').textContent = account.nick || '';
   document.body.append(root);
-  requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) startDashboardApp(root); })); // paint the loading state before the heavy part
   const onClick = (id, action) => { const button = document.getElementById(id); button.onclick = () => action(button); button.disabled = importing; };
   onClick('pt-import', button => runImport(button));
   onClick('pt-importall', button => runImport(button, { days: 365 }));
   onClick('pt-retrybroken', button => runImport(button, { days: 36500, onlyIds: getSaved('broken', []) })); // any age: they were in range when they failed
   renderImportRows();
-  renderSyncPanel();
+  wireSyncPanel();
+  if (syncWasOpen) setSyncOpen(true);
+  else renderSyncPanel();
+  if (rebuilding) startDashboardApp(root);
+  else requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) startDashboardApp(root); })); // paint the loading state before the heavy part
+  if (!hidden) root.querySelector('.pt-scroller').focus({ preventScroll: true });
 }
 function startDashboardApp(root) {
   // chart.js + maplibre go into the page once, straight from tampermonkey's cache (the app falls back to the cdn)
@@ -623,34 +634,46 @@ const timeAgo = t => {
   return minutes < 1 ? 'just now' : minutes < 60 ? `${minutes}m ago` : minutes < 1440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1440)}d ago`;
 };
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+function renderSyncChip() {
+  const chip = document.getElementById('pt-syncchip');
+  if (!chip) return;
+  const session = getSession(), lastSync = getSaved('synced', 0), waiting = getSaved('outbox', []).length;
+  chip.textContent = !session ? 'sign in to sync' : syncRunning ? 'syncing…' : waiting ? `${waiting} to upload` : lastSync ? `synced ${timeAgo(lastSync)}` : 'not synced yet';
+  chip.classList.toggle('pt-off', !session);
+  chip.title = session ? `signed in as ${session.email}` : 'your duels only live in this browser. sign in to back them up.';
+}
+// the panel opens right under the chip; a click outside or esc closes it. wired once per build
+function wireSyncPanel() {
+  const chip = document.getElementById('pt-syncchip'), popup = document.getElementById('pt-syncpop');
+  chip.onclick = () => setSyncOpen(popup.hidden);
+  dashboard().addEventListener('click', event => { if (!popup.hidden && !event.target.closest('.pt-syncwrap')) setSyncOpen(false); });
+  popup.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); setSyncOpen(false); chip.focus(); } });
+}
+function setSyncOpen(open) {
+  const chip = document.getElementById('pt-syncchip'), popup = document.getElementById('pt-syncpop');
+  if (!popup || popup.hidden === !open) return;
+  popup.hidden = !open; chip.setAttribute('aria-expanded', open);
+  renderSyncPanel();
+  if (open) popup.querySelector('input,button')?.focus();
+}
+let typedEmail = ''; // survives the form being redrawn (a wrong password shouldn't clear the email)
 function renderSyncPanel(message = '', isError = false) {
-  const box = document.getElementById('pt-sync'), chip = document.getElementById('pt-syncchip');
+  renderSyncChip();
+  const box = document.getElementById('pt-sync');
   if (!box) return;
   const session = getSession(), lastSync = getSaved('synced', 0), waiting = getSaved('outbox', []).length, error = getSaved('syncerr', '');
-  if (chip) {
-    chip.textContent = !session ? 'sign in to sync' : syncRunning ? 'syncing…' : waiting ? `${waiting} to upload` : lastSync ? `synced ${timeAgo(lastSync)}` : 'not synced yet';
-    chip.classList.toggle('pt-off', !session);
-    chip.title = session ? `signed in as ${session.email}` : 'your duels only live in this browser. sign in to back them up.';
-    // the panel opens right under the chip; a click outside or esc closes it
-    const popup = document.getElementById('pt-syncpop');
-    const setOpen = open => { popup.hidden = !open; chip.setAttribute('aria-expanded', open); if (!getSession()) renderSyncPanel(); if (open) popup.querySelector('input,button')?.focus(); };
-    chip.onclick = () => setOpen(popup.hidden);
-    if (!popup.dataset.wired) {
-      popup.dataset.wired = 1;
-      document.getElementById('pt').addEventListener('click', event => { if (!popup.hidden && !event.target.closest('.pt-syncwrap')) setOpen(false); });
-      popup.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); setOpen(false); chip.focus(); } });
-    }
-  }
   if (!session) {
     // the email/password form only exists while the panel is open: a hidden one makes password managers (bitwarden) act up on every page
     if (document.getElementById('pt-syncpop')?.hidden) return box.replaceChildren();
     box.innerHTML = `<p class="pt-muted">everything's saved in this browser. make a free account to sync across devices and keep a backup in the cloud.</p>
       <form class="pt-form" id="pt-auth">
-        <input class="pt-input" type="email" name="email" placeholder="email" autocomplete="email" required>
-        <input class="pt-input" type="password" name="password" placeholder="password (8+ characters)" autocomplete="new-password" minlength="8" required>
+        <input class="pt-input" type="email" name="email" placeholder="email" autocomplete="email" value="${escapeHtml(typedEmail)}" required>
+        <input class="pt-input" type="password" name="password" placeholder="password (8+ characters)" autocomplete="current-password" minlength="8" required>
         <div class="pt-row"><button class="pt-btn pt-sm" type="button" data-create>create account</button><button class="pt-btn pt-sm pt-sec" type="submit">sign in</button></div>
       </form><p class="pt-note${isError ? ' pt-neg' : ''}" id="pt-syncmsg">${escapeHtml(message)}</p>`;
     const form = box.querySelector('#pt-auth');
+    form.email.oninput = () => { typedEmail = form.email.value; };
+    if (isError) (typedEmail ? form.password : form.email).focus(); // straight back to what needs fixing
     const submit = async createAccount => {
       if (!form.reportValidity()) return;
       form.querySelectorAll('button').forEach(button => (button.disabled = true));
@@ -673,7 +696,7 @@ function renderSyncPanel(message = '', isError = false) {
     renderSyncPanel('syncing…');
     sync().then(() => {
       const downloaded = getSaved('E', []).length - had;
-      if (downloaded) { dashboardStale = true; openDashboard(); }
+      if (downloaded) { dashboardStale = true; refreshDashboard(); }
       renderSyncPanel(!toUpload && !downloaded ? 'all synced up.' : `uploaded ${plural(toUpload, 'duel')}, downloaded ${plural(downloaded, 'duel')}.`);
     }, error => renderSyncPanel(error.message, true));
   };
@@ -695,12 +718,14 @@ window.addEventListener('message', event => {
     case 'hotkey': if (typeof message.key === 'string' && message.key.length === 1) GM_setValue('hotkey', message.key); break;
     case 'restore': {
       const gameIds = [...new Set((Array.isArray(message.R) ? message.R : []).map(row => row?.[ROUND.gameId]).filter(id => typeof id === 'string'))];
-      saveRows(message);
+      const added = saveRows(message);
       if (Array.isArray(message.bookmarks)) setSaved('marks', [...new Set([...getSaved('marks', []), ...message.bookmarks.filter(key => typeof key === 'string')])]);
       if (getSession()) { gameIds.forEach(queueUpload); syncSoon(0); }
-      dashboardStale = true; openDashboard();
+      toast(added ? `added ${plural(added, 'duel')} from the file` : 'nothing new in that file. every duel in it is already here.');
+      dashboardStale = true; refreshDashboard();
       break;
     }
+    case 'toast': if (typeof message.text === 'string') toast(message.text.slice(0, 200)); break;
     case 'backedUp': setSaved('sincebk', 0); break;
     case 'prefs': // filters and views; the app checks every value when it reads them back
       if (message.prefs && typeof message.prefs === 'object' && !Array.isArray(message.prefs) && JSON.stringify(message.prefs).length < 2000) setSaved('prefs', message.prefs);
@@ -716,7 +741,7 @@ window.addEventListener('message', event => {
       // the sync cursor stays, so the cloud copy isn't pulled straight back ('lastbk' is from older versions)
       for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged', 'marks', 'broken']) deleteSaved(name);
       setSaved('imported500', Date.now()); // don't refill it straight away; import is a button away
-      dashboardStale = true; openDashboard(); toast('deleted everything in this browser.');
+      dashboardStale = true; refreshDashboard(); toast('deleted everything in this browser.');
       break;
   }
 });
@@ -731,7 +756,8 @@ GM_registerMenuCommand('update pinsight', () => {
   const script = typeof GM_info === 'object' ? GM_info.script : {};
   GM_openInTab(script.downloadURL || script.updateURL || 'https://greasyfork.org/en/scripts?q=pinsight', { active: true });
 });
-// only the hotkey itself is touched; every other key goes to the game
+// only the hotkey itself is touched; every other key goes to the game. (while the dashboard has focus, it handles its
+// keys itself and keeps them from the page)
 addEventListener('keydown', event => {
   if (event.key !== hotkey() || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.target.closest?.('input,textarea,select') || event.target.isContentEditable) return;
   event.preventDefault(); toggleDashboard();
@@ -767,8 +793,9 @@ loadAccount(problem => {
   }, 4000);
 });
 // geoguessr is a single-page app: watch the url for page changes
-let lastHref = '';
+let lastHref = '', ticks = 0;
 setInterval(() => {
+  if (++ticks % 30 === 0 && dashboardOpen()) renderSyncChip(); // 'synced 2m ago' keeps up while it's open
   if (location.href === lastHref) return;
   lastHref = location.href;
   checkPendingDuels(); prebuildDashboard(); catchUp();
@@ -779,7 +806,7 @@ setInterval(() => {
 // should stick is sent to the userscript with postMessage.
 function dashboardApp(COLUMNS, showLoadError) {
   const data = JSON.parse(document.getElementById('pt-data').textContent);
-  const root = document.getElementById('pt');
+  const root = document.getElementById('pt'), scroller = root.querySelector('.pt-scroller');
   const el = id => document.getElementById('pt-' + id);
   const send = message => window.postMessage(message, location.origin);
 
@@ -870,9 +897,15 @@ function dashboardApp(COLUMNS, showLoadError) {
   let progressViewPicked = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
   let duelResult = oneOf(prefs.duelResult, ['all', 'win', 'loss'], 'all'), duelOpponent = oneOf(prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst');
+  let practiceCount = Number.isInteger(prefs.n) && prefs.n > 0 ? prefs.n : 50; // what you asked for; a smaller pool shows fewer without changing it
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games'); // shade days by how much you played, or by how they went
-  let selectedGame = '', selectedRound = null, duelDay = '', duelUtcDay = null; // duel history's day: a local day from its picker, or a utc day from the activity calendar
-  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, calendarColors, n: +el('n').value || 50 } });
+  // what you were doing when the dashboard was last rebuilt (a duel came in, a sync, a restore), so a rebuild doesn't
+  // throw you back to the top: scroll, the picked duel / round / day, and the pages. closeApp saves it
+  const kept = window.__pinsightState || {};
+  const keptDay = day => Number.isInteger(day) ? day : null;
+  let selectedGame = duelOf[kept.selectedGame] ? kept.selectedGame : '', selectedRound = null; // a duel deleted since: gone
+  let duelDay = typeof kept.duelDay === 'string' ? kept.duelDay : '', duelUtcDay = keptDay(kept.duelUtcDay); // duel history's day: a local day from its picker, or a utc day from the activity calendar
+  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, calendarColors, n: practiceCount } });
   // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
   // only the labels on duels and rounds (and searching them) are in your own time zone
   const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
@@ -886,8 +919,9 @@ function dashboardApp(COLUMNS, showLoadError) {
   const bookmarks = new Set(data.bookmarks || []), roundKey = round => `${round.gameId}:${round.time}`;
   // one mode, or all of them pooled ('all': the overall rating stands in for the mode's). opens on your latest duel's mode;
   // one you pick sticks (in this tab) until your next duel
-  const MODES = ['moving', 'nm', 'nmpz'], latestId = ratings.at(-1)?.gameId, chosen = window.__pinsightMode;
-  let mode = chosen && chosen.last === latestId ? chosen.mode : ratings.at(-1)?.mode || 'moving';
+  const MODES = ['moving', 'nm', 'nmpz'], latestId = ratings.at(-1)?.gameId;
+  let mode = kept.last === latestId ? oneOf(kept.mode, [...MODES, 'all'], null) : null;
+  mode ||= ratings.at(-1)?.mode || 'moving';
   const inMode = row => mode === 'all' || row.mode === mode;
   const modeWord = () => mode === 'all' ? '' : mode + ' '; // 'no ranked nm duels' / 'no ranked duels'
   // what the filters at the top select; recomputed only when mode or range change
@@ -929,6 +963,8 @@ function dashboardApp(COLUMNS, showLoadError) {
     return values.map((x, i) => (total += x - (i >= windowSize ? values[i - windowSize] : 0)) / Math.min(i + 1, windowSize));
   };
   const closeApp = () => {
+    if (rendered) window.__pinsightState = { mode, last: latestId, scroll: scroller.scrollTop, detailScroll: el('detail').scrollTop, selectedGame,
+      round: selectedRound && roundKey(selectedRound), pickedDay, duelDay, duelUtcDay, tablePage, duelPage };
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
     ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
@@ -1011,6 +1047,7 @@ function dashboardApp(COLUMNS, showLoadError) {
 
   // ---------- rendering ----------
   // renderAll: after a filter or theme change. every other control re-renders only the cards it affects.
+  let rendered = false; // drawn at least once (with every card at its real height)
   function renderAll() {
     if (!window.Chart || closed) return;
     readPalette(); colorCache.clear();
@@ -1033,7 +1070,16 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderDuelList();
     renderMore();
     renderFirst();
+    if (selectedRound && !selectedGame && !mapRounds.includes(selectedRound)) deselect(); // the new filters left it out
     root.classList.remove('pt-loading');
+    if (!rendered) { rendered = true; restoreKept(); }
+  }
+  // after the first draw: back to where you were before the rebuild
+  function restoreKept() {
+    const round = kept.round && mapRounds.find(r => roundKey(r) === kept.round);
+    if (round) showRound(round); else if (selectedGame) showGame();
+    el('detail').scrollTop = kept.detailScroll || 0;
+    scroller.scrollTop = kept.scroll || 0;
   }
 
   // overview: the selected mode's own rating, plus every mode's current rating
@@ -1090,7 +1136,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   const scoresByDay = {};
   for (const round of rounds) (scoresByDay[Math.floor(round.time / 86400)] ??= []).push(round.score);
   const daysPlayed = Object.keys(scoresByDay).map(Number).sort((a, b) => a - b);
-  let activityKey = null, pickedDay = null; // pickedDay: the utc day clicked in the calendar
+  let activityKey = null, pickedDay = keptDay(kept.pickedDay); // pickedDay: the utc day clicked in the calendar (null: today)
   const duelsByDay = {};
   for (const duel of duels) (duelsByDay[Math.floor(duel.time / 86400)] ??= []).push(duel);
   const WEEKS_SHOWN = 53;
@@ -1137,33 +1183,34 @@ function dashboardApp(COLUMNS, showLoadError) {
     root.querySelectorAll('#pt-cal .pt-on').forEach(cell => cell.classList.remove('pt-on'));
     root.querySelector(`#pt-cal [data-day="${day}"]`)?.classList.add('pt-on');
     const dayDuels = duelsByDay[day] || [], wins = dayDuels.filter(duel => duel.win).length, scores = scoresByDay[day] || [];
-    const known = firstKnown(dayDuels.flatMap(duel => duel.rounds));
-    const byMode = MODES.map(m => ({ m, list: dayDuels.filter(duel => duel.mode === m) })).filter(x => x.list.length);
+    const byMode = MODES.map(m => ({ m, list: dayDuels.filter(duel => duel.mode === m) }));
     const modeChange = list => { // the mode's rating from before its first rated duel that day to after its last
       const rated = list.map(duel => ratingOf[duel.gameId]).filter(r => r?.modeRatingAfter != null && r.modeRatingBefore != null);
       return rated.length ? { change: rated.at(-1).modeRatingAfter - rated[0].modeRatingBefore, after: rated.at(-1).modeRatingAfter } : null;
     };
-    // a short list: the day's numbers, then a row per mode played
+    // the same rows every day (a mode not played shows a dash), so clicking through days never changes the card's height
     const row = (label, value) => `<div class="pt-dayrow"><span>${label}</span><b class="tabular">${value}</b></div>`;
-    const date = WEEKDAY_DATE(day * 864e5).toLowerCase();
-    el('cal-day').innerHTML = `<div class="pt-dayhead"><b>${day === today ? 'today' : date}</b>${day === today ? `<span class="pt-meta">${date}</span>` : ''}</div>
-      ${!dayDuels.length ? emptyBox(day === today ? 'no duels yet today.' : 'no duels saved for this day.') : [
-        row('record', `${wins}–${dayDuels.length - wins}<span class="pt-dim"> · ${Math.round(100 * wins / dayDuels.length)}%</span>`),
-        row('avg score', scores.length ? formatInt(mean(scores)) : '–'),
-        row('guessed first', firstShare(known)),
-        `<div class="pt-modebar">${byMode.map(({ m, list }) => `<span style="flex:${list.length};background:${palette.modes[m]}" title="${m}: ${count(list.length, 'duel')}"></span>`).join('')}</div>`,
-        ...byMode.map(({ m, list }) => {
-          const w = list.filter(duel => duel.win).length, r = modeChange(list);
-          return row(`<i class="pt-pin" style="background:${palette.modes[m]}"></i>${m}<span class="pt-dim tabular">${w}–${list.length - w}</span>`,
-            r ? `<span class="${tone(r.change)}">${signed(r.change)}</span><span class="pt-dim"> → ${formatInt(r.after)}</span>` : '<span class="pt-dim">no rating</span>');
-        }),
-      ].join('')}`;
+    const dash = '<span class="pt-dim">–</span>', date = WEEKDAY_DATE(day * 864e5).toLowerCase();
+    el('cal-day').innerHTML = `<div class="pt-dayhead"><b>${day === today ? 'today' : date}</b><span class="pt-meta">${day === today ? date : dayDuels.length ? count(dayDuels.length, 'duel') : 'no duels'}</span></div>` + [
+      row('record', dayDuels.length ? `${wins}–${dayDuels.length - wins}<span class="pt-dim"> · ${Math.round(100 * wins / dayDuels.length)}%</span>` : dash),
+      row('avg score', scores.length ? formatInt(mean(scores)) : dash),
+      row('guessed first', dayDuels.length ? firstShare(dayDuels.flatMap(duel => duel.rounds)) : dash),
+      `<div class="pt-modebar">${byMode.map(({ m, list }) => list.length ? `<span style="flex:${list.length};background:${palette.modes[m]}" title="${m}: ${count(list.length, 'duel')}"></span>` : '').join('')}</div>`,
+      ...byMode.map(({ m, list }) => {
+        const w = list.filter(duel => duel.win).length, r = modeChange(list);
+        return row(`<i class="pt-pin" style="background:${palette.modes[m]}${list.length ? '' : ';opacity:.35'}"></i>${m}${list.length ? `<span class="pt-dim tabular">${w}–${list.length - w}</span>` : ''}`,
+          !list.length ? dash : r ? `<span class="${tone(r.change)}">${signed(r.change)}</span><span class="pt-dim"> → ${formatInt(r.after)}</span>` : '<span class="pt-dim">no rating</span>');
+      }),
+    ].join('');
   }
   el('cal').addEventListener('click', event => {
     const cell = event.target.closest('[data-day]');
     if (!cell) return;
-    const day = +cell.dataset.day;
-    pickedDay = day === Math.floor(Date.now() / 864e5) ? null : day;
+    const day = +cell.dataset.day, today = Math.floor(Date.now() / 864e5);
+    if (day === (pickedDay ?? (duelUtcDay === today ? today : null))) { // the picked day again: unpick it, here and in duel history
+      pickedDay = null; renderDay(); return setUtcDay(null);
+    }
+    pickedDay = day === today ? null : day;
     renderDay();
     setUtcDay(day); // duel history follows the picked day
   });
@@ -1238,7 +1285,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   }
 
   // the "every country" table: sortable, paged
-  let tableRows = [], tablePage = 0, duelRows = [], duelPage = 0, maxLost = 1;
+  let tableRows = [], tablePage = kept.tablePage | 0, duelRows = [], duelPage = kept.duelPage | 0, maxLost = 1;
   const TABLE_PAGE_SIZE = 10, DUEL_PAGE_SIZE = 6;
   const SORT_KEYS = { name: x => countryName(x.code), n: x => -x.n, s: x => -x.avg, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lost, won: x => -(x.roundWin ?? -1) };
   function renderCountryTable() {
@@ -1250,11 +1297,12 @@ function dashboardApp(COLUMNS, showLoadError) {
   }
   // pages: a fixed number of rows (padded), so the cards keep their height while you flip through
   function pager(id, count, perPage, page, goTo) {
-    const pages = Math.max(1, Math.ceil(count / perPage)), box = el(id);
+    const pages = Math.max(1, Math.ceil(count / perPage)), box = el(id), focused = box.contains(document.activeElement) && document.activeElement.dataset.p;
     box.hidden = pages < 2;
-    page = Math.min(page, pages - 1); // filters can shrink the list under you
+    page = Math.max(0, Math.min(page, pages - 1)); // filters can shrink the list under you
     box.innerHTML = `<button data-p="-1" aria-label="previous page"${page ? '' : ' disabled'}>‹</button><span class="pt-meta tabular">${page + 1} / ${pages}</span>` +
       `<button data-p="1" aria-label="next page"${page < pages - 1 ? '' : ' disabled'}>›</button>`;
+    if (focused) (box.querySelector(`[data-p="${focused}"]:not(:disabled)`) || box.querySelector('button:not(:disabled)'))?.focus(); // flipping by keyboard keeps working
     box.onclick = event => { const button = event.target.closest('[data-p]'); if (button && !button.disabled) goTo(page + +button.dataset.p); };
     return page;
   }
@@ -1348,10 +1396,12 @@ function dashboardApp(COLUMNS, showLoadError) {
   function renderPractice() {
     const bookmarked = practiceSource === 'bookmarked';
     const pool = bookmarked ? view.rounds.filter(round => bookmarks.has(roundKey(round))) : view.rounds;
-    if (!bookmarked && pool.length && +el('n').value > pool.length) el('n').value = pool.length; // never "50 of 27"
-    worst = bookmarked ? pool : pool.slice().sort((a, b) => a.score - b.score).slice(0, +el('n').value || 0);
+    const shown = Math.min(practiceCount, pool.length); // never "50 of 27", but your 50 comes back with a bigger pool
+    worst = bookmarked ? pool : pool.slice().sort((a, b) => a.score - b.score).slice(0, shown);
     el('n').closest('.pt-field').hidden = bookmarked;
     el('n').disabled = !pool.length;
+    el('n').max = Math.max(1, pool.length);
+    el('n').value = pool.length ? shown : practiceCount;
     el('n-max').textContent = pool.length.toLocaleString();
     el('export').disabled = !worst.length;
     el('practice-note').textContent = bookmarked
@@ -1377,6 +1427,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   }
   function renderDuelPage() {
     duelPage = pager('duel-pages', duelRows.length, DUEL_PAGE_SIZE, duelPage, page => { duelPage = page; renderDuelPage(); });
+    const focused = document.activeElement?.closest?.('#pt-duels [data-game]')?.dataset.game; // a keyboard user keeps their place
     const pageRows = duelRows.slice(duelPage * DUEL_PAGE_SIZE, (duelPage + 1) * DUEL_PAGE_SIZE);
     const length = duel => duel.seconds ?? (list => list.length ? maxOf(list.map(round => round.time)) - duel.time : null)(roundsOf[duel.gameId] || []); // older duels: estimated from your last guess
     const WIDTH = 160, y = (duel, hp) => (30 - Math.max(0, hp) / duel.startHp * 28).toFixed(1);
@@ -1390,8 +1441,12 @@ function dashboardApp(COLUMNS, showLoadError) {
           <line x1="0" y1="30.5" x2="${xs.at(-1)}" y2="30.5" class="pt-hp0"/><polyline points="${hpLine(duel, 'theirHp', xs)}" stroke="${palette.pink}"/><polyline points="${hpLine(duel, 'myHp', xs)}" stroke="${palette.mint}"/></svg>
         <span class="pt-opp">${ratingsVs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
-    }).join('') + (duelRows.length > DUEL_PAGE_SIZE ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_PAGE_SIZE - pageRows.length) : '') ||
+    }).join('') ||
       emptyBox(duelDay || duelUtcDay != null ? `no ${modeWord()}duels on ${el('dd').textContent}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${modeWord()}duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
+    // the card keeps a full page's height whatever the filters in it (wins, losses, a day, the last page) pick out,
+    // so the cards below never jump. only the filters at the top change it
+    el('duels').style.setProperty('--rows', Math.min(DUEL_PAGE_SIZE, Math.max(1, view.duels.length, duelRows.length)));
+    if (focused) [...el('duels').querySelectorAll('[data-game]')].find(row => row.dataset.game === focused)?.focus({ preventScroll: true });
   }
 
   // more: guess time and rating gap, for the filters at the top
@@ -1402,26 +1457,26 @@ function dashboardApp(COLUMNS, showLoadError) {
   function renderMore() {
     const timed = view.rounds.filter(round => isFinite(round.seconds) && round.seconds >= 0);
     el('gt-meta').textContent = timed.length ? `median ${formatInt(median(timed.map(round => round.seconds)))} s · includes the ~4 s countdown` : 'includes the ~4 s countdown';
-    el('gt').innerHTML = timed.length ? TIME_BUCKETS.map(([low, high, label]) => {
+    // every bucket always gets its row (empty ones say so), so these cards keep their size whatever the filters
+    el('gt').innerHTML = TIME_BUCKETS.map(([low, high, label]) => {
       const list = timed.filter(round => round.seconds >= low && round.seconds < high), avg = list.length ? mean(list.map(round => round.score)) : null;
       return xrow(label, list.length ? `${count(list.length, 'round')} · ${Math.round(100 * list.filter(round => round.score >= 4500).length / list.length)}% 4,500+` : 'no rounds',
         avg == null ? null : avg / 5000, avg == null ? '–' : formatInt(avg));
-    }).join('') : emptyBox('no rounds in these filters.');
+    }).join('');
     const gapped = view.duels.map(duel => ({ duel, gap: opponentGap(duel) })).filter(x => x.gap != null);
-    el('gap').innerHTML = gapped.length ? GAP_BUCKETS.map(([low, high, label]) => {
+    el('gap').innerHTML = GAP_BUCKETS.map(([low, high, label]) => {
       const list = gapped.filter(x => x.gap >= low && x.gap < high), rate = list.length ? list.filter(x => x.duel.win).length / list.length : null;
       const changes = list.map(x => ratingChange(ratingOf[x.duel.gameId])).filter(change => change != null);
       return xrow(label, list.length ? `${count(list.length, 'duel')}${changes.length ? ` · avg ${signed(Math.round(mean(changes)))} rating` : ''}` : 'no duels',
         rate, rate == null ? '–' : Math.round(100 * rate) + '%');
-    }).join('') : emptyBox('no rated duels in these filters.');
+    }).join('');
   }
 
   // guessing first: the first guess starts the countdown. how often you're first, and how rounds go either way
   const firstKnown = duelRounds => duelRounds.filter(r => r.first === 0 || r.first === 1);
   const firstShare = duelRounds => (known => known.length ? Math.round(100 * known.filter(r => r.first).length / known.length) + '%' : '–')(firstKnown(duelRounds));
   function renderFirst() { // you first vs them first, side by side
-    const known = firstKnown(view.duels.flatMap(duel => duel.rounds));
-    if (!known.length) return el('first').innerHTML = emptyBox(view.duels.length ? 'none of these duels know who guessed first.' : 'no duels in these filters.');
+    const known = firstKnown(view.duels.flatMap(duel => duel.rounds)); // empty: the same table, all dashes
     const sides = [1, 0].map(who => known.filter(r => r.first === who));
     const cells = (format, bold = false) => sides.map(list => `<td class="pt-num${bold ? ' pt-best' : ''}">${list.length ? format(list) : '<span class="pt-dim">–</span>'}</td>`).join('');
     const rows = [
@@ -1446,6 +1501,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('detail').classList.remove('pt-idle');
     el('pinfo').className = `pt-pinfo pt-${kind}`;
     el('pinfo').innerHTML = html + closeButton;
+    el('detail').scrollTop = 0; // a new pick starts at its top, not wherever the last one was scrolled
   };
   const bookmarkButton = round => bookmarks.has(roundKey(round))
     ? '<button class="pt-btn pt-sm pt-sec pt-marked" type="button" data-bookmark title="remove bookmark">★ bookmarked</button>'
@@ -1500,7 +1556,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   }
   // a whole duel: its numbers, then every round as a row (click one to pick it), like geoguessr's own summary
   function showGame() {
-    const duel = duelOf[selectedGame], change = ratingChange(ratingOf[selectedGame]);
+    const duel = duelOf[selectedGame], change = ratingChange(ratingOf[selectedGame]), scores = (roundsOf[selectedGame] || []).map(round => round.score);
     if (!duel) return;
     const roundAt = Object.fromEntries((roundsOf[selectedGame] || []).map(round => [round.number, round]));
     const rows = duel.rounds.map((d, i) => {
@@ -1514,7 +1570,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     showPanel('game', `<div class="pt-phead"><div class="pt-ptitle">${when(duel.time)}</div>
         <span class="pt-label">${escapeHtml(duel.mode)} · ${count(duel.rounds.length, 'round')} · ${escapeHtml(duel.map)}</span></div>
       <div class="pt-row pt-pactions">${gameLink(duel.gameId)}</div>
-      <div class="pt-pstats">${[stat('you vs them', ratingsVs(duel), 'pt-opp'), stat('avg score', formatInt(mean((roundsOf[selectedGame] || []).map(round => round.score)))),
+      <div class="pt-pstats">${[stat('you vs them', ratingsVs(duel), 'pt-opp'), stat('avg score', scores.length ? formatInt(mean(scores)) : '–'),
         stat('guessed first', firstShare(duel.rounds)), stat('rating', signed(change), tone(change))].join('')}</div>
       <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>#</th><th></th><th class="pt-num">${playerDot('me')}you</th><th class="pt-num">${playerDot('them')}them</th><th class="pt-num" title="damage, + dealt and − taken">dmg</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   }
@@ -1524,8 +1580,15 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderGameSelection();
     if (!selectedGame) return deselect();
     showGame();
-    root.querySelector('.pt-mapcard').scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    revealMap();
     focusGame();
+  }
+  // brings the map card into view under the sticky filter bar, unless it's already all there
+  function revealMap() {
+    const card = root.querySelector('.pt-mapcard').getBoundingClientRect(), view = scroller.getBoundingClientRect();
+    const top = view.top + filterBar.offsetHeight + 12;
+    if (card.top >= top && card.bottom <= view.bottom) return;
+    scroller.scrollBy({ top: card.top - top, behavior: 'smooth' });
   }
   // both guesses of a round, as [lngLat, color]: each drawn on the short way round from the location
   const guessesOf = round => {
@@ -1593,19 +1656,36 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (next) { showRound(next); focusRound(next); }
     return true;
   }
+  // esc steps back one thing at a time: an open popup, then the picked round / duel, then closes pinsight
+  const escape = () => {
+    const info = root.querySelector('details.pt-info[open]');
+    if (info) return info.removeAttribute('open'), true;
+    if (!el('ddpop').hidden) return setCalendarOpen(false), el('dd').focus(), true;
+    if (!el('detail').classList.contains('pt-idle')) return deselect(), true;
+    return send({ pt: 'close' }), true;
+  };
   const onKey = event => {
-    if (closed || root.classList.contains('pt-away') || event.ctrlKey || event.metaKey || event.altKey || event.target.closest?.('input,textarea,select')) return;
-    if (event.key === 'Escape' && !el('ddpop').hidden) { event.preventDefault(); event.stopPropagation(); return setCalendarOpen(false); } // the day picker first
-    const handled = event.key === 'Escape' ? !el('detail').classList.contains('pt-idle') && (deselect(), true)
+    if (closed || root.classList.contains('pt-away') || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === 'Escape' && !el('syncpop').hidden) return; // the sync panel closes itself (userscript side)
+    const typing = event.target.closest?.('input,textarea,select');
+    if (typing && event.key !== 'Escape') return;
+    const handled = event.key === 'Escape' ? (typing ? (event.target.blur(), scroller.focus({ preventScroll: true }), true) : escape())
       : event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? stepRound(event.key === 'ArrowRight' ? 1 : -1)
       : event.key.toLowerCase() === 'b' && selectedRound && data.hotkey.toLowerCase() !== 'b' ? (toggleBookmark(selectedRound), true) : false;
     if (handled) { event.preventDefault(); event.stopPropagation(); }
   };
   document.addEventListener('keydown', onKey, true);
+  // pinsight covers the page, so the keys pressed in it are its own: the hotkey closes it, nothing reaches geoguessr
+  root.addEventListener('keydown', event => {
+    event.stopPropagation();
+    if (event.key === data.hotkey && !event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey && !event.target.closest('input,textarea,select')) {
+      event.preventDefault(); send({ pt: 'close' });
+    }
+  });
 
   // ---------- controls ----------
   const filterBar = root.querySelector('.pt-filterbar');
-  root.querySelector('.pt-scroller').addEventListener('scroll', event => filterBar.classList.toggle('pt-stuck', event.target.scrollTop > filterBar.offsetTop - 1), { passive: true });
+  scroller.addEventListener('scroll', () => filterBar.classList.toggle('pt-stuck', scroller.scrollTop > filterBar.offsetTop - 1), { passive: true });
   const showLogging = () => {
     el('log').textContent = data.loggingOn ? 'auto import on' : 'auto import off';
     el('log').title = data.loggingOn ? 'saves your ranked duels as you play. click to pause' : 'paused. click to turn it back on';
@@ -1620,35 +1700,34 @@ function dashboardApp(COLUMNS, showLoadError) {
     highlight(String(current));
     buttons.forEach(button => button.onclick = () => { highlight(button.getAttribute(attribute)); onPick(button.getAttribute(attribute)); });
   };
-  segmented('data-mode', mode, value => { mode = value; window.__pinsightMode = { mode: value, last: latestId }; renderAll(); });
-  segmented('data-range', range, value => { range = value; renderAll(); savePrefs(); });
+  // new filters at the top: the lists start again from their first page
+  segmented('data-mode', mode, value => { mode = value; duelPage = tablePage = 0; renderAll(); });
+  segmented('data-range', range, value => { range = value; duelPage = tablePage = 0; renderAll(); savePrefs(); });
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
   segmented('data-dres', duelResult, value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
   segmented('data-dopp', duelOpponent, value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
   segmented('data-calcolor', calendarColors, value => { calendarColors = value; renderActivity(); renderDay(); savePrefs(); });
   segmented('data-practice', practiceSource, value => { practiceSource = value; renderPractice(); savePrefs(); });
   segmented('data-ccm', countryMetric, value => { countryMetric = value; renderBestWorst(); savePrefs(); });
-  if (Number.isInteger(prefs.n) && prefs.n > 0) el('n').value = prefs.n;
   // the day picker: a month calendar in a popover. days you played (in this mode) are shaded by how many duels; the rest can't be picked
   const DAY_LABEL = dateFormat({ month: 'short', day: 'numeric' }), MONTH_LABEL = dateFormat({ month: 'long', year: 'numeric' });
   const dayDate = key => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
   let calMonth = null; // the first of the month on show
   const UTC_DAY_LABEL = utcFormat({ month: 'short', day: 'numeric' });
   const showDayFilter = label => {
-    duelPage = 0;
     el('dd').textContent = label || 'any day';
     el('dd').title = duelUtcDay != null ? 'the day picked on the activity calendar (utc)' : 'show the duels from one day';
     el('dd').classList.toggle('pt-on', !!label);
     el('dd-clear').hidden = !label;
     if (view) renderDuelList();
   };
-  const setDay = key => { // a local day from the picker
-    duelDay = key; duelUtcDay = null;
-    if (!key && pickedDay != null) { pickedDay = null; renderDay(); } // clearing it also puts the activity calendar back on today
+  const setDay = key => { // a local day from the picker (or '' for any day)
+    duelDay = key; duelUtcDay = null; duelPage = 0;
+    if (pickedDay != null) { pickedDay = null; renderDay(); } // the activity calendar goes back to today: it no longer matches duel history
     showDayFilter(key && DAY_LABEL(dayDate(key)));
   };
   function setUtcDay(day) { // a utc day from the activity calendar
-    duelUtcDay = day; duelDay = '';
+    duelUtcDay = day; duelDay = ''; duelPage = 0;
     showDayFilter(day != null && UTC_DAY_LABEL(day * 864e5));
   }
   function renderCalendar() {
@@ -1686,7 +1765,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   };
   // a click outside closes it (a month arrow re-renders the calendar, so its button is gone from the page by now: not outside)
   root.addEventListener('click', event => { if (!el('ddpop').hidden && event.target.isConnected && !event.target.closest('.pt-datewrap')) setCalendarOpen(false); });
-  el('ddpop').addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); setCalendarOpen(false); el('dd').focus(); } });
+  if (duelDay) showDayFilter(DAY_LABEL(dayDate(duelDay))); else if (duelUtcDay != null) showDayFilter(UTC_DAY_LABEL(duelUtcDay * 864e5)); // kept from before a rebuild
   segmented('data-cb', +data.colorblind, value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forgetCharts(); renderAll(); });
   el('elo-modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) root.querySelector(`[data-mode="${pill.dataset.pickmode}"]`).click(); };
   // the chart's info button: a <details>, closed again by any click outside it
@@ -1698,7 +1777,11 @@ function dashboardApp(COLUMNS, showLoadError) {
     sortDir = sortBy === th.dataset.s ? -sortDir : 1; sortBy = th.dataset.s; tablePage = 0;
     renderCountryTable(); savePrefs();
   });
-  el('n').onchange = () => { renderPractice(); savePrefs(); };
+  el('n').onchange = () => {
+    const n = Math.round(+el('n').value);
+    if (n > 0) { practiceCount = n; savePrefs(); }
+    renderPractice(); // shows what's actually exported (a typo or 0 snaps back)
+  };
 
   el('export').onclick = () => download(`pinsight-${mode}-${practiceSource}-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · ${practiceSource === 'bookmarked' ? 'bookmarked' : 'worst'} · ${mode}`,
     customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
@@ -1718,18 +1801,27 @@ function dashboardApp(COLUMNS, showLoadError) {
       return [isoTime(duel.time), duel.mode, duel.map, +!!duel.win, duel.rounds.length, duel.seconds, list.length ? Math.round(mean(list.map(round => round.score))) : null,
         duel.myRating ?? rating.ratingBefore, duel.theirRating ?? rating.theirRating, duel.theirCountry, rating.modeRatingBefore, rating.modeRatingAfter, rating.ratingBefore, rating.ratingAfter, duel.gameId]; })), 'text/csv');
   el('csv-rounds').disabled = el('csv-duels').disabled = !rounds.length;
-  // shortcut: click, then press the key you want (esc cancels)
-  const showHotkey = () => { el('hotkey').textContent = data.hotkey; el('close').title = `close (${data.hotkey})`; };
+  // shortcut: click, then press the key you want. esc, or clicking anywhere else, cancels: the next key you type
+  // somewhere else (an email, the practice count) must never become the shortcut
+  const showHotkey = () => { el('hotkey').textContent = data.hotkey === ' ' ? 'space' : data.hotkey; el('close').title = `close (${data.hotkey}, esc)`; };
   showHotkey();
+  let stopCapture = null;
   el('hotkey').onclick = () => {
-    el('hotkey').textContent = 'press a key…';
-    addEventListener('keydown', function captureKey(event) {
-      removeEventListener('keydown', captureKey, true);
-      if (closed || root.classList.contains('pt-away')) return; // closed before a key came: that key belongs to the page
+    if (stopCapture) return stopCapture();
+    el('hotkey').textContent = 'press a key…'; el('hotkey').classList.add('pt-on');
+    const captureKey = event => {
+      if (closed || root.classList.contains('pt-away')) return stopCapture(); // closed before a key came: that key belongs to the page
+      if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(event.key)) return; // still waiting for the real key
       event.preventDefault(); event.stopPropagation();
-      if (event.key !== 'Escape' && event.key.length === 1) { data.hotkey = event.key; send({ pt: 'hotkey', key: event.key }); }
-      showHotkey();
-    }, true);
+      if (event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey) { data.hotkey = event.key; send({ pt: 'hotkey', key: event.key }); }
+      stopCapture();
+    };
+    stopCapture = () => {
+      removeEventListener('keydown', captureKey, true); el('hotkey').removeEventListener('blur', stopCapture);
+      stopCapture = null; el('hotkey').classList.remove('pt-on'); showHotkey();
+    };
+    addEventListener('keydown', captureKey, true);
+    el('hotkey').addEventListener('blur', stopCapture);
   };
   const confirmFirst = (button, question, action) => button.onclick = () => { // first click arms, a second within 4 s confirms
     if (!button.classList.contains('pt-arm')) {
@@ -1739,14 +1831,17 @@ function dashboardApp(COLUMNS, showLoadError) {
     }
     action();
   };
-  confirmFirst(el('wipe'), 'click to confirm', () => send({ pt: 'deleteLocal' }));
+  confirmFirst(el('wipe'), 'confirm', () => send({ pt: 'deleteLocal' })); // short, so the button doesn't change size
   el('wipe').disabled = !data.R.length && !data.E.length;
   el('forget').onclick = () => { send({ pt: 'retrySkipped' }); el('forget').textContent = 'done'; el('forget').disabled = true; };
   el('restore').onchange = async event => {
     const file = event.target.files[0];
+    event.target.value = ''; // picking the same file again still counts
     if (!file) return;
-    try { const backup = JSON.parse(await file.text()); send({ pt: 'restore', R: backup.R, E: backup.E, U: backup.U, bookmarks: backup.bookmarks }); }
-    catch { el('stat').textContent = "that doesn't look like a pinsight backup."; }
+    let backup = null;
+    try { backup = JSON.parse(await file.text()); } catch {}
+    if (!Array.isArray(backup?.R)) return send({ pt: 'toast', text: "that doesn't look like a pinsight backup. load the .json from your data → json." });
+    send({ pt: 'restore', R: backup.R, E: backup.E, U: backup.U, bookmarks: backup.bookmarks }); // the userscript says how many it added
   };
   el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${count(rounds.length, 'round')}`;
   function download(name, object) { downloadText(name, JSON.stringify(object), 'application/json'); }
@@ -2002,7 +2097,7 @@ const CSS = `
   --fg:#f4f4f6;--muted:#c2c3ca;--subtle:#8e909a;
   --p-blue:#7ea6ff;--p-lav:#b49bff;--p-pink:#ff8ab4;--p-peach:#ffb56b;--p-mint:#5fe8b0;--p-yellow:#ffdf4d;--p-gold:#ffc61a;--miss-country:#ff9a4d;
   --accent:#b49bff;--accent-hover:#c7b4ff;--accent-fg:#16122a;--pos:#5fe8b0;--wrong:#ff8ab4;
-  --r-card:12px;--r-inner:8px;--r-ctl:8px;--r-in:6px;--h:36px;--sh:0 1px 2px rgb(0 0 0/.25),0 8px 24px -12px rgb(0 0 0/.6);
+  --r-card:12px;--r-inner:8px;--r-ctl:8px;--r-in:6px;--h:36px;--drow-h:56px;--sh:0 1px 2px rgb(0 0 0/.25),0 8px 24px -12px rgb(0 0 0/.6);
   background:var(--bg);backdrop-filter:blur(14px) saturate(140%);color:var(--fg);font:400 14px/1.5 "Geist Variable",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
 #pt *{box-sizing:border-box}
 #pt :is(button,input,select,textarea){font-family:inherit;line-height:normal}
@@ -2028,7 +2123,8 @@ const CSS = `
 #pt h2,#pt h3,#pt p{margin:0}
 
 /* layout */
-#pt .pt-scroller{position:absolute;inset:0;overflow:auto} /* scroll here: the blur makes #pt the box fixed children sit in. no mask on this: a full-screen mask is a huge offscreen layer in firefox */
+#pt .pt-scroller{position:absolute;inset:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;outline:none} /* scroll here: the blur makes #pt the box fixed children sit in. no mask on this: a full-screen mask is a huge offscreen layer in firefox.
+  contain: reaching the end never scrolls the page underneath. stable gutter: nothing shifts sideways when the scrollbar comes and goes */
 #pt .pt-wrap{max-width:1200px;margin:0 auto;padding:24px 24px 64px;display:flex;flex-direction:column;gap:32px}
 #pt .pt-section{display:flex;flex-direction:column;gap:12px}
 #pt .pt-section>h2{font-size:12px;font-weight:600;letter-spacing:.06em;color:var(--subtle);padding-left:4px}
@@ -2070,7 +2166,7 @@ const CSS = `
 #pt .pt-bw{display:grid;grid-template-columns:1fr 1fr;gap:32px}
 #pt .pt-bwh{margin-bottom:4px}
 #pt #pt-minn{margin-top:-8px}
-#pt .pt-btn.pt-mono{font-family:ui-monospace,monospace;min-width:64px}
+#pt .pt-btn.pt-mono{font-family:ui-monospace,monospace;min-width:64px}#pt .pt-btn.pt-mono.pt-on{border-color:var(--accent);color:var(--muted)} /* waiting for a key */
 #pt .pt-foot{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--subtle);text-align:center}#pt .pt-foot a{color:var(--muted)}
 #pt .pt-settings{gap:0;padding:4px 20px}
 #pt .pt-set{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:16px 0;border-top:1px solid var(--line)}
@@ -2110,7 +2206,7 @@ const CSS = `
 #pt .pt-ccchip::before{display:none}
 #pt .pt-ccchip span{color:var(--subtle);font-size:11px}
 #pt .pt-iconbtn{width:var(--h);height:var(--h);border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--muted);cursor:pointer;font-size:13px}
-#pt .pt-seg{display:flex;align-items:center;max-width:100%;overflow-x:auto;scrollbar-width:none;height:var(--h);padding:3px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
+#pt .pt-seg{display:flex;align-items:center;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;height:var(--h);padding:3px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-seg button{flex:none;white-space:nowrap;height:28px;padding:0 12px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:13px;font-weight:500;cursor:pointer}
 #pt .pt-seg button:hover{color:var(--fg)}
 #pt .pt-seg .pt-on{background:var(--wash-2);color:var(--fg)}
@@ -2131,7 +2227,6 @@ const CSS = `
 #pt button.pt-pill{font-family:inherit;cursor:pointer}#pt button.pt-pill:hover{background:var(--hover)}
 #pt .pt-pill.pt-on{border-color:var(--k);color:var(--fg)}
 #pt .pt-ov{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:12px}
-#pt .pt-ov2{display:flex;flex-direction:column;gap:12px}
 #pt .pt-actgrid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:24px 32px}
 #pt .pt-actcal{display:flex;flex-direction:column;gap:14px;min-width:0}
 #pt .pt-dayside{display:flex;flex-direction:column;min-width:0;padding-left:32px;border-left:1px solid var(--line)}
@@ -2153,7 +2248,7 @@ const CSS = `
 #pt .pt-cal i.pt-ml::before{left:-2px;top:-2px;bottom:-2px;width:1px}
 #pt .pt-cal i.pt-mt::after{top:-2px;left:-2px;right:-2px;height:1px}
 #pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover,#pt .pt-cal i.pt-on{outline:1px solid var(--fg);outline-offset:1px}
-#pt .pt-modebar{display:flex;gap:2px;height:4px;margin:12px 0 4px;border-radius:2px;overflow:hidden}#pt .pt-modebar span{min-width:4px}
+#pt .pt-modebar{display:flex;gap:2px;height:4px;margin:12px 0 4px;border-radius:2px;overflow:hidden;background:var(--wash)}#pt .pt-modebar span{min-width:4px}
 #pt .pt-dayrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;font-size:13px;border-top:1px solid var(--line)}
 #pt .pt-modebar+.pt-dayrow{border-top:0}
 #pt .pt-dayrow>span{display:flex;align-items:center;gap:8px;color:var(--muted)}#pt .pt-dayrow b{font-weight:600;white-space:nowrap}
@@ -2165,7 +2260,10 @@ const CSS = `
 /* lists: duels + countries share one row rhythm */
 #pt .pt-drow,#pt .pt-crow{display:grid;align-items:center;gap:12px;padding:8px;margin:0 -8px;border-radius:var(--r-inner);border-top:1px solid var(--line)}
 #pt .pt-drow:first-child,#pt .pt-crow:first-child{border-top-color:transparent}
-#pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;height:56px;cursor:pointer}
+#pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;height:var(--drow-h);cursor:pointer}
+#pt #pt-duels{display:flex;flex-direction:column;min-height:calc(var(--rows,0) * var(--drow-h))} /* a full page tall whatever the filters in the card pick (see renderDuelPage) */
+#pt #pt-duels>.pt-emptybox,#pt :is(#pt-best,#pt-worst)>.pt-emptybox{flex:1}
+#pt :is(#pt-best,#pt-worst){display:flex;flex-direction:column;min-height:calc(5 * 50px)}#pt .pt-bw .pt-crow{height:50px} /* five rows each, whichever stat is picked */
 #pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 96px 72px}
 #pt .pt-crow.pt-xrow{grid-template-columns:minmax(0,1fr) 96px 64px}
 #pt .pt-datewrap{position:relative;display:inline-flex;align-items:center;gap:2px}
@@ -2200,7 +2298,7 @@ const CSS = `
 #pt .pt-cname{display:flex;flex-direction:column;font-size:14px;font-weight:500;line-height:1.25;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cname small{font-size:12px;font-weight:400;color:var(--subtle)}
 #pt .pt-drow .pt-cname small{overflow:hidden;text-overflow:ellipsis}
-#pt .pt-pad{pointer-events:none}#pt .pt-pad td{border-top-color:transparent}#pt div.pt-pad{border-top-color:transparent}
+#pt .pt-pad{pointer-events:none}#pt .pt-pad td{border-top-color:transparent}
 #pt .pt-pager{display:flex;align-items:center;gap:2px;height:30px;padding:0 2px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-pager button{width:24px;height:24px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:15px;line-height:1;cursor:pointer}
 #pt .pt-pager button:hover:not(:disabled){background:var(--wash-2);color:var(--fg)}
@@ -2234,7 +2332,7 @@ const CSS = `
   background:var(--surface);border:1px solid var(--line-strong);box-shadow:var(--sh);font-size:12px;color:var(--muted);line-height:1.5}#pt .pt-tip b{color:var(--fg);font-weight:600}
 
 /* table */
-#pt .pt-tablewrap{overflow-x:auto;margin:0 -8px} /* bleeds 8px so cell text lines up with the card and hovered rows have room */
+#pt .pt-tablewrap{overflow-x:auto;overscroll-behavior-x:contain;margin:0 -8px} /* bleeds 8px so cell text lines up with the card and hovered rows have room */
 #pt table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
 #pt th{text-align:left;font-weight:500;color:var(--subtle);font-size:12px;padding:0 12px 10px;border-bottom:1px solid var(--line-strong);white-space:nowrap}
 /* sortable headers: the arrow's space is always reserved, so sorting never shifts columns */
@@ -2259,7 +2357,7 @@ const CSS = `
 #pt .pt-mapnote{top:60px;bottom:auto;height:calc(100% - 60px)}
 
 /* map */
-#pt .pt-mapcard{--map-h:clamp(420px,62vh,680px);display:grid;grid-template-columns:minmax(0,1fr) 380px;padding:0;gap:0;overflow:hidden;background:var(--map-water);scroll-margin-top:72px} /* clears the sticky filter bar */
+#pt .pt-mapcard{--map-h:clamp(420px,62vh,680px);display:grid;grid-template-columns:minmax(0,1fr) 380px;padding:0;gap:0;overflow:hidden;background:var(--map-water)}
 #pt #pt-mapbox{position:relative}
 #pt #pt-gmap{position:relative;height:var(--map-h);background:var(--map-water)}
 #pt .maplibregl-ctrl-attrib{background:rgb(20 20 24/.75)!important;color:var(--subtle);font-size:10px}
@@ -2271,7 +2369,7 @@ const CSS = `
 #pt .pt-legend{box-shadow:var(--sh);display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
-#pt .pt-detail{height:var(--map-h);overflow-y:auto;border-left:1px solid var(--line);background:var(--surface)} /* the summary sits beside the map, scrolling on its own */
+#pt .pt-detail{height:var(--map-h);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;border-left:1px solid var(--line);background:var(--surface)} /* the summary sits beside the map, scrolling on its own (a long duel's table doesn't nudge it sideways) */
 #pt .pt-dempty{display:none;height:100%;align-items:center;justify-content:center;padding:24px}
 #pt .pt-hint{display:flex;flex-direction:column;gap:8px;max-width:260px;font-size:13px;color:var(--subtle)}
 #pt .pt-hint b{font-size:14px;font-weight:600;color:var(--muted)}#pt .pt-hint p{line-height:1.5}
@@ -2331,8 +2429,13 @@ const CSS = `
   #pt .pt-kpis{grid-template-columns:1fr 1fr}
   #pt .pt-wrap{padding:16px 12px 48px;gap:24px}#pt .pt-card:not(.pt-kpis,.pt-mapcard,.pt-settings){padding:16px}#pt .pt-settings{padding:4px 16px}
   #pt .pt-brand{padding-right:48px}#pt #pt-close{position:absolute;top:0;right:0} /* close stays on the brand line */
+  #pt .pt-syncwrap{position:static}#pt #pt-syncpop{left:0;right:auto;width:100%} /* the chip sits at the left here: open across the header, not off screen */
+  /* the sticky bar takes less of a small screen: compact controls, and the counts drop out once it sticks */
+  #pt .pt-filterbar{gap:6px;padding:4px}#pt .pt-filterbar .pt-row{gap:6px}
+  #pt .pt-filterbar .pt-seg{height:30px;padding:2px}#pt .pt-filterbar .pt-seg button{height:24px;padding:0 9px;font-size:12px}
+  #pt .pt-filterbar .pt-ccchip{height:30px;font-size:12px}#pt .pt-filterbar.pt-stuck #pt-stat{display:none}
   /* a duel row becomes two lines: when + rating change, then hp + ratings */
-  #pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";height:auto;min-height:84px;gap:6px 12px}
+  #pt{--drow-h:84px}#pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";height:auto;min-height:var(--drow-h);gap:6px 12px}
   #pt .pt-drow>.pt-cname{grid-area:when}#pt .pt-drow>b{grid-area:change}#pt .pt-drow>.pt-hp{grid-area:hp;width:100%;max-width:200px}#pt .pt-drow>.pt-opp{grid-area:ratings}
   #pt .pt-bw{gap:16px}#pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 56px 48px;gap:10px}#pt .pt-cell .pt-clip{max-width:140px}}
 @media (prefers-reduced-motion:reduce){#pt *{transition:none!important;animation:none!important}}
