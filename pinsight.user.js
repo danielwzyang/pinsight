@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.15.0
+// @version      1.15.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -414,33 +414,30 @@ async function catchUp() {
 let importProgress = null; // { title, found, max, page, checked } while an import runs
 function showImportProgress() { // one notice that updates in place
   if (!importProgress) return hideNote('imp');
-  const { title, exact, found, max, page, checked } = importProgress;
+  const { title, found, max, page, checked } = importProgress;
   const percent = !max ? 0 : max === Infinity ? Math.min(95, Math.round(100 * found / (found + 200))) : Math.round(100 * found / max); // 'everything' has no known end
-  const text = !max ? 'finding your duels…' : max === Infinity ? `${found} found` : `${found} of ${exact ? '' : 'up to '}${max}`;
+  const text = !max ? 'finding your duels…' : max === Infinity ? `${found} found` : `${found} of up to ${max}`;
   showNote(title, text + (page ? ` · activity page ${page}` : '') + (checked ? ` · ${checked.toLocaleString()} duels checked` : ''), { id: 'imp', ms: 0, bar: percent });
 }
-const IMPORT_BUTTONS = '#pt-import,#pt-importall,#pt-retrybroken,#pt-backfill';
+const IMPORT_BUTTONS = '#pt-import,#pt-importall,#pt-retrybroken';
 const setImportButtonsDisabled = disabled => {
   document.querySelectorAll(IMPORT_BUTTONS).forEach(button => (button.disabled = disabled));
   if (!disabled) renderImportRows();
 };
-// the options rows that depend on what's stored: duels that failed to load, duels saved before who-guessed-first was
+// the options row for duels that failed to load
 function renderImportRows() {
-  const brokenNote = document.getElementById('pt-broken-note');
-  if (!brokenNote) return;
-  const broken = getSaved('broken', []).length, old = duelsToBackfill().length;
-  brokenNote.textContent = broken ? `${plural(broken, 'duel')} didn't load last time. retry tries just those.` : 'none. everything loaded fine.';
+  const note = document.getElementById('pt-broken-note');
+  if (!note) return;
+  const broken = getSaved('broken', []).length;
+  note.textContent = broken ? `${plural(broken, 'duel')} didn't load last time. retry tries just those.` : 'none. everything loaded fine.';
   document.getElementById('pt-retrybroken').disabled = !broken || importing;
-  document.getElementById('pt-backfill-note').textContent = old
-    ? `${plural(old, 'duel')} saved before pinsight kept who guessed first. this loads them again, about one a second.` : 'all your duels have it.';
-  document.getElementById('pt-backfill').disabled = !old || importing;
 }
 // shared by every button that imports: disables them all, shows progress, says how it went, refreshes the dashboard
-function runWithProgress(button, { title, exact = false }, task, summarize) {
+function runWithProgress(button, title, task, summarize) {
   if (importing) return;
   const label = button?.textContent;
   setImportButtonsDisabled(true);
-  importProgress = { title, exact, found: 0, max: 0 }; showImportProgress();
+  importProgress = { title, found: 0, max: 0 }; showImportProgress();
   const onProgress = (found, max, page, checked) => {
     importProgress = { ...importProgress, found, max, page: page ?? importProgress?.page, checked: checked ?? importProgress?.checked };
     showImportProgress();
@@ -457,45 +454,10 @@ function runWithProgress(button, { title, exact = false }, task, summarize) {
 // the top-bar button: the last 3 months. options: the last year (as far back as the feed goes), or just the duels that
 // failed to load before (onlyIds). first run: the last 100.
 function runImport(button, { days = 90, maxDuels = Infinity, onlyIds = null } = {}) {
-  runWithProgress(button, { title: 'importing ranked duels' }, onProgress => importRecent({ maxDuels, onProgress, days, onlyIds }), ({ added, failed }) => {
+  runWithProgress(button, 'importing ranked duels', onProgress => importRecent({ maxDuels, onProgress, days, onlyIds }), ({ added, failed }) => {
     const summary = added ? `imported ${plural(added, 'ranked duel')}` : onlyIds ? 'nothing new imported' : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`;
     return summary + (failed ? ` · ${failed} ${onlyIds ? 'still ' : ''}didn't load${onlyIds ? '' : ' (retry in options)'}` : '');
   });
-}
-
-// ---------- filling in older duels ----------
-// a duel row saved by an older version is missing newer round columns (their guess, who guessed first)
-const duelsToBackfill = () => getSaved('U', []).filter(row => row[DUEL.rounds].some(r => r.length < COLUMNS.duelRound.length)).map(row => row[DUEL.gameId]);
-// fetches these duels again and replaces their rounds. resolves to { rounds: { id: rounds }, failed }
-async function refreshDuelRounds(ids, onProgress = () => {}) {
-  const rounds = {};
-  let failed = 0, unsaved = [];
-  const flush = () => { // one write per 20 duels, so a closed tab keeps what's done
-    if (!unsaved.length) return;
-    const rows = getSaved('U', []);
-    for (const row of rows) if (unsaved.includes(row[DUEL.gameId])) row[DUEL.rounds] = rounds[row[DUEL.gameId]];
-    quietUntil = Date.now() + 1500; // the open dashboard gets these by message (or a rebuild at the end)
-    setSaved('U', rows);
-    if (getSession()) { unsaved.forEach(queueUpload); syncSoon(); }
-    unsaved = [];
-  };
-  for (const [i, id] of ids.entries()) {
-    try {
-      const fresh = parseDuel(await geoguessrGet(duelApiUrl(id)))?.U[0];
-      if (fresh) { rounds[id] = fresh[DUEL.rounds]; unsaved.push(id); }
-    } catch { failed++; }
-    onProgress(i + 1, ids.length);
-    if (unsaved.length >= 20) flush();
-  }
-  flush();
-  return { rounds, failed };
-}
-function runBackfill(button) {
-  runWithProgress(button, { title: 'filling in older duels', exact: true }, async onProgress => {
-    importing = true; // shares the import lock: one batch of geoguessr requests at a time
-    try { const ids = duelsToBackfill(); return { ...(await refreshDuelRounds(ids, onProgress)), total: ids.length }; }
-    finally { importing = false; }
-  }, ({ total, failed }) => `filled in ${plural(total - failed, 'duel')}${failed ? ` · ${failed} didn't load` : ''}`);
 }
 
 // ---------- logging duels as you play ----------
@@ -623,7 +585,6 @@ function buildDashboard(hidden = false) {
   onClick('pt-import', button => runImport(button));
   onClick('pt-importall', button => runImport(button, { days: 365 }));
   onClick('pt-retrybroken', button => runImport(button, { days: 36500, onlyIds: getSaved('broken', []) })); // any age: they were in range when they failed
-  onClick('pt-backfill', runBackfill);
   renderImportRows();
   renderSyncPanel();
 }
@@ -741,12 +702,6 @@ window.addEventListener('message', event => {
       break;
     }
     case 'backedUp': setSaved('sincebk', 0); break;
-    case 'duelRounds': { // a duel saved by an older version, picked on the map: fetch it once, fill in its rounds, send them back
-      const id = message.gameId;
-      if (typeof id !== 'string' || !account) break;
-      refreshDuelRounds([id]).then(({ rounds }) => window.postMessage({ pt: 'duelRoundsFor', gameId: id, rounds: rounds[id] || null }, location.origin));
-      break;
-    }
     case 'prefs': // filters and views; the app checks every value when it reads them back
       if (message.prefs && typeof message.prefs === 'object' && !Array.isArray(message.prefs) && JSON.stringify(message.prefs).length < 2000) setSaved('prefs', message.prefs);
       break;
@@ -783,11 +738,9 @@ addEventListener('keydown', event => {
 });
 // an open dashboard refreshes itself when a game is saved (in this tab or another)
 let refreshTimer; // one save writes several keys: refresh once
-let quietUntil = 0; // a save that the open dashboard already knows about (a duel's rounds filled in): no rebuild
 const watchSavedTables = () => {
   for (const table of TABLES) GM_addValueChangeListener(`${account.id}:${table}`, () => {
     dashboardStale = true;
-    if (Date.now() < quietUntil) return;
     if (importing) return; // the import refreshes once at the end
     clearTimeout(refreshTimer); refreshTimer = setTimeout(refreshDashboard, 300);
   });
@@ -980,7 +933,6 @@ function dashboardApp(COLUMNS, showLoadError) {
     ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
     if (window.__pinsightMap?.app === appId) window.__pinsightMap.pick = null;
     closed = true;
-    window.removeEventListener('message', onDuelRounds);
     document.removeEventListener('keydown', onKey, true);
   };
   root.addEventListener('pt-close', closeApp);
@@ -1114,13 +1066,17 @@ function dashboardApp(COLUMNS, showLoadError) {
     const percent = (n, of) => of ? Math.round(100 * n / of) + '%' : '–';
     const wins = shownDuels.filter(duel => duel.win).length, duelRounds = shownDuels.flatMap(duel => duel.rounds);
     const tagged = shown.filter(round => round.guessCountry != null && round.country), recentChange = mean(scores.slice(-50)) - average;
+    const known = firstKnown(duelRounds), fives = scores.filter(x => x >= 5000).length;
+    // top row: the duel against your opponent. bottom row: your own guessing
     el('stats').innerHTML = [
       kpi('win rate', percent(wins, shownDuels.length), shownDuels.length ? `${wins}–${shownDuels.length - wins}` : ''),
-      kpi('avg score', shown.length ? formatInt(average) : '–', scores.length > 75 ? `${arrow(recentChange)} last 50` : ''),
       kpi('rounds won', percent(duelRounds.filter(r => r.myScore > r.theirScore).length, duelRounds.length), duelRounds.length ? `of ${duelRounds.length.toLocaleString()}` : ''),
-      kpi('4,500+', percent(scores.filter(x => x >= 4500).length, shown.length), (fives => fives ? count(fives, '5k') : '')(scores.filter(x => x >= 5000).length)),
+      kpi('guessed first', percent(known.filter(r => r.first).length, known.length), known.length ? `of ${known.length.toLocaleString()} rounds` : ''),
       kpi('vs opponent', duelRounds.length ? signed(Math.round(mean(duelRounds.map(r => r.myScore - r.theirScore)))) : '–', duelRounds.length ? 'avg points per round' : ''),
-      kpi('right country', percent(tagged.filter(round => round.guessCountry === round.country).length, tagged.length), ''),
+      kpi('avg score', shown.length ? formatInt(average) : '–', scores.length > 75 ? `${arrow(recentChange)} last 50` : ''),
+      kpi('4,500+', percent(scores.filter(x => x >= 4500).length, shown.length), shown.length ? `of ${shown.length.toLocaleString()} rounds` : ''),
+      kpi('5ks', formatInt(fives), fives ? `1 in ${formatInt(shown.length / fives)} rounds` : ''),
+      kpi('right country', percent(tagged.filter(round => round.guessCountry === round.country).length, tagged.length), tagged.length ? `of ${tagged.length.toLocaleString()} rounds` : ''),
     ].join('');
   }
 
@@ -1407,15 +1363,20 @@ function dashboardApp(COLUMNS, showLoadError) {
   // guessing first: the first guess starts the countdown. how often you're first, and how rounds go either way
   const firstKnown = duelRounds => duelRounds.filter(r => r.first === 0 || r.first === 1);
   const firstShare = duelRounds => (known => known.length ? Math.round(100 * known.filter(r => r.first).length / known.length) + '%' : '–')(firstKnown(duelRounds));
-  function renderFirst() {
-    const known = firstKnown(view.duels.flatMap(duel => duel.rounds)), old = view.duels.filter(duel => duel.rounds.some(r => r.first === undefined)).length;
-    el('first-meta').textContent = known.length ? `you're first in ${firstShare(known)} of rounds` : '';
-    el('first').innerHTML = (known.length ? [[1, 'you guessed first'], [0, 'they guessed first']].map(([who, label]) => {
-      const list = known.filter(r => r.first === who), won = list.filter(r => r.myScore > r.theirScore).length, rate = list.length ? won / list.length : null;
-      return xrow(label, list.length ? `${count(list.length, 'round')} · avg ${formatInt(mean(list.map(r => r.myScore)))} vs ${formatInt(mean(list.map(r => r.theirScore)))}` : 'no rounds',
-        rate, rate == null ? '–' : Math.round(100 * rate) + '%');
-    }).join('') : emptyBox(view.duels.length ? 'none of these duels know who guessed first yet.' : 'no duels in these filters.'))
-      + (old ? `<p class="pt-meta pt-cardnote">${count(old, 'older duel')} left out. fill them in under options → import.</p>` : '');
+  function renderFirst() { // you first vs them first, side by side
+    const known = firstKnown(view.duels.flatMap(duel => duel.rounds));
+    if (!known.length) return el('first').innerHTML = emptyBox(view.duels.length ? 'none of these duels know who guessed first.' : 'no duels in these filters.');
+    const sides = [1, 0].map(who => known.filter(r => r.first === who));
+    const cells = (format, bold = false) => sides.map(list => `<td class="pt-num${bold ? ' pt-best' : ''}">${list.length ? format(list) : '<span class="pt-dim">–</span>'}</td>`).join('');
+    const rows = [
+      ['rounds won', list => Math.round(100 * list.filter(r => r.myScore > r.theirScore).length / list.length) + '%', true],
+      ['your avg', list => formatInt(mean(list.map(r => r.myScore)))],
+      ['their avg', list => formatInt(mean(list.map(r => r.theirScore)))],
+      ['vs opponent', list => signed(Math.round(mean(list.map(r => r.myScore - r.theirScore))))],
+      ['rounds', list => formatInt(list.length)],
+    ];
+    el('first').innerHTML = `<table class="pt-ftable"><thead><tr><th></th><th class="pt-num">${playerDot('me')}you first</th><th class="pt-num">${playerDot('them')}they first</th></tr></thead>
+      <tbody>${rows.map(([label, format, bold]) => `<tr><td class="pt-dim">${label}</td>${cells(format, bold)}</tr>`).join('')}</tbody></table>`;
   }
 
   // ---------- selection: a round (click a dot) or a whole duel (click a duel) ----------
@@ -1466,7 +1427,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     const gap = duelRound ? duelRound.myScore - duelRound.theirScore : 0;
     let body = side('me', `${round.score >= 5000 ? '<i class="pt-star" title="5k">★</i>' : ''}${formatInt(round.score)}`, `${formatInt(round.km)} km off · ${round.seconds}s`, duelRound?.first === 1, gap > 0);
     if (duelRound) {
-      const theirKm = duelRound.theirLat != null ? `${formatInt(kmBetween(round.lat, round.lng, duelRound.theirLat, duelRound.theirLng))} km off` : duelRound.first === undefined ? 'loading their guess…' : 'no guess';
+      const theirKm = duelRound.theirLat != null ? `${formatInt(kmBetween(round.lat, round.lng, duelRound.theirLat, duelRound.theirLng))} km off` : 'no guess';
       body += side('them', formatInt(duelRound.theirScore), theirKm, duelRound.first === 0, gap < 0)
         + `<p class="pt-meta pt-dmgline">${damageText(duelRound)}${gap && multiplierOf(duelRound) > 1 ? ` · ${formatInt(Math.abs(gap))} points × ${multiplierOf(duelRound)}` : ''}</p>`;
     }
@@ -1525,9 +1486,6 @@ function dashboardApp(COLUMNS, showLoadError) {
     }
     put('lines', lines); put('guesses', pins);
     renderLegend();
-    // a duel saved by an older version (no opponent guesses, or no guessed first): fill it in
-    const gameId = selectedGame || round?.gameId;
-    if (gameId && duelOf[gameId]?.rounds.some(d => d.first === undefined)) askDuelRounds(gameId);
   }
   // the legend follows what's drawn: the distance ramp for every round, a key for the players once a round or duel is picked
   function renderLegend() {
@@ -1539,18 +1497,6 @@ function dashboardApp(COLUMNS, showLoadError) {
   }
   // the duel row's entry for a round (scores, hp, multiplier, their guess)
   const duelRoundOf = round => round.number ? duelOf[round.gameId]?.rounds[round.number - 1] : null;
-  const asked = new Set();
-  const askDuelRounds = gameId => { if (!asked.has(gameId)) { asked.add(gameId); send({ pt: 'duelRounds', gameId }); } };
-  const onDuelRounds = event => {
-    if (event.origin !== location.origin || event.data?.pt !== 'duelRoundsFor' || !Array.isArray(event.data.rounds)) return;
-    const duel = duelOf[event.data.gameId];
-    if (!duel) return;
-    event.data.rounds.forEach((row, i) => { if (duel.rounds[i] && Array.isArray(row)) Object.assign(duel.rounds[i], toObject(COLUMNS.duelRound, row)); });
-    if (selectedGame !== duel.gameId && selectedRound?.gameId !== duel.gameId) return;
-    selectedRound ? showRound(selectedRound) : showGame(); // showRound redraws the map too
-    if (!selectedRound) drawSelection();
-  };
-  window.addEventListener('message', onDuelRounds);
   function deselect() { // one step back: round in a duel → the duel → nothing
     if (selectedRound && selectedGame) { selectedRound = null; drawSelection(); return showGame(); }
     el('detail').classList.add('pt-idle');
@@ -1567,12 +1513,20 @@ function dashboardApp(COLUMNS, showLoadError) {
   // with a round or duel picked: ← → step through the rounds on the map (in time order), b bookmarks, esc steps back
   // stepping with the keys: pan (never zoom) to a round whose location is off screen
   const keepInView = round => { if (map && !map.getBounds().contains([round.lng, round.lat])) map.easeTo({ center: [round.lng, round.lat], duration: 400 }); };
+  // a picked duel cycles overview → round 1 → … → last round → overview, both ways. otherwise: every round in time order,
+  // stopping at either end
   function stepRound(step) {
     if (!selectedRound && !selectedGame) return false; // nothing picked: the keys belong to the page
     const i = selectedRound ? mapRounds.indexOf(selectedRound) : -1;
-    const next = mapRounds[i < 0 ? (step > 0 ? 0 : mapRounds.length - 1) : i + step];
+    if (selectedGame) {
+      const stops = mapRounds.length + 1, next = ((i + 1 + step) % stops + stops) % stops - 1; // -1: the overview
+      if (next < 0) { selectedRound = null; drawSelection(); showGame(); return true; }
+      showRound(mapRounds[next]); keepInView(mapRounds[next]);
+      return true;
+    }
+    const next = mapRounds[i + step];
     if (next) { showRound(next); keepInView(next); }
-    return true; // at either end: stay put
+    return true;
   }
   const onKey = event => {
     if (closed || root.classList.contains('pt-away') || event.ctrlKey || event.metaKey || event.altKey || event.target.closest?.('input,textarea,select')) return;
@@ -1908,7 +1862,7 @@ const HTML = `
     <div class="pt-grid pt-three">
       <article class="pt-card"><header class="pt-ch"><h3>avg score by guess time</h3><span class="pt-meta" id="pt-gt-meta"></span></header><div id="pt-gt"></div></article>
       <article class="pt-card"><header class="pt-ch"><h3>win rate by rating gap</h3><span class="pt-meta">their rating vs yours</span></header><div id="pt-gap"></div></article>
-      <article class="pt-card"><header class="pt-ch"><h3>rounds won by who guessed first</h3><span class="pt-meta" id="pt-first-meta"></span></header><div id="pt-first"></div></article>
+      <article class="pt-card"><header class="pt-ch"><h3>who guessed first</h3><span class="pt-meta">the first guess starts the countdown</span></header><div id="pt-first"></div></article>
     </div>
   </section>
 
@@ -1935,8 +1889,6 @@ const HTML = `
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-importall">import year</button></div>
           <div class="pt-set"><div><h3>duels that couldn't be read</h3><p class="pt-note" id="pt-broken-note"></p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-retrybroken">retry</button></div>
-          <div class="pt-set"><div><h3>fill in older duels</h3><p class="pt-note" id="pt-backfill-note"></p></div>
-            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-backfill">fill in</button></div>
           <div class="pt-set"><div><h3>recheck skipped duels</h3><p class="pt-note">the next import looks again at duels it skipped, like ones that hadn't finished yet.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-forget">recheck</button></div>
         </article>
@@ -1997,7 +1949,7 @@ const CSS = `
 #pt .pt-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 #pt .pt-wide{grid-column:1/-1}
 #pt .pt-grid.pt-three{grid-template-columns:repeat(3,minmax(0,1fr))}#pt .pt-three .pt-ch{flex-direction:column;align-items:flex-start;gap:2px}#pt .pt-three .pt-xrow{grid-template-columns:minmax(0,1fr) 64px 44px;gap:10px}
-#pt .pt-cardnote{margin-top:auto}
+
 #pt .pt-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 #pt .pt-base{align-items:baseline;gap:12px}
 #pt .pt-foot2{justify-content:space-between;margin-top:auto}
@@ -2095,10 +2047,10 @@ const CSS = `
 #pt .pt-ov{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:12px}
 #pt .pt-ov2{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:12px}
 #pt .pt-duo{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line)}
-#pt .pt-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:0;padding:4px 0}
+#pt .pt-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:0;padding:4px 0}
 #pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
-#pt .pt-kpi:nth-child(3n+2),#pt .pt-kpi:nth-child(3n){border-left:1px solid var(--line)}
-#pt .pt-kpi:nth-child(n+4){border-top:1px solid var(--line)}
+#pt .pt-kpi:not(:nth-child(4n+1)){border-left:1px solid var(--line)}
+#pt .pt-kpi:nth-child(n+5){border-top:1px solid var(--line)}
 #pt .pt-kpi .pt-meta{min-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #pt .pt-seg.pt-sm{height:30px;padding:2px}#pt .pt-seg.pt-sm button{height:24px;padding:0 10px;font-size:12px}
 
@@ -2187,10 +2139,10 @@ const CSS = `
 /* table */
 #pt .pt-tablewrap{overflow-x:auto;margin:0 -8px} /* bleeds 8px so cell text lines up with the card and hovered rows have room */
 #pt table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
-#pt th{text-align:left;font-weight:500;color:var(--subtle);font-size:12px;padding:0 12px 10px;border-bottom:1px solid var(--line-strong);cursor:pointer;user-select:none;white-space:nowrap}
-#pt th:hover{color:var(--fg)}
-#pt th.pt-on{color:var(--p-lav)}
-#pt th::after{content:'↓';margin-left:4px;visibility:hidden} /* space is always reserved: sorting never shifts columns */
+#pt th{text-align:left;font-weight:500;color:var(--subtle);font-size:12px;padding:0 12px 10px;border-bottom:1px solid var(--line-strong);white-space:nowrap}
+/* sortable headers: the arrow's space is always reserved, so sorting never shifts columns */
+#pt th[data-s]{cursor:pointer;user-select:none}#pt th[data-s]:hover{color:var(--fg)}#pt th.pt-on{color:var(--p-lav)}
+#pt th[data-s]::after{content:'↓';margin-left:4px;visibility:hidden}
 #pt th.pt-on::after{visibility:visible}
 #pt th.pt-asc::after{content:'↑'}
 #pt td{padding:10px 12px;border-top:1px solid var(--line);color:var(--fg);white-space:nowrap}
@@ -2254,7 +2206,8 @@ const CSS = `
 #pt .pt-pin-me{background:var(--p-mint)}#pt .pt-pin-them{background:var(--p-pink)}#pt .pt-pin-loc{background:var(--fg);box-shadow:0 0 0 2px var(--accent)}
 #pt .pt-legend .pt-meta{display:inline-flex;align-items:center}
 /* a duel: its rounds */
-#pt .pt-rtable td{padding:8px 12px;color:var(--muted)}#pt .pt-rtable td.pt-best{color:var(--fg);font-weight:600}
+#pt :is(.pt-rtable,.pt-ftable) td{padding:8px 12px;color:var(--muted)}#pt :is(.pt-rtable,.pt-ftable) td.pt-best{color:var(--fg);font-weight:600}
+#pt .pt-ftable tbody tr:hover td{background:none}
 #pt .pt-rtable tr[data-round]{cursor:pointer}
 #pt .pt-star{font-style:normal;font-size:15px;line-height:1;color:var(--p-gold);text-shadow:0 0 1px #fff,0 0 1px #fff}
 #pt .pt-pclose{position:absolute;top:16px;right:16px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
