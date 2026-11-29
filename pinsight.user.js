@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.2.8
+// @version      1.2.9
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -313,12 +313,11 @@ async function importRecent(max = 500, step = () => {}, quick = false, all = fal
     return added;
   } finally { importing = false; }
 }
-// first run: import the last 100 ranked duels. after that: at most every 6 h (duels played on another device or with pinsight
-// off), silently; says something only when it found duels
+// first run: import the last 100 ranked duels. after that: at most once an hour, silently; says something only when it found duels
 async function catchUp() {
   if (importing || !ME || !on() || playing()) return;
   if (!GM_getValue(S('imported500'), 0)) return runImport(null, false, 100);
-  if (!GM_getValue(S('E'), []).length || Date.now() - GM_getValue(S('caught'), 0) < 6 * 3600e3) return;
+  if (!GM_getValue(S('E'), []).length || Date.now() - GM_getValue(S('caught'), 0) < 3600e3) return;
   GM_setValue(S('caught'), Date.now());
   const n = await importRecent(500, () => {}, true).catch(() => null);
   if (n) { toast(`logged ${n} duel${n > 1 ? 's' : ''} pinsight had missed`); stale = true; shown() ? open() : prewarm(); }
@@ -345,17 +344,19 @@ function runImport(btn, all = false, max = 500) {
 // ---------- logger ----------
 const on = () => GM_getValue('on', true);
 
-function scan() { // duel ids the page has loaded, not yet saved → { id: first seen }
-  const pend = GM_getValue(S('pend'), {}), done = GM_getValue(S('done'), {}), before = JSON.stringify(pend);
+function scan() {
+  const pend = GM_getValue(S('pend'), {}), done = GM_getValue(S('done'), {});
   const add = id => done[id] || pend[id] || (pend[id] = Date.now());
-  for (const e of unsafeWindow.performance.getEntriesByType('resource')) { // the page loads every duel it shows by id
+  const p = location.pathname.match(/^\/duels\/([\w-]+)/); // team duels live under /team-duels/
+  if (p) add(p[1]);
+  for (const e of unsafeWindow.performance.getEntriesByType('resource')) { // duel pages also fetch the duel by id
     const m = e.name.match(/\/api\/duels\/([\w-]+)/);
     if (m) add(m[1]);
   }
   unsafeWindow.performance.clearResourceTimings(); // buffer caps at 250 entries in long sessions
   for (const [id, t] of Object.entries(pend)) if (Date.now() - (t[1] ?? t) > 6 * 3600e3) delete pend[id]; // abandoned (t[1]: older format)
-  if (JSON.stringify(pend) !== before) GM_setValue(S('pend'), pend);
-  return pend;
+  GM_setValue(S('pend'), pend);
+  return Object.keys(pend);
 }
 
 function finish(id) {
@@ -364,19 +365,17 @@ function finish(id) {
   GM_setValue(S('done'), d); GM_setValue(S('pend'), p);
 }
 
-const inflight = new Set(), checkedAt = {}; // never two requests for one duel at once; when each was last asked about
-function checkOne(id) { // one request: is it running (and are you in it)? if it's finished, save it
-    if (inflight.has(id)) return Promise.resolve();
-    inflight.add(id); checkedAt[id] = Date.now();
-    return gmGet(duelUrl(id)).then(j => {
-      if (j.status !== 'Finished') { // still going: if you're in it, pinsight locks until it's over
-        if (j.teams?.some(t => t.players?.some(p => p.playerId === ME.id))) setLive(id);
-        return;
-      }
-      if (live === id) setLive(null);
-      if (!on()) return;
+const inflight = new Set(); // quick url changes must not fetch (and toast) the same duel twice
+function check() {
+  if (!on()) return;
+  if (!ME) return whoami(() => ME && check());
+  for (const id of scan()) {
+    if (inflight.has(id)) continue;
+    inflight.add(id);
+    gmGet(duelUrl(id)).then(j => {
+      if (j.status !== 'Finished') return; // still in progress
       const g = parse(j);
-      if (g && !g.E.length) return; // rating change not written yet: picked up later (page change or catch-up)
+      if (g && !g.E.length) return; // rating change not written yet: picked up again on the next page change
       finish(id);
       const added = g && store(g);
       if (!added) return; // not ranked solo, or another tab got it first
@@ -384,28 +383,7 @@ function checkOne(id) { // one request: is it running (and are you in it)? if it
       if (session()) { queue(g.id); syncSoon(); }
       duelNote(g);
     }).catch(() => {}).finally(() => inflight.delete(id));
-}
-
-// ---------- duel lock (anti-cheat) ----------
-// ranked duels don't change the url (it stays /multiplayer/duels), so the lock follows the duel itself: when the page loads a
-// new duel, pinsight asks geoguessr once if it's running and you're in it. while it is: no dashboard, no map, notices wait.
-// no polling: it's asked again only when you try to open pinsight (at most every 10 s) or change pages. 30 min cap.
-let live = null, liveSince = 0;
-const locked = () => !!live;
-function tryUnlock() { // the duel may be over by now: ask once before saying no
-  if (Date.now() - (checkedAt[live] || 0) < 10e3) return lockNote();
-  checkOne(live).then(() => locked() ? lockNote() : open());
-}
-const lockNote = () => note('stats are locked during a duel', 'pinsight opens again once the duel is over.', { force: true });
-function setLive(id) {
-  if (live === id) return;
-  const prev = live;
-  live = id; liveSince = Date.now();
-  if (id && prev) checkOne(prev); // queued straight into the next duel: the last one is over, save it now
-  if (id) { // close pinsight, free the prebuilt dashboard + its webgl map, clear notices
-    if (dash()) { destroy(true); stale = true; }
-    document.getElementById('pt-notes')?.replaceChildren();
-  } else if (held) { note(...held); held = null; }
+  }
 }
 
 // after a duel: the result, and how it moved this mode's numbers (rating, avg score vs your last 20, last-20 win rate)
@@ -432,9 +410,7 @@ const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;top:16px;z-inde
 #pt-notes .m{margin-top:2px;font-size:12px;color:#8e909a}
 #pt-notes .t{margin-top:10px;height:2px;border-radius:1px;background:rgb(255 255 255/.1);overflow:hidden}#pt-notes .t i{display:block;height:100%;background:#c4b2ff}
 #pt-notes .pos{color:#97e3c2}#pt-notes .neg{color:#f7a8c4}#pt-notes.in{top:auto;bottom:16px}#pt-notes.cb .pos{color:#6cb6ff}#pt-notes.cb .neg{color:#ffa35c}#pt-notes .tab{font-variant-numeric:tabular-nums}`;
-let held = null; // the latest notice from during a duel, shown once it's over
 function note(head, meta = '', o = {}) { // head/meta are html: escape anything that isn't ours
-  if (locked() && !o.force) { if (!o.id) held = [head, meta, o]; return; }
   let s = document.getElementById('pt-notes');
   if (!s) {
     document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-notes-css', textContent: NOTE_CSS }));
@@ -457,8 +433,8 @@ const toast = msg => note(escH(msg));
 const dash = () => document.getElementById('pt');
 const shown = () => !!dash() && !dash().classList.contains('pt-away');
 let stale = true; // stored data changed since the dashboard was built
-function destroy(free) { // tell the page-side app to free charts + park the map (free: drop the map and its webgl context too), then drop the dom
-  dash()?.dispatchEvent(new CustomEvent(free ? 'pt-free' : 'pt-close'));
+function destroy() { // tell the page-side app to free charts + park the map, then drop the dom
+  dash()?.dispatchEvent(new CustomEvent('pt-close'));
   dash()?.remove();
 }
 const close = () => { // also folds the sync panel, which drops the sign-in form (see syncUI)
@@ -468,7 +444,6 @@ const close = () => { // also folds the sync panel, which drops the sign-in form
   document.getElementById('pt-notes')?.classList.remove('in');
 };
 function open() {
-  if (locked()) return tryUnlock();
   if (!ME) return whoami(() => ME ? open() : toast('sign in to geoguessr first.'));
   if (stale || !dash()) build();
   dash().classList.remove('pt-away');
@@ -507,7 +482,7 @@ function boot(root) {
 // build ahead of time when the browser is idle, but never during a game (geoguessr needs the cpu there)
 const playing = () => /^\/(duels|team-duels|game|challenge|battle-royale|live-challenge|bullseye|party|competitive)/.test(location.pathname);
 function prewarm() {
-  if (!ME || (dash() && !stale) || shown() || playing() || locked()) return;
+  if (!ME || (dash() && !stale) || shown() || playing()) return;
   (window.requestIdleCallback || setTimeout)(() => { if (!shown() && !playing() && (stale || !dash())) build(true); }, { timeout: 4000 });
 }
 
@@ -601,7 +576,6 @@ GM_registerMenuCommand('open / close pinsight', toggle);
 // only the hotkey itself is touched; every other key goes to the game
 addEventListener('keydown', e => {
   if (e.key !== hotkey() || e.repeat || e.ctrlKey || e.altKey || e.metaKey || e.target.closest?.('input,textarea,select') || e.target.isContentEditable) return;
-  if (locked()) return tryUnlock(); // the key still goes to the game
   e.preventDefault(); toggle();
 });
 // an open dashboard refreshes itself when a game is saved (in this tab or another)
@@ -623,19 +597,11 @@ whoami(() => {
 });
 
 
-// as few geoguessr requests as possible. every second (no request): look for duels the page loaded. a duel is asked about
-// once when it first shows up, then only on a page change (the live one after 10 s, any other unsaved one after 5 min)
 let href = '';
 setInterval(() => {
-  if (!ME) return;
-  const pend = scan(), moved = location.href !== href, now = Date.now();
+  if (location.href === href) return;
   href = location.href;
-  if (live && (!pend[live] || now - liveSince > 30 * 60e3)) setLive(null); // saved by another tab, or the 30 min cap
-  for (const id of Object.keys(pend)) {
-    const last = checkedAt[id];
-    if (!last || (moved && now - last > (id === live ? 10e3 : 300e3))) checkOne(id);
-  }
-  if (moved) { prewarm(); catchUp(); }
+  check(); prewarm(); catchUp();
 }, 1000);
 
 // ---------- page-context app ----------
@@ -718,10 +684,6 @@ function app() {
     document.removeEventListener('keydown', pickKeys, true);
   };
   root.addEventListener('pt-close', shut);
-  root.addEventListener('pt-free', () => { // a duel started: give the webgl context back too
-    shut();
-    if (window.__ptMap) { window.__ptMap.m.remove(); delete window.__ptMap; }
-  });
 
   const FC = features => ({ type: 'FeatureCollection', features });
   const put = (id, features) => gmap?.getSource(id)?.setData(FC(features));
