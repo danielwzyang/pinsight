@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.16.4
+// @version      1.17.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -870,8 +870,9 @@ function dashboardApp(COLUMNS, showLoadError) {
   let progressViewPicked = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
   let duelResult = oneOf(prefs.duelResult, ['all', 'win', 'loss'], 'all'), duelOpponent = oneOf(prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst');
-  let selectedGame = '', selectedRound = null, duelDay = '';
-  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, n: +el('n').value || 50 } });
+  let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games'); // shade days by how much you played, or by how they went
+  let selectedGame = '', selectedRound = null, duelDay = '', duelUtcDay = null; // duel history's day: a local day from its picker, or a utc day from the activity calendar
+  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, calendarColors, n: +el('n').value || 50 } });
   // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
   // only the labels on duels and rounds (and searching them) are in your own time zone
   const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
@@ -1087,14 +1088,14 @@ function dashboardApp(COLUMNS, showLoadError) {
   const scoresByDay = {};
   for (const round of rounds) (scoresByDay[Math.floor(round.time / 86400)] ??= []).push(round.score);
   const daysPlayed = Object.keys(scoresByDay).map(Number).sort((a, b) => a - b);
-  let activityDay = null, pickedDay = null; // pickedDay: the utc day clicked in the calendar
+  let activityKey = null, pickedDay = null; // pickedDay: the utc day clicked in the calendar
   const duelsByDay = {};
   for (const duel of duels) (duelsByDay[Math.floor(duel.time / 86400)] ??= []).push(duel);
   const WEEKS_SHOWN = 53;
   function renderActivity() {
-    const today = Math.floor(Date.now() / 864e5);
-    if (today === activityDay) return;
-    activityDay = today;
+    const today = Math.floor(Date.now() / 864e5), key = `${today} ${calendarColors} ${palette.mint}`; // redrawn for a new day, the toggle, or the theme
+    if (key === activityKey) return;
+    activityKey = key;
     const start = today - 7 * WEEKS_SHOWN + 7 - new Date(today * 864e5).getUTCDay(); // a sunday, a year of columns back
     const counts = daysPlayed.filter(day => day >= start).map(day => scoresByDay[day].length).sort((a, b) => a - b);
     const quantile = f => counts[Math.floor(f * (counts.length - 1))] || 1;
@@ -1106,7 +1107,11 @@ function dashboardApp(COLUMNS, showLoadError) {
       // seasons are calendar months: a stepped line where a month starts, left of it (the week before) and above it (the day before)
       const newMonth = other => date.getUTCMonth() !== new Date(other * 864e5).getUTCMonth();
       const edges = (column && newMonth(day - 7) ? ' pt-ml' : '') + (date.getUTCDay() && newMonth(day - 1) ? ' pt-mt' : '');
-      cells += `<i class="pt-l${level(scores.length)}${edges}${day === today ? ' pt-today' : ''}"${scores.length || day === today ? ` data-day="${day}"` : ''} title="${WEEKDAY_DATE(date)} · ${scores.length ? `${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}` : 'no games'}"></i>`;
+      const dayDuels = duelsByDay[day] || [], wins = dayDuels.filter(duel => duel.win).length;
+      // results: the day's win rate on the same pink → mint ramp as the map
+      const shade = calendarColors === 'games' ? `pt-l${level(scores.length)}` : '', fill = !shade && dayDuels.length ? ` style="background:rgb(${rampAt(wins / dayDuels.length)})"` : '';
+      const summary = scores.length ? `${dayDuels.length ? `${wins}–${dayDuels.length - wins} · ` : ''}${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}` : 'no games';
+      cells += `<i class="${shade}${edges}${day === today ? ' pt-today' : ''}"${fill}${scores.length || day === today ? ` data-day="${day}"` : ''} title="${WEEKDAY_DATE(date)} · ${summary}"></i>`;
       if (date.getUTCDay() === 0 && date.getUTCMonth() !== lastMonth) {
         if (months.length && column - months.at(-1)[0] < 3) months.pop(); // too close: the newer month keeps its label
         months.push([column, MONTH(date).toLowerCase()]);
@@ -1120,6 +1125,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('cal').innerHTML = cells;
     el('cal-m').innerHTML = months.map(([column, label]) => `<span style="grid-column:${column + 1}">${label}</span>`).join('');
     el('streak').textContent = current;
+    el('cal-key').hidden = calendarColors !== 'results';
     el('cal-sum').innerHTML = daysPlayed.length ? `best <b>${best}</b> · <b>${daysPlayed.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
   }
 
@@ -1154,10 +1160,12 @@ function dashboardApp(COLUMNS, showLoadError) {
   el('cal').addEventListener('click', event => {
     const cell = event.target.closest('[data-day]');
     if (!cell) return;
-    pickedDay = +cell.dataset.day === Math.floor(Date.now() / 864e5) ? null : +cell.dataset.day;
+    const day = +cell.dataset.day;
+    pickedDay = day === Math.floor(Date.now() / 864e5) ? null : day;
     renderDay();
+    setUtcDay(day); // duel history follows the picked day
   });
-  el('cal-day').addEventListener('click', event => { if (event.target.closest('[data-today]')) { pickedDay = null; renderDay(); } });
+  el('cal-day').addEventListener('click', event => { if (event.target.closest('[data-today]')) { pickedDay = null; renderDay(); setUtcDay(null); } });
 
   // map: every round as a dot colored by how far off you were (a focused duel only changes the map, not the stats).
   // 5ks are gold; a picked duel's dots are bigger and carry their round number
@@ -1361,7 +1369,8 @@ function dashboardApp(COLUMNS, showLoadError) {
   const pad2 = n => String(n).padStart(2, '0');
   const localDay = seconds => { const d = new Date(seconds * 1e3); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
   function renderDuelList() {
-    const pool = duelDay ? duels.filter(duel => inMode(duel) && localDay(duel.time) === duelDay) : view.duels;
+    const onDay = duelUtcDay != null ? duel => Math.floor(duel.time / 86400) === duelUtcDay : duelDay ? duel => localDay(duel.time) === duelDay : null;
+    const pool = onDay ? duels.filter(duel => inMode(duel) && onDay(duel)) : view.duels;
     duelRows = pool.filter(duel => DUEL_FILTERS[duelResult](duel) && DUEL_FILTERS[duelOpponent](duel)).reverse();
     renderDuelPage();
   }
@@ -1381,7 +1390,7 @@ function dashboardApp(COLUMNS, showLoadError) {
         <span class="pt-opp">${ratingsVs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
     }).join('') + (duelRows.length > DUEL_PAGE_SIZE ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_PAGE_SIZE - pageRows.length) : '') ||
-      emptyBox(duelDay ? `no ${modeWord()}duels on ${escapeHtml(duelDay)}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${modeWord()}duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
+      emptyBox(duelDay || duelUtcDay != null ? `no ${modeWord()}duels on ${el('dd').textContent}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${modeWord()}duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
   }
 
   // more: guess time and rating gap, for the filters at the top
@@ -1607,6 +1616,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
   segmented('data-dres', duelResult, value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
   segmented('data-dopp', duelOpponent, value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
+  segmented('data-calcolor', calendarColors, value => { calendarColors = value; renderActivity(); renderDay(); savePrefs(); });
   segmented('data-practice', practiceSource, value => { practiceSource = value; renderPractice(); savePrefs(); });
   segmented('data-ccm', countryMetric, value => { countryMetric = value; renderBestWorst(); savePrefs(); });
   if (Number.isInteger(prefs.n) && prefs.n > 0) el('n').value = prefs.n;
@@ -1614,13 +1624,24 @@ function dashboardApp(COLUMNS, showLoadError) {
   const DAY_LABEL = dateFormat({ month: 'short', day: 'numeric' }), MONTH_LABEL = dateFormat({ month: 'long', year: 'numeric' });
   const dayDate = key => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
   let calMonth = null; // the first of the month on show
-  const setDay = key => {
-    duelDay = key; duelPage = 0;
-    el('dd').textContent = key ? DAY_LABEL(dayDate(key)) : 'any day';
-    el('dd').classList.toggle('pt-on', !!key);
-    el('dd-clear').hidden = !key;
+  const UTC_DAY_LABEL = utcFormat({ month: 'short', day: 'numeric' });
+  const showDayFilter = label => {
+    duelPage = 0;
+    el('dd').textContent = label || 'any day';
+    el('dd').title = duelUtcDay != null ? 'the day picked on the activity calendar (utc)' : 'show the duels from one day';
+    el('dd').classList.toggle('pt-on', !!label);
+    el('dd-clear').hidden = !label;
     if (view) renderDuelList();
   };
+  const setDay = key => { // a local day from the picker
+    duelDay = key; duelUtcDay = null;
+    if (!key && pickedDay != null) { pickedDay = null; renderDay(); } // clearing it also puts the activity calendar back on today
+    showDayFilter(key && DAY_LABEL(dayDate(key)));
+  };
+  function setUtcDay(day) { // a utc day from the activity calendar
+    duelUtcDay = day; duelDay = '';
+    showDayFilter(day != null && UTC_DAY_LABEL(day * 864e5));
+  }
   function renderCalendar() {
     const counts = {};
     for (const duel of duels) if (inMode(duel)) { const key = localDay(duel.time); counts[key] = (counts[key] || 0) + 1; }
@@ -1642,7 +1663,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   const setCalendarOpen = open => {
     el('ddpop').hidden = !open; el('dd').setAttribute('aria-expanded', open);
     if (!open) return;
-    calMonth = duelDay ? dayDate(duelDay) : new Date(); calMonth.setDate(1);
+    calMonth = duelDay ? dayDate(duelDay) : duelUtcDay != null ? new Date(duelUtcDay * 864e5 + 432e5) : new Date(); calMonth.setDate(1);
     renderCalendar();
     el('ddpop').classList.remove('pt-up'); // opens downward, unless that runs off the screen
     if (el('ddpop').getBoundingClientRect().bottom > window.innerHeight - 8) el('ddpop').classList.add('pt-up');
@@ -1852,12 +1873,14 @@ const HTML = `
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span>no ranked duels in these filters.</span></p></div>
       </article>
       <article class="pt-card">
-        <header class="pt-ch"><h3>activity</h3><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak">all modes · utc days · lines split seasons · click a day</span></header>
+        <header class="pt-ch"><h3>activity</h3><div class="pt-row"><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak. lines split seasons (calendar months)">all modes · utc days · click a day</span>
+          <div class="pt-seg pt-sm" title="shade days by how much you played, or by win rate"><button data-calcolor="games">games</button><button data-calcolor="results">results</button></div></div></header>
         <div class="pt-actgrid">
           <div class="pt-actcal">
             <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-streak">0</div><div class="pt-muted">day streak</div></div>
             <div><div class="pt-calm" id="pt-cal-m"></div><div class="pt-cal" id="pt-cal"></div></div>
-            <p class="pt-muted tabular" id="pt-cal-sum"></p>
+            <div class="pt-row pt-calfoot"><p class="pt-muted tabular" id="pt-cal-sum"></p>
+              <span class="pt-row pt-meta" id="pt-cal-key" hidden>0% won<span class="pt-ramp pt-ramp-sm"></span>100%</span></div>
           </div>
           <div class="pt-dayside" id="pt-cal-day"></div>
         </div>
@@ -2232,6 +2255,7 @@ const CSS = `
 #pt .pt-float{position:absolute;z-index:2}
 #pt .pt-tl{top:12px;left:12px}
 #pt .pt-legend{box-shadow:var(--sh);display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
+#pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
 #pt .pt-detail{border-top:1px solid var(--line);background:var(--surface)}
 #pt .pt-dempty{display:none;padding:20px 24px;font-size:13px;color:var(--subtle);text-align:center}
