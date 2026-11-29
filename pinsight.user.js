@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.13.0
+// @version      1.13.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -863,11 +863,9 @@ function dashboardApp(COLUMNS, showLoadError) {
   let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
   let progressViewPicked = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
   let duelResult = oneOf(prefs.duelResult, ['all', 'win', 'loss'], 'all'), duelOpponent = oneOf(prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
-  let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst'), mapView = oneOf(['density', 'score'].includes(prefs.mapView) ? 'hex' : prefs.mapView, ['dots', 'hex'], 'dots'); // the old heatmap views → hexes
-  const HEAT_SIZES = { fine: 25, medium: 75, coarse: 200 }; // hex radius on the ground, in km
-  let heatSize = oneOf(prefs.heatSize, Object.keys(HEAT_SIZES), 'medium'), heatKm = HEAT_SIZES[heatSize];
+  let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst');
   let selectedGame = '', selectedRound = null, duelDay = '';
-  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, mapView, heatSize, n: +el('n').value || 50 } });
+  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, n: +el('n').value || 50 } });
   // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
   // only the labels on duels and rounds (and searching them) are in your own time zone
   const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
@@ -926,7 +924,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   const closeApp = () => {
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
-    ['pts', 'lines', 'guesses', 'ring', 'hex'].forEach(source => put(source, [])); // nothing left drawing while closed
+    ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
     if (window.__pinsightMap?.app === appId) window.__pinsightMap.pick = null;
     closed = true;
     document.removeEventListener('keydown', onEscape, true);
@@ -944,11 +942,10 @@ function dashboardApp(COLUMNS, showLoadError) {
   // basemap: openfreemap vector tiles (free, no key), drawn with just what we need: land, water, borders, country names
   const mapStyle = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
-      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring', 'hex'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
+      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
     layers: [
       { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
-      { id: 'hex', type: 'fill', source: 'hex', layout: { visibility: 'none' }, paint: { 'fill-color': ['get', 'c'], 'fill-opacity': ['get', 'o'] } }, // the hex view
       { id: 'borders', type: 'line', source: 'omt', 'source-layer': 'boundary',
         filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
         paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, .5, 6, 1.2] } },
@@ -1112,69 +1109,9 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderGameChip();
     applyMapView();
   }
-  // hex view: rounds binned into hexagons of a fixed size on the ground (fine / medium / coarse), on a regular grid in
-  // web-mercator space so they look even on the map. color = how close you usually are there (the dots' colors, from the
-  // average), opacity = how many rounds (solid at HEX_FULL). the map draws them as plain shapes: zooming and panning cost nothing.
-  // a picked duel always shows dots
-  const mercX = lng => (lng + 180) / 360;
-  const mercY = lat => { const s = Math.sin(Math.max(-85, Math.min(85, lat)) * Math.PI / 180); return .5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI); };
-  const lngOf = x => x * 360 - 180, latOf = y => Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI;
-  const HEX_FULL = 4, SQRT3 = Math.sqrt(3);
-  let hexKey = '', hexCells = [];
-  function drawHexes() {
-    if (!map?.getSource('hex')) return; // the map's own setup calls this again
-    const key = view.key + '|' + heatSize + '|' + mapRounds.length + '|' + palette.pink;
-    if (key === hexKey) return;
-    hexKey = key;
-    const R = heatKm / 40075, bins = new Map(); // hex radius in world widths (at the equator)
-    for (const round of mapRounds) { // point → axial hex coordinates, rounded the cube way
-      const x = mercX(round.lng), y = mercY(round.lat), fq = (SQRT3 / 3 * x - y / 3) / R, fr = 2 / 3 * y / R, fs = -fq - fr;
-      let q = Math.round(fq), r = Math.round(fr);
-      const t = Math.round(fs), dq = Math.abs(q - fq), dr = Math.abs(r - fr), ds = Math.abs(t - fs);
-      if (dq > dr && dq > ds) q = -r - t; else if (dr > ds) r = -q - t;
-      const id = q + ',' + r;
-      let bin = bins.get(id);
-      if (!bin) bins.set(id, bin = { q, r, rounds: [] });
-      bin.rounds.push(round);
-    }
-    hexCells = [...bins.values()];
-    put('hex', hexCells.map((bin, id) => {
-      const cx = R * SQRT3 * (bin.q + bin.r / 2), cy = R * 1.5 * bin.r;
-      const size = R * .93, ring = []; // a thin gap between neighbours
-      for (let i = 0; i <= 6; i++) { const angle = Math.PI / 3 * i - Math.PI / 6; ring.push([lngOf(cx + size * Math.cos(angle)), latOf(cy + size * Math.sin(angle))]); }
-      return { type: 'Feature', id, properties: { c: `rgb(${rampAt(mean(bin.rounds.map(goodnessOf)))})`, o: .62 + .38 * Math.min(1, (bin.rounds.length - 1) / (HEX_FULL - 1)) }, geometry: { type: 'Polygon', coordinates: [ring] } };
-    }));
-  }
-  // click a hex: its numbers
-  function showHex(i) {
-    const list = hexCells[i]?.rounds;
-    if (!list) return;
-    selectedRound = null; drawSelection();
-    const byCountry = {};
-    for (const round of list) byCountry[round.country || ''] = (byCountry[round.country || ''] || 0) + 1;
-    const top = Object.entries(byCountry).filter(([code]) => code).sort((a, b) => b[1] - a[1]).slice(0, 3);
-    panel(`<span>${count(list.length, 'round')}</span>`,
-      `<span class="pt-label pt-hexc">${top.map(([code, n]) => `${flag(code)}${countryName(code)}${top.length > 1 ? ` <span class="pt-dim">${n}</span>` : ''}`).join(' · ')}</span>`,
-      [stat('avg score', formatInt(mean(list.map(round => round.score)))), stat('usually off by', `${formatInt(median(list.map(round => round.km)))} km`),
-        stat('5ks', formatInt(list.filter(round => round.score >= 5000).length))], '');
-  }
   const kbd = key => `<span class="pt-kbd">${key}</span>`;
-  const MAP_HINTS = {
-    dots: `click any dot to see that round and where you guessed. then ${kbd('←')} ${kbd('→')} step through rounds and ${kbd('b')} bookmarks.`,
-    hex: 'each hex holds the rounds inside it: color is how close you usually are, and faded ones have only a round or two. click one for its numbers.',
-  };
-  function applyMapView() {
-    const hex = mapView === 'hex' && !selectedGame;
-    el('dempty').innerHTML = MAP_HINTS[hex ? 'hex' : 'dots'];
-    el('heatsize').hidden = !hex;
-    el('legend').title = hex ? 'color: how far off you usually are in that hex. faded: only a round or two' : 'how far off you were';
-    el('legend').innerHTML = hex ? '<span class="pt-meta">far</span><span class="pt-ramp"></span><span class="pt-meta">close</span><span class="pt-meta pt-sep">faded = 1–2 rounds</span>'
-      : '<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold"><i></i>5k</span>';
-    if (map?.getLayer('hex')) {
-      for (const id of ['glow', 'dots', 'nums']) map.setLayoutProperty(id, 'visibility', hex ? 'none' : 'visible');
-      map.setLayoutProperty('hex', 'visibility', hex ? 'visible' : 'none');
-    }
-    if (hex) drawHexes();
+  function applyMapView() { // the hint under the map
+    el('dempty').innerHTML = `click any dot to see that round and where you guessed. then ${kbd('←')} ${kbd('→')} step through rounds and ${kbd('b')} bookmarks.`;
   }
   function renderGameChip() {
     el('gchip').hidden = !selectedGame;
@@ -1282,14 +1219,34 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('prog-empty').firstChild.textContent = points === 1 ? 'one more and there\'s a line to draw.' : progressView === 'score' ? 'no rounds in these filters.' : 'no ranked duels in these filters.';
     const key = view.key + '|' + progressView;
     if (allView && progressView === 'rating') {
-      // one point per rated duel; each mode's line holds its last rating between that mode's duels
-      const last = {}, MODE_COLORS = { moving: palette.peach, nm: palette.mint, nmpz: palette.pink };
-      const points = thin(allModes.map(rating => { if (rating.modeRatingAfter != null) last[rating.mode] = rating.modeRatingAfter; return { rating, ...last }; }), 400);
+      // one point per rated duel (grouped into ≤ 400 buckets). a mode's line has points only at its own duels, and breaks where
+      // MODE_GAP or more duels of other modes came in between (no flat line across stretches where it wasn't played)
+      const MODE_COLORS = { moving: palette.peach, nm: palette.mint, nmpz: palette.pink }, MODE_GAP = 5;
+      const step = Math.max(1, Math.ceil(allModes.length / 400)), points = [];
+      for (let start = 0; start < allModes.length; start += step) {
+        const point = { rating: allModes[Math.min(allModes.length, start + step) - 1], at: {} };
+        for (let i = start; i < Math.min(allModes.length, start + step); i++) {
+          const rating = allModes[i];
+          if (rating.modeRatingAfter != null) { point[rating.mode] = rating.modeRatingAfter; point.at[rating.mode] = i; } // the bucket's last duel of that mode
+        }
+        points.push(point);
+      }
+      const modeLine = m => {
+        const own = points.map((p, j) => p[m] != null ? j : -1).filter(j => j >= 0), values = points.map(p => p[m] ?? null);
+        const broken = (a, b) => points[b].at[m] - points[a].at[m] > MODE_GAP; // between two of its points (as bucket indexes)
+        own.forEach((j, k) => { // a short gap: a straight line across it. a long one stays empty
+          const next = own[k + 1];
+          if (next != null && !broken(j, next)) for (let x = j + 1; x < next; x++) values[x] = values[j] + (values[next] - values[j]) * (x - j) / (next - j);
+        });
+        const lone = new Set(own.filter((j, k) => (k === 0 || broken(own[k - 1], j)) && (k === own.length - 1 || broken(j, own[k + 1]))));
+        return { ...line(m, values, MODE_COLORS[m]), borderWidth: 1.5, tension: 0, spanGaps: false, pointRadius: ctx => lone.has(ctx.dataIndex) ? 2.5 : 0 };
+      };
       const legend = { display: true, position: 'top', align: 'end', labels: { usePointStyle: true, pointStyle: 'circle', boxWidth: 6, boxHeight: 6, color: token('muted'), font: { size: 11 } } };
-      const tooltip = { ...CHART_OPTIONS.plugins.tooltip, callbacks: { label: item => ` ${item.dataset.label} ${formatInt(item.parsed.y)}` } };
+      const tooltip = { ...CHART_OPTIONS.plugins.tooltip, filter: item => item.dataset.label === 'overall' || points[item.dataIndex][item.dataset.label] != null, // a mode only at its own duels
+        callbacks: { label: item => ` ${item.dataset.label} ${formatInt(item.parsed.y)}` } };
       chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, legend, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
         data: { labels: points.map(p => shortDate(p.rating.time)), datasets: [
-          ...MODES.map(m => ({ ...line(m, points.map(p => p[m] ?? null), MODE_COLORS[m]), borderWidth: 1.5, tension: 0 })),
+          ...MODES.map(modeLine),
           { ...line('overall', points.map(p => p.rating.ratingAfter), palette.lav), borderWidth: 2.5 }] } });
     } else if (progressView === 'winrate') { // rolling win rate over your last 20 duels in this mode
       const windowSize = 20, points = thin(view.ratings.map((rating, i) => ({ rating, i })), 400); // every duel, rated or not
@@ -1502,11 +1459,9 @@ function dashboardApp(COLUMNS, showLoadError) {
   segmented('data-dopp', value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
   segmented('data-practice', value => { practiceSource = value; renderPractice(); savePrefs(); });
   segmented('data-ccm', value => { countryMetric = value; renderBestWorst(); savePrefs(); });
-  segmented('data-mapview', value => { mapView = value; applyMapView(); savePrefs(); });
-  segmented('data-heatsize', value => { heatSize = value; heatKm = HEAT_SIZES[value]; applyMapView(); savePrefs(); });
   // the saved picks, highlighted
   for (const [attribute, value] of [['data-range', range], ['data-prog', progressViewPicked], ['data-dres', duelResult], ['data-dopp', duelOpponent],
-    ['data-practice', practiceSource], ['data-ccm', countryMetric], ['data-mapview', mapView], ['data-heatsize', heatSize]]) {
+    ['data-practice', practiceSource], ['data-ccm', countryMetric]]) {
     root.querySelectorAll(`[${attribute}]`).forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
   }
   if (Number.isInteger(prefs.n) && prefs.n > 0) el('n').value = prefs.n;
@@ -1625,9 +1580,6 @@ function dashboardApp(COLUMNS, showLoadError) {
       // events are registered once and call whichever dashboard is open now
       const setHover = (id, on) => newMap.setFeatureState({ source: 'pts', id }, { hover: on });
       newMap.on('click', 'dots', event => shared.pick?.(event.features[0].id));
-      newMap.on('click', 'hex', event => shared.pickHex?.(event.features[0].id));
-      newMap.on('mouseenter', 'hex', () => { newMap.getCanvas().style.cursor = 'pointer'; });
-      newMap.on('mouseleave', 'hex', () => { newMap.getCanvas().style.cursor = ''; });
       newMap.on('mousemove', 'dots', event => {
         const id = event.features[0].id;
         if (shared.hover !== id) { if (shared.hover != null) setHover(shared.hover, false); setHover(id, true); shared.hover = id; }
@@ -1638,7 +1590,6 @@ function dashboardApp(COLUMNS, showLoadError) {
     map = window.__pinsightMap.map;
     window.__pinsightMap.app = appId;
     window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : showRound(mapRounds[i])); // the same dot again: deselect
-    window.__pinsightMap.pickHex = showHex;
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
     if (!closed) { put('pts', mapPoints); drawSelection(); if (palette.blue) applyMapView(); } // whatever renderAll already worked out
@@ -1722,8 +1673,6 @@ const HTML = `
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
         <div class="pt-float pt-tl pt-row">
-          <div class="pt-seg pt-sm pt-mapseg"><button data-mapview="dots" class="pt-on">dots</button><button data-mapview="hex" title="rounds grouped into hexagons: color is how close you usually are, faded ones have few rounds">hexes</button></div>
-          <div class="pt-seg pt-sm pt-mapseg" id="pt-heatsize" hidden><button data-heatsize="fine" title="small hexes (~25 km): detail inside a country">fine</button><button data-heatsize="medium" title="~75 km hexes">medium</button><button data-heatsize="coarse" title="big hexes (~200 km): the big picture">coarse</button></div>
           <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span></div>
         </div>
       </div>
@@ -1963,9 +1912,6 @@ const CSS = `
 #pt .pt-input.pt-date{height:30px;width:140px;padding:0 10px;font-size:12px;border-radius:var(--r-in);border-color:var(--line)}
 #pt .pt-dclear{width:24px;height:24px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:11px;cursor:pointer}#pt .pt-dclear:hover{background:var(--wash);color:var(--fg)}
 #pt .pt-gold{display:inline-flex;align-items:center;gap:5px;padding-left:6px;border-left:1px solid var(--line)}#pt .pt-gold i{width:8px;height:8px;border-radius:50%;background:var(--p-gold);box-shadow:0 0 0 1px #fff}
-#pt .pt-mapseg{box-shadow:var(--sh)}
-#pt .pt-sep{padding-left:8px;border-left:1px solid var(--line)}
-#pt .pt-hexc{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 6px}#pt .pt-hexc .pt-flag{width:18px;height:13px}
 #pt .pt-kbd{display:inline-block;min-width:18px;padding:0 5px;border-radius:4px;background:var(--wash-2);border:1px solid var(--line);font:500 11px/16px ui-monospace,monospace;color:var(--muted);text-align:center}
 #pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cell .pt-clip{max-width:200px}
