@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.2.3
+// @version      1.2.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -222,10 +222,11 @@ async function wipeCloud() {
 
 // ---------- import recent games ----------
 // the activity feed (what your profile's activities page shows) lists your recent duel ids (parse keeps the ranked solo ones)
-// geoguessr rate-limits (429): requests start at most every 350 ms, and a 429 waits (retry-after, else 2/4/8/16/32 s) and tries again
+// at most one geoguessr request per second (their terms forbid scripts making multiple requests per second);
+// a 429 waits (retry-after, else 2/4/8/16/32 s) and tries again
 let nextAt = 0;
 async function gmGet(url, tries = 0) {
-  const wait = Math.max(0, nextAt - Date.now()); nextAt = Date.now() + wait + 350;
+  const wait = Math.max(0, nextAt - Date.now()); nextAt = Date.now() + wait + 1000;
   if (wait) await new Promise(r => setTimeout(r, wait));
   return new Promise((ok, no) => GM_xmlhttpRequest({ url,
     onload: r => {
@@ -268,7 +269,7 @@ async function importRecent(max = 500, step = () => {}, quick = false, all = fal
     const fetchAll = async todo => {
       const got = { R: [], E: [], U: [] }, finished = [];
       let i = 0;
-      const worker = async () => { // 2 at a time; gmGet paces the requests
+      const worker = async () => { // gmGet paces every request to ≤ 1 per second
         while (i < todo.length && found < max) {
           const id = todo[i++];
           try {
