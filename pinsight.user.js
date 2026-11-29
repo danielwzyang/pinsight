@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.6.0
+// @version      1.6.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -887,18 +887,22 @@ function dashboard_app(COLUMNS) {
     for (const [lng, lat] of lng_lats) { west = Math.min(west, lng); south = Math.min(south, lat); east = Math.max(east, lng); north = Math.max(north, lat); }
     map.fitBounds([[west, south], [east, north]], { padding: 60, maxZoom: max_zoom, duration: 500 });
   };
-  // score → color, along the bad → good ramp (pink, peach, yellow, mint). rebuilt when the theme changes
+  // distance → color, along the bad → good ramp (pink, peach, yellow, mint). rebuilt when the theme changes
   let palette = {}, ramp = [];
   const read_palette = () => {
     palette = Object.fromEntries(['blue', 'lav', 'pink', 'peach', 'mint', 'yellow'].map(name => [name, token('p-' + name)]));
     ramp = [palette.pink, palette.peach, palette.yellow, palette.mint].map(hex => hex.match(/\w\w/g).map(x => parseInt(x, 16)));
   };
-  const color_cache = new Map();
-  const score_color = round => {
-    const t = Math.min(1, Math.max(0, round.score / 5000)) * 3, i = Math.min(2, t | 0), f = t - i;
+  // on a log scale of how far off you were: score falls exponentially with distance, so a linear score ramp spends most
+  // of its colors on far misses. here every 10× in distance moves the color the same amount:
+  // ≤ 50 km mint, ~180 km yellow, ~700 km peach, ≥ 2,500 km pink
+  const NEAR_KM = 50, FAR_KM = 2500, color_cache = new Map();
+  const round_color = round => {
+    const closeness = Math.min(1, Math.max(0, Math.log(FAR_KM / Math.max(round.km, 1)) / Math.log(FAR_KM / NEAR_KM)));
+    const t = closeness * 3, i = Math.min(2, t | 0), f = t - i;
     return ramp[i].map((c, j) => Math.round(c + (ramp[i + 1][j] - c) * f));
   };
-  const score_rgb = round => { let rgb = color_cache.get(round.score); if (!rgb) color_cache.set(round.score, rgb = `rgb(${score_color(round)})`); return rgb; };
+  const round_rgb = round => { let rgb = color_cache.get(round.km); if (!rgb) color_cache.set(round.km, rgb = `rgb(${round_color(round)})`); return rgb; };
   let map_rounds = [], map_points = []; // what the map shows now (point i = map_rounds[i])
 
   // ---------- rendering ----------
@@ -997,11 +1001,11 @@ function dashboard_app(COLUMNS) {
     el('cal-sum').innerHTML = days_played.length ? `best <b>${best}</b> · <b>${days_played.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
   }
 
-  // map: every round as a dot colored by score (a focused duel only changes the map, not the stats)
+  // map: every round as a dot colored by how far off you were (a focused duel only changes the map, not the stats)
   function render_map() {
     map_rounds = selected_game ? rounds_of[selected_game] || [] : view.rounds;
     el('map-empty').hidden = !!map_rounds.length;
-    map_points = map_rounds.map((round, i) => point([round.lng, round.lat], { c: score_rgb(round) }, i));
+    map_points = map_rounds.map((round, i) => point([round.lng, round.lat], { c: round_rgb(round) }, i));
     put('pts', map_points); // the map can arrive after the charts; the sources simply fill in once it's there
     draw_selection();
     render_game_chip();
@@ -1061,14 +1065,13 @@ function dashboard_app(COLUMNS) {
   }
 
   // the "every country" table: sortable, paged
-  let table_rows = [], table_page = 0, duel_rows = [], duel_page = 0, total_lost = 1, max_lost = 1;
+  let table_rows = [], table_page = 0, duel_rows = [], duel_page = 0, max_lost = 1;
   const TABLE_PAGE_SIZE = 10, DUEL_PAGE_SIZE = 6;
   const SORT_KEYS = { name: x => country_name(x.code), n: x => -x.n, s: x => -x.avg, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lost, won: x => -(x.round_win ?? -1) };
   function render_country_table() {
     const key = SORT_KEYS[sort_by];
     table_rows = view.countries.slice().sort((a, b) => { const p = key(a), q = key(b); return sort_dir * (typeof p === 'string' ? p.localeCompare(q) : p - q); });
-    total_lost = 0; max_lost = 1;
-    for (const x of table_rows) { total_lost += x.lost; max_lost = Math.max(max_lost, x.lost); }
+    max_lost = max_of(table_rows.map(x => x.lost), 1); // the longest bar
     render_table_page();
     root.querySelectorAll('th[data-s]').forEach(th => { th.classList.toggle('pt-on', th.dataset.s === sort_by); th.classList.toggle('pt-asc', th.dataset.s === sort_by && sort_dir < 0); });
   }
@@ -1085,7 +1088,7 @@ function dashboard_app(COLUMNS) {
   function render_table_page() {
     table_page = pager('cc-pages', table_rows.length, TABLE_PAGE_SIZE, table_page, page => { table_page = page; render_table_page(); });
     const page_rows = table_rows.slice(table_page * TABLE_PAGE_SIZE, (table_page + 1) * TABLE_PAGE_SIZE);
-    el('cc').innerHTML = page_rows.map(x => `<tr><td><span class="pt-cell">${flag(x.code)}${country_name(x.code)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${format_int(x.lost_wrong)} · wrong region ${format_int(x.lost_right)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / max_lost}%">${x.lost_wrong ? `<span class="pt-sw-wrong" style="flex:${x.lost_wrong}"></span>` : ''}${x.lost_right ? `<span class="pt-sw-right" style="flex:${x.lost_right}"></span>` : ''}</span></span><span class="pt-w tabular">${format_int(x.lost)}</span><span class="pt-share tabular">${Math.round(100 * x.lost / (total_lost || 1))}%</span></td>
+    el('cc').innerHTML = page_rows.map(x => `<tr><td><span class="pt-cell">${flag(x.code)}${country_name(x.code)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${format_int(x.lost_wrong)} · wrong region ${format_int(x.lost_right)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / max_lost}%">${x.lost_wrong ? `<span class="pt-sw-wrong" style="flex:${x.lost_wrong}"></span>` : ''}${x.lost_right ? `<span class="pt-sw-right" style="flex:${x.lost_right}"></span>` : ''}</span></span><span class="pt-w tabular">${format_int(x.lost)}</span></td>
       <td class="pt-num"><span class="pt-bar" style="--v:${x.avg / 50}%"></span><span class="pt-w">${format_int(x.avg)}</span></td><td class="pt-num">${Math.round(100 * x.good)}%</td>
       <td class="pt-num">${x.round_win == null ? '<span class="pt-dim">–</span>' : Math.round(100 * x.round_win) + '%'}</td>
       <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : format_int(x.region) + ' km'}</td></tr>`).join('') +
@@ -1200,7 +1203,7 @@ function dashboard_app(COLUMNS) {
     panel(`${flag(round.country)}<span>${country_name(round.country)}</span>`,
       `${round.guess_country ? `<div class="pt-pguess ${missed ? 'pt-miss' : 'pt-hit'}">${missed ? `${flag(round.guess_country)}you guessed ${country_name(round.guess_country)}` : 'right country'}</div>` : ''}
        <span class="pt-label">${when(round.time)} · ${escape_html(round.mode)}</span>`,
-      [stat('score', `<i class="pt-sw" style="background:${score_rgb(round)}"></i>${format_int(round.score)}`), stat('off by', `${format_int(round.km)} km`), stat('time', `${round.seconds}s`)],
+      [stat('score', `<i class="pt-sw" style="background:${round_rgb(round)}"></i>${format_int(round.score)}`), stat('off by', `${format_int(round.km)} km`), stat('time', `${round.seconds}s`)],
       `<div class="pt-row pt-pactions">${bookmark_button(round)}<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${street_view}">open in google maps ↗</a></div>`);
     draw_selection();
   }
@@ -1225,7 +1228,7 @@ function dashboard_app(COLUMNS) {
   function draw_selection() {
     const round = selected_round, game_rounds = selected_game ? (rounds_of[selected_game] || []).filter(r => r.guess_lat != null) : [];
     const lone = round && round.guess_lat != null && !game_rounds.includes(round) ? [round] : [];
-    put('ring', round ? [point([round.lng, round.lat], { c: score_rgb(round) })] : []);
+    put('ring', round ? [point([round.lng, round.lat], { c: round_rgb(round) })] : []);
     put('lines', [...game_rounds.map(r => guess_line(r, r === round ? .85 : .45, r === round ? 2 : 1.25)), ...lone.map(r => guess_line(r, .85, 2))]);
     put('guesses', [...game_rounds.map(r => point(guess_point(r), { r: r === round ? 4 : 3 })), ...lone.map(r => point(guess_point(r), { r: 4 }))]);
   }
@@ -1458,7 +1461,7 @@ const HTML = `
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden>no rounds in these filters.</p>
         <div class="pt-float pt-tl pt-row">
-          <div class="pt-legend"><span class="pt-meta">0</span><span class="pt-ramp"></span><span class="pt-meta">5,000</span></div>
+          <div class="pt-legend" title="how far off your guess was, on a log scale"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span></div>
         </div>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
@@ -1478,7 +1481,7 @@ const HTML = `
     <div class="pt-grid">
       <article class="pt-card pt-wide">
         <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
-        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country, and its share of all the points you lost. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="share of rounds where you outscored your opponent">rounds won</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
+        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="share of rounds where you outscored your opponent">rounds won</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
       </article>
     </div>
   </section>
@@ -1707,7 +1710,6 @@ const CSS = `
 #pt .pt-losttd{width:1%;padding-left:24px!important;padding-right:24px!important}#pt .pt-lostth{padding-left:24px!important}
 #pt .pt-lost{display:inline-flex;width:160px;height:8px;margin-right:12px;border-radius:2px;background:var(--wash);vertical-align:middle}
 #pt .pt-losttd .pt-w{min-width:64px;text-align:right}
-#pt .pt-share{display:inline-block;min-width:36px;margin-left:10px;text-align:right;color:var(--subtle)}
 #pt .pt-key i.pt-sw-wrong,#pt .pt-key i.pt-sw-right{width:8px;height:8px;border-radius:2px}
 #pt .pt-info{position:relative}
 #pt .pt-info summary{list-style:none;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--subtle);color:var(--surface);font:700 12px/1 system-ui,sans-serif;cursor:pointer;user-select:none}
