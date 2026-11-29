@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.6.6
+// @version      1.7.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -102,12 +102,18 @@ function parse_duel(duel) {
       game_id: duel.gameId, guess_lat: round_5(guess.lat), guess_lng: round_5(guess.lng) });
   });
   const start = unix_seconds(duel.rounds[0].startTime), won = +(duel.result?.winningTeamId === my_team.id);
-  const ranked = (me.progressChange || {}).rankedSystemProgress;
-  const ratings = ranked && ranked.ratingAfter != null ? [to_row(COLUMNS.rating, { time: start, mode: RANKED_MODES[ranked.gameMode] || mode,
-    rating_before: ranked.ratingBefore, rating_after: ranked.ratingAfter, mode_rating_before: ranked.gameModeRatingBefore, mode_rating_after: ranked.gameModeRatingAfter,
-    my_rating: me.rating, their_rating: them.rating ?? null, win: won, map, game_id: duel.gameId })] : [];
-  const results = team => team.roundResults || [], theirs = results(their_team);
   const last_end = duel.rounds.map(round => round.endTime && unix_seconds(round.endTime)).filter(Boolean).at(-1);
+  // the rating change. bronze and silver have no rating (geoguessr ranks those divisions by weekly points), so a ranked
+  // duel there has rankedSystemProgress with null ratings: saved anyway, with the ratings left empty. right after a duel
+  // the ratings can also still be null because geoguessr hasn't written them yet, so a duel only counts as unrated once
+  // it ended 3+ minutes ago; until then E stays empty and it's checked again later
+  const ranked = (me.progressChange || {}).rankedSystemProgress;
+  const unrated = ranked && ranked.ratingAfter == null && ranked.ratingBefore == null && Date.now() / 1e3 - (last_end || start) > 180;
+  const ratings = ranked && (ranked.ratingAfter != null || unrated) ? [to_row(COLUMNS.rating, { time: start, mode: RANKED_MODES[ranked.gameMode] || mode,
+    rating_before: ranked.ratingBefore ?? null, rating_after: ranked.ratingAfter ?? null,
+    mode_rating_before: ranked.gameModeRatingBefore ?? null, mode_rating_after: ranked.gameModeRatingAfter ?? null,
+    my_rating: me.rating ?? null, their_rating: them.rating ?? null, win: won, map, game_id: duel.gameId })] : [];
+  const results = team => team.roundResults || [], theirs = results(their_team);
   const duels = [to_row(COLUMNS.duel, { time: start, game_id: duel.gameId, win: won, mode, map, start_hp: options.initialHealth || 6000,
     rounds: results(my_team).map((mine, i) => to_row(COLUMNS.duel_round, { my_score: mine.score, their_score: theirs[i]?.score ?? 0,
       my_hp: mine.healthAfter, their_hp: theirs[i]?.healthAfter ?? 0, multiplier: mine.multiplier ?? 1 })),
@@ -165,7 +171,8 @@ function tag_guess_countries(rounds) { // fills in each round's guess country wh
 const is_number = x => typeof x === 'number' && isFinite(x);
 const IS_VALID_ROW = { // shape checks for rows from outside (a restore file, the cloud)
   R: row => Array.isArray(row) && row.length >= 15 && is_number(row[ROUND.time]) && is_number(row[ROUND.lat]) && is_number(row[ROUND.lng]) && is_number(row[ROUND.score]) && typeof row[ROUND.game_id] === 'string',
-  E: row => Array.isArray(row) && row.length >= 11 && is_number(row[RATING.time]) && is_number(row[RATING.rating_before]) && is_number(row[RATING.rating_after]) && typeof row[RATING.game_id] === 'string',
+  E: row => Array.isArray(row) && row.length >= 11 && is_number(row[RATING.time]) && typeof row[RATING.game_id] === 'string'
+    && ((is_number(row[RATING.rating_before]) && is_number(row[RATING.rating_after])) || (row[RATING.rating_before] == null && row[RATING.rating_after] == null)), // null: no rating (bronze / silver)
   U: row => Array.isArray(row) && row.length >= 7 && is_number(row[DUEL.time]) && typeof row[DUEL.game_id] === 'string' && Array.isArray(row[DUEL.rounds]),
 };
 // merges { R, E, U } into storage, by game id and per table (a restore can carry rows another table is missing).
@@ -340,7 +347,7 @@ async function import_recent(max_duels = Infinity, on_progress = () => {}, quick
             if (duel.status !== 'Finished') continue;
             if (duel.rounds?.[0] && unix_seconds(duel.rounds[0].startTime) * 1e3 < cutoff && !missing_rating.has(id)) { past_cutoff = true; continue; }
             const game = parse_duel(duel);
-            if (game && !game.E.length) continue; // ranked but no rating change yet: leave it for next time
+            if (game && !game.E.length) continue; // ranked but its progress isn't written yet: leave it for next time
             finished.push(id);
             if (game) { for (const table of TABLES) rows[table].push(...game[table]); found++; on_progress(Math.min(found, max_duels), max_duels); }
           } catch {} // one broken duel shouldn't stop the rest
@@ -456,7 +463,7 @@ function check_pending_duels() {
     geoguessr_get(duel_api_url(id)).then(duel => {
       if (duel.status !== 'Finished') return; // still in progress
       const game = parse_duel(duel);
-      if (game && !game.E.length) return; // rating change not written yet: picked up again on the next page change
+      if (game && !game.E.length) return; // progress not written yet: picked up again on the next page change
       mark_checked(id);
       const added = game && save_rows(game);
       if (!added) return; // not ranked solo, or another tab got it first
@@ -472,7 +479,7 @@ function show_duel_result(game) {
   const rating = game.E[0], mode = rating[RATING.mode];
   const [before, after] = rating[RATING.mode_rating_after] != null
     ? [rating[RATING.mode_rating_before], rating[RATING.mode_rating_after]] : [rating[RATING.rating_before], rating[RATING.rating_after]];
-  const change = after - before;
+  const change = after != null && before != null ? after - before : null; // null: no rating in this division
   const history = get_saved('E', []).filter(row => row[RATING.mode] === mode).sort((a, b) => a[RATING.time] - b[RATING.time]);
   const index = history.findIndex(row => row[RATING.game_id] === game.id);
   const previous = index < 0 ? [] : history.slice(Math.max(0, index - 20), index), latest = index < 0 ? [] : history.slice(Math.max(0, index - 19), index + 1);
@@ -484,7 +491,7 @@ function show_duel_result(game) {
   const signed = x => (x > 0 ? '+' : x < 0 ? '−' : '±') + Math.abs(x).toLocaleString();
   const tone = x => x > 0 ? 'pos' : x < 0 ? 'neg' : '';
   const won = rating[RATING.win];
-  show_note(`<span><span class="${won ? 'pos' : 'neg'}">${won ? 'win' : 'loss'}</span> · ${escape_html(mode)}</span><span class="tab"><span class="${tone(change)}">${signed(change)}</span> → ${after.toLocaleString()}</span>`,
+  show_note(`<span><span class="${won ? 'pos' : 'neg'}">${won ? 'win' : 'loss'}</span> · ${escape_html(mode)}</span><span class="tab">${change == null ? 'no rating' : `<span class="${tone(change)}">${signed(change)}</span> → ${after.toLocaleString()}`}</span>`,
     [game.R.length && `avg ${Math.round(avg_score).toLocaleString()}${usual.length ? ` <span class="${tone(vs_usual)}">${signed(vs_usual)}</span> vs your last ${previous.length}` : ''}`,
      previous.length >= 5 && `last-${latest.length} win rate ${win_rate(previous)} → ${win_rate(latest)}`].filter(Boolean).join(' · '), { ms: 9000 });
 }
@@ -812,7 +819,7 @@ function dashboard_app(COLUMNS, show_load_error) {
     const rating = rating_of[duel.game_id], mine = duel.my_rating ?? rating?.rating_before, theirs = duel.their_rating ?? rating?.their_rating;
     return `${mine ? format_int(mine) : '–'}<span class="pt-dim">vs</span>${flag(duel.their_country)}${theirs ? format_int(theirs) : '–'}`;
   };
-  const rating_change = rating => rating && rating.rating_after - rating.rating_before;
+  const rating_change = rating => rating && rating.rating_after != null && rating.rating_before != null ? rating.rating_after - rating.rating_before : null; // null: unrated
   const loads = window.__pinsight_scripts ||= {};
   const load_script = src => loads[src] ||= new Promise((resolve, reject) => {
     const script = document.createElement('script'); script.src = src; script.onload = resolve;
@@ -958,17 +965,20 @@ function dashboard_app(COLUMNS, show_load_error) {
 
   // overview: the selected mode's own rating, plus every mode's current rating
   const rating_after = rating => rating.mode_rating_after ?? rating.rating_after, rating_before = rating => rating.mode_rating_before ?? rating.rating_before;
+  const has_rating = rating => rating_after(rating) != null && rating_before(rating) != null; // bronze / silver duels have none
   const current_mode_ratings = {}; // each mode's latest rating, whatever the filters
   for (const rating of ratings) if (rating.mode_rating_after != null) current_mode_ratings[rating.mode] = rating.mode_rating_after;
   function render_rating_card() {
-    const shown = view.ratings, last = shown.at(-1), last_change = last ? rating_after(last) - rating_before(last) : 0;
+    const shown = view.ratings.filter(has_rating), last = shown.at(-1), last_change = last ? rating_after(last) - rating_before(last) : 0;
     el('elo-title').textContent = `${mode} rating`;
     el('elo-now').textContent = last ? format_int(rating_after(last)) : '–';
-    el('elo-d').innerHTML = last ? `${arrow(last_change)} last duel` : `no ranked ${mode} duels${range_days ? ' in this range' : ' yet'}`;
+    el('elo-d').innerHTML = last ? `${arrow(last_change)} last duel`
+      : view.ratings.length ? 'no rating yet: geoguessr shows one from gold division up' : `no ranked ${mode} duels${range_days ? ' in this range' : ' yet'}`;
     const midnight = new Date(Date.now()).setHours(0, 0, 0, 0) / 1e3, today = ratings.filter(rating => rating.mode === mode && rating.time >= midnight);
-    const won_today = today.filter(rating => rating.win).length, today_change = today.length ? rating_after(today.at(-1)) - rating_before(today[0]) : 0;
+    const rated_today = today.filter(has_rating), won_today = today.filter(rating => rating.win).length;
+    const today_change = rated_today.length ? rating_after(rated_today.at(-1)) - rating_before(rated_today[0]) : null;
     el('elo-today').innerHTML = today.length
-      ? `today <b>${count(today.length, 'duel')}</b> · ${won_today}–${today.length - won_today} · <span class="${tone(today_change)}">${signed(today_change)}</span>`
+      ? `today <b>${count(today.length, 'duel')}</b> · ${won_today}–${today.length - won_today}${today_change == null ? '' : ` · <span class="${tone(today_change)}">${signed(today_change)}</span>`}`
       : 'no duels today';
     el('elo-modes').innerHTML = MODES.map((m, i) =>
       `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${[palette.peach, palette.mint, palette.pink][i]}" title="show ${m}"><span>${m}</span><b class="tabular">${current_mode_ratings[m] != null ? format_int(current_mode_ratings[m]) : '–'}</b></button>`).join('');
@@ -976,7 +986,7 @@ function dashboard_app(COLUMNS, show_load_error) {
     const week_change = this_week.length ? rating_after(last) - rating_before(this_week[0]) : 0;
     el('elo-foot').innerHTML = stat('peak', shown.length ? format_int(max_of(shown.map(rating_after))) : '–') +
       stat('last 7 days', this_week.length ? signed(week_change) : '–', this_week.length ? tone(week_change) : '') +
-      stat('overall rating', ratings.length ? format_int(ratings.at(-1).rating_after) : '–'); // across modes, as geoguessr shows it
+      stat('overall rating', (last => last ? format_int(last.rating_after) : '–')(ratings.findLast(rating => rating.rating_after != null))); // across modes, as geoguessr shows it
   }
 
   // overview: the numbers
@@ -1126,14 +1136,15 @@ function dashboard_app(COLUMNS, show_load_error) {
 
   // progress: one chart, rating or score
   function render_progress() {
-    const { since, ratings: shown, rounds: shown_rounds, scores } = view;
-    const all_modes = ratings.filter(rating => rating.time >= since); // overall rating: every mode
-    const empty = progress_view === 'overall' ? all_modes.length < 2 : progress_view === 'score' ? shown_rounds.length < 2 : shown.length < 2;
+    const { since, rounds: shown_rounds, scores } = view, shown = view.ratings.filter(has_rating); // rating lines: rated duels only
+    const all_modes = ratings.filter(rating => rating.time >= since && rating.rating_after != null && rating.rating_before != null); // overall rating: every mode
+    const empty = progress_view === 'overall' ? all_modes.length < 2 : progress_view === 'score' ? shown_rounds.length < 2
+      : progress_view === 'winrate' ? view.ratings.length < 2 : shown.length < 2;
     el('prog-empty').hidden = !empty; el('prog').style.visibility = empty ? 'hidden' : '';
     const key = view.key + '|' + progress_view;
     if (progress_view === 'winrate') { // rolling win rate over your last 20 duels in this mode
-      const window_size = 20, points = thin(shown.map((rating, i) => ({ rating, i })), 400);
-      const rates = rolling_mean(shown.map(rating => rating.win ? 100 : 0), window_size);
+      const window_size = 20, points = thin(view.ratings.map((rating, i) => ({ rating, i })), 400); // every duel, rated or not
+      const rates = rolling_mean(view.ratings.map(rating => rating.win ? 100 : 0), window_size);
       const tooltip = { ...CHART_OPTIONS.plugins.tooltip, callbacks: { label: item => ` ${Math.round(item.parsed.y)}% of the last ${Math.min(points[item.dataIndex].i + 1, window_size)} duels` } };
       chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, tooltip },
         scales: axes('duels, oldest → newest', `win rate, last ${window_size} duels`, { min: 0, max: 100, ticks: { ...CHART_OPTIONS.scales.y.ticks, callback: v => v + '%' } }) },
