@@ -7,7 +7,7 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 - win rate, avg score, rounds won, 4,500+ rate, points vs your opponent per round, right-country rate
 - every round on a map, colored by score. click a dot to see where you guessed, or a duel to see all its rounds
 - duel history with hp round by round
-- best and worst countries by right country, region, avg score, 4,500+ or points vs your opponent
+- best and worst countries by right country, region, avg score, 4,500+, rounds won or points vs your opponent
 - points lost per country, split into rounds where you missed the country and rounds where you had it but guessed far off
 - a notice after each duel with your rating change, avg score vs your last 20 duels and your last-20 win rate
 - a 6-month activity calendar and day streak (utc, like geoguessr's)

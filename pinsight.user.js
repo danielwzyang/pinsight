@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.4.1
+// @version      1.5.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -994,7 +994,7 @@ function dashboard_app(COLUMNS) {
     const by_country = {};
     for (const round of shown) (by_country[round.country || ''] ??= []).push(round);
     return Object.entries(by_country).map(([code, list]) => {
-      let score_sum = 0, good = 0, lost = 0, lost_wrong = 0, lost_right = 0, tagged = 0, right = 0;
+      let score_sum = 0, good = 0, lost = 0, lost_wrong = 0, lost_right = 0, tagged = 0, right = 0, rounds_won = 0;
       const right_km = [], vs = [];
       for (const round of list) {
         const round_lost = 5000 - round.score;
@@ -1004,12 +1004,12 @@ function dashboard_app(COLUMNS) {
         if (round.guess_country !== undefined && round.guess_country !== code) lost_wrong += round_lost;
         if (round.guess_country === code) { lost_right += round_lost; if (round.guess_country != null) right_km.push(round.km); }
         if (round.guess_country != null) { tagged++; if (round.guess_country === code) right++; }
-        if (round.vs != null) vs.push(round.vs);
+        if (round.vs != null) { vs.push(round.vs); if (round.vs > 0) rounds_won++; } // won = outscored your opponent (a tie isn't a win)
       }
       return { code, n: list.length, avg: score_sum / list.length, good: good / list.length, lost, lost_wrong, lost_right,
         hit: tagged ? right / tagged : null,
         region: right_km.length >= 3 ? median(right_km) : null, // region guessing: median km off in the rounds you got the country right
-        vs: vs.length ? mean(vs) : null };
+        vs: vs.length ? mean(vs) : null, round_win: vs.length ? rounds_won / vs.length : null };
     });
   }
   // best/worst by one plain stat at a time, picked with the switch; a country needs a few rounds to be ranked
@@ -1018,6 +1018,7 @@ function dashboard_app(COLUMNS) {
     region: { get: x => x.region, format: v => format_int(v) + ' km', bar: (v, max) => 1 - v / (max * 1.1), higher_is_better: false, sub: 'median km off, in rounds you got the country right' },
     s: { get: x => x.avg, format: format_int, bar: v => v / 5000, higher_is_better: true, sub: 'avg score per round' },
     good: { get: x => x.good, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'share of rounds scoring 4,500+' },
+    won: { get: x => x.round_win, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'share of rounds where you outscored your opponent' },
     vs: { get: x => x.vs, format: v => signed(Math.round(v)), bar: v => (v + 2000) / 4000, higher_is_better: true, sub: 'avg points you gain or lose vs your opponent per round (the damage you deal)' },
   };
   function render_best_worst() {
@@ -1039,7 +1040,7 @@ function dashboard_app(COLUMNS) {
   // the "every country" table: sortable, paged
   let table_rows = [], table_page = 0, duel_rows = [], duel_page = 0, total_lost = 1, max_lost = 1;
   const TABLE_PAGE_SIZE = 10, DUEL_PAGE_SIZE = 6;
-  const SORT_KEYS = { name: x => country_name(x.code), n: x => -x.n, s: x => -x.avg, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lost };
+  const SORT_KEYS = { name: x => country_name(x.code), n: x => -x.n, s: x => -x.avg, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lost, won: x => -(x.round_win ?? -1) };
   function render_country_table() {
     const key = SORT_KEYS[sort_by];
     table_rows = view.countries.slice().sort((a, b) => { const p = key(a), q = key(b); return sort_dir * (typeof p === 'string' ? p.localeCompare(q) : p - q); });
@@ -1063,9 +1064,10 @@ function dashboard_app(COLUMNS) {
     const page_rows = table_rows.slice(table_page * TABLE_PAGE_SIZE, (table_page + 1) * TABLE_PAGE_SIZE);
     el('cc').innerHTML = page_rows.map(x => `<tr><td><span class="pt-cell">${flag(x.code)}${country_name(x.code)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${format_int(x.lost_wrong)} · wrong region ${format_int(x.lost_right)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / max_lost}%">${x.lost_wrong ? `<span class="pt-sw-wrong" style="flex:${x.lost_wrong}"></span>` : ''}${x.lost_right ? `<span class="pt-sw-right" style="flex:${x.lost_right}"></span>` : ''}</span></span><span class="pt-w tabular">${format_int(x.lost)}</span><span class="pt-share tabular">${Math.round(100 * x.lost / (total_lost || 1))}%</span></td>
       <td class="pt-num"><span class="pt-bar" style="--v:${x.avg / 50}%"></span><span class="pt-w">${format_int(x.avg)}</span></td><td class="pt-num">${Math.round(100 * x.good)}%</td>
+      <td class="pt-num">${x.round_win == null ? '<span class="pt-dim">–</span>' : Math.round(100 * x.round_win) + '%'}</td>
       <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : format_int(x.region) + ' km'}</td></tr>`).join('') +
-      (table_rows.length ? '' : '<tr class="pt-emptyrow"><td colspan="7">no rounds in these filters.</td></tr>') +
-      (table_rows.length > TABLE_PAGE_SIZE ? '<tr class="pt-pad"><td colspan="7">&nbsp;</td></tr>'.repeat(TABLE_PAGE_SIZE - page_rows.length) : '');
+      (table_rows.length ? '' : '<tr class="pt-emptyrow"><td colspan="8">no rounds in these filters.</td></tr>') +
+      (table_rows.length > TABLE_PAGE_SIZE ? '<tr class="pt-pad"><td colspan="8">&nbsp;</td></tr>'.repeat(TABLE_PAGE_SIZE - page_rows.length) : '');
   }
 
   // progress: one chart, rating or score
@@ -1403,7 +1405,7 @@ const HTML = `
 
   <section class="pt-section"><h2>countries</h2>
     <article class="pt-card">
-      <header class="pt-ch"><h3>best and worst countries by</h3><div class="pt-seg pt-sm"><button data-ccm="hit" class="pt-on">right country</button><button data-ccm="region">region</button><button data-ccm="s">avg score</button><button data-ccm="good">4,500+</button><button data-ccm="vs">vs opponent</button></div>
+      <header class="pt-ch"><h3>best and worst countries by</h3><div class="pt-seg pt-sm"><button data-ccm="hit" class="pt-on">right country</button><button data-ccm="region">region</button><button data-ccm="s">avg score</button><button data-ccm="good">4,500+</button><button data-ccm="won">rounds won</button><button data-ccm="vs">vs opponent</button></div>
 </header>
       <p class="pt-meta" id="pt-minn"></p>
       <div class="pt-bw"><div><div class="pt-label pt-bwh">best</div><div id="pt-best"></div></div><div><div class="pt-label pt-bwh">worst</div><div id="pt-worst"></div></div></div>
@@ -1411,7 +1413,7 @@ const HTML = `
     <div class="pt-grid">
       <article class="pt-card pt-wide">
         <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
-        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country, and its share of all the points you lost. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
+        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country, and its share of all the points you lost. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="share of rounds where you outscored your opponent">rounds won</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
       </article>
     </div>
   </section>
