@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.9.0
+// @version      1.10.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -496,26 +496,16 @@ function checkPendingDuels() {
   }
 }
 
-// after a duel: the result, and how it moved this mode's numbers (rating, avg score vs your last 20, last-20 win rate)
+// after a duel: that it was logged, and the rating change for its mode and overall
 function showDuelResult(game) {
-  const rating = game.E[0], mode = rating[RATING.mode];
-  const [before, after] = rating[RATING.modeRatingAfter] != null
-    ? [rating[RATING.modeRatingBefore], rating[RATING.modeRatingAfter]] : [rating[RATING.ratingBefore], rating[RATING.ratingAfter]];
-  const change = after != null && before != null ? after - before : null; // null: no rating in this division
-  const history = getSaved('E', []).filter(row => row[RATING.mode] === mode).sort((a, b) => a[RATING.time] - b[RATING.time]);
-  const index = history.findIndex(row => row[RATING.gameId] === game.id);
-  const previous = index < 0 ? [] : history.slice(Math.max(0, index - 20), index), latest = index < 0 ? [] : history.slice(Math.max(0, index - 19), index + 1);
-  const winRate = rows => Math.round(100 * rows.filter(row => row[RATING.win]).length / rows.length) + '%';
-  const mean = values => values.reduce((sum, x) => sum + x, 0) / values.length;
-  const previousIds = new Set(previous.map(row => row[RATING.gameId]));
-  const usual = getSaved('R', []).filter(row => previousIds.has(row[ROUND.gameId])).map(row => row[ROUND.score]);
-  const avgScore = mean(game.R.map(row => row[ROUND.score])), vsUsual = Math.round(avgScore - mean(usual));
+  const rating = game.E[0], mode = rating[RATING.mode], won = rating[RATING.win];
   const signed = x => (x > 0 ? '+' : x < 0 ? '−' : '±') + Math.abs(x).toLocaleString();
   const tone = x => x > 0 ? 'pos' : x < 0 ? 'neg' : '';
-  const won = rating[RATING.win];
-  showNote(`<span><span class="${won ? 'pos' : 'neg'}">${won ? 'win' : 'loss'}</span> · ${escapeHtml(mode)}</span><span class="tab">${change == null ? 'no rating' : `<span class="${tone(change)}">${signed(change)}</span> → ${after.toLocaleString()}`}</span>`,
-    [game.R.length && `avg ${Math.round(avgScore).toLocaleString()}${usual.length ? ` <span class="${tone(vsUsual)}">${signed(vsUsual)}</span> vs your last ${previous.length}` : ''}`,
-     previous.length >= 5 && `last-${latest.length} win rate ${winRate(previous)} → ${winRate(latest)}`].filter(Boolean).join(' · '), { ms: 9000 });
+  const line = (label, before, after) => before != null && after != null
+    ? `<div class="r"><span>${label}</span><span class="tab"><span class="${tone(after - before)}">${signed(after - before)}</span> → ${after.toLocaleString()}</span></div>` : '';
+  const lines = line(escapeHtml(mode), rating[RATING.modeRatingBefore], rating[RATING.modeRatingAfter]) + line('overall', rating[RATING.ratingBefore], rating[RATING.ratingAfter]);
+  showNote(`<span><span class="${won ? 'pos' : 'neg'}">${won ? 'win' : 'loss'}</span> · ${escapeHtml(mode)}</span><span class="dim">logged ✓</span>`,
+    lines || 'no rating in this division', { ms: 9000 });
 }
 
 // ---------- notices ----------
@@ -527,6 +517,8 @@ const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-i
 #pt-notes .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}
 #pt-notes .m{margin-top:2px;font-size:12px;color:#8e909a}
 #pt-notes .t{margin-top:10px;height:2px;border-radius:1px;background:rgb(255 255 255/.1);overflow:hidden}#pt-notes .t i{display:block;height:100%;background:#c4b2ff}
+#pt-notes .r{display:flex;justify-content:space-between;gap:12px}#pt-notes .dim{color:#8e909a;font-weight:400}
+#pt-notes .k{display:inline-block;min-width:20px;padding:0 6px;margin:0 2px;border-radius:5px;background:rgb(255 255 255/.1);border:1px solid rgb(255 255 255/.16);font-family:ui-monospace,monospace;text-align:center}
 #pt-notes .pos{color:#97e3c2}#pt-notes .neg{color:#f7a8c4}#pt-notes.cb .pos{color:#6cb6ff}#pt-notes.cb .neg{color:#ffa35c}#pt-notes .tab{font-variant-numeric:tabular-nums}`;
 function showNote(head, meta = '', options = {}) { // head and meta are html: escape anything that isn't ours
   let stack = document.getElementById('pt-notes');
@@ -563,6 +555,7 @@ function openDashboard() {
   if (!account) return loadAccount(problem => account ? openDashboard() : toast(problem || 'sign in to geoguessr first.'));
   if (dashboardStale || !dashboard()) buildDashboard();
   dashboard().classList.remove('pt-away');
+  GM_setValue('opened', true); // no more hotkey hints
   renderSyncPanel();
   if (getSession()) sync().catch(() => {}).finally(renderSyncPanel);
 }
@@ -573,7 +566,7 @@ function buildDashboard(hidden = false) {
   const root = document.createElement('div');
   root.id = 'pt';
   root.className = (hidden ? 'pt-away pt-loading' : 'pt-loading') + (colorblind() ? ' pt-cb' : '');
-  const data = { ...readTables(), bookmarks: getSaved('marks', []), hotkey: hotkey(), loggingOn: loggingOn(), colorblind: colorblind(), nick: account.nick };
+  const data = { ...readTables(), bookmarks: getSaved('marks', []), prefs: getSaved('prefs', {}), hotkey: hotkey(), loggingOn: loggingOn(), colorblind: colorblind(), nick: account.nick };
   root.innerHTML = `<style>${CSS}</style>${HTML}
     <script type="application/json" id="pt-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
   root.querySelector('#pt-nick').textContent = account.nick || '';
@@ -704,6 +697,9 @@ window.addEventListener('message', event => {
       break;
     }
     case 'backedUp': setSaved('sincebk', 0); break;
+    case 'prefs': // filters and views; the app checks every value when it reads them back
+      if (message.prefs && typeof message.prefs === 'object' && !Array.isArray(message.prefs) && JSON.stringify(message.prefs).length < 2000) setSaved('prefs', message.prefs);
+      break;
     case 'bookmark': { // bookmarked rounds live only in this browser (and in downloads), not in the cloud copy
       const marks = new Set(getSaved('marks', []));
       if (typeof message.key === 'string') message.on ? marks.add(message.key) : marks.delete(message.key);
@@ -751,6 +747,11 @@ loadAccount(problem => {
   if (!account) return problem && !problem.startsWith('sign in') && toast(`can't log duels right now: ${problem}`);
   watchSavedTables();
   prebuildDashboard();
+  // until pinsight has been opened once: say how, at most once a day, never mid-game
+  if (!GM_getValue('opened', false) && !inGame() && Date.now() - GM_getValue('hinted', 0) > 864e5) {
+    GM_setValue('hinted', Date.now());
+    setTimeout(() => showNote(`<span>press <span class="k">${escapeHtml(hotkey())}</span> to open pinsight</span>`, 'your ranked duels and stats. you can change the key in options.', { ms: 10000 }), 2500);
+  }
   if (Date.now() - getSaved('synced', 0) > 600e3) syncSoon(3000);
   catchUp(); // first run: imports the last 100
   // rounds saved before guess countries were stored get them once, in the background
@@ -854,8 +855,25 @@ function dashboardApp(COLUMNS, showLoadError) {
   // ---------- state ----------
   const appId = Math.random(); // tells this dashboard apart from a newer one sharing the map
   let closed = false, mapNote = '', map, charts = {}, worst = [];
-  let rangeDays = 30, sortBy = 'lost', sortDir = 1, countryMetric = 'hit', progressView = 'rating', selectedGame = '', selectedRound = null;
-  let duelResult = 'all', duelOpponent = 'any', practiceSource = 'worst';
+  // filters and views stick between opens (saved by the userscript); anything unknown falls back to the default
+  const prefs = data.prefs && typeof data.prefs === 'object' ? data.prefs : {};
+  const oneOf = (value, options, fallback) => options.includes(value) ? value : fallback;
+  let range = oneOf(prefs.range, ['today', 'week', 'season', '90', 'all'], 'season');
+  let sortBy = oneOf(prefs.sortBy, ['name', 'n', 's', 'good', 'hit', 'region', 'lost', 'won'], 'lost'), sortDir = prefs.sortDir === -1 ? -1 : 1;
+  let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
+  let progressView = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
+  let duelResult = oneOf(prefs.duelResult, ['all', 'win', 'loss'], 'all'), duelOpponent = oneOf(prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
+  let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst'), mapView = oneOf(prefs.mapView, ['dots', 'density', 'lost'], 'dots');
+  let selectedGame = '', selectedRound = null, duelQuery = '';
+  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView, duelResult, duelOpponent, practiceSource, mapView, n: +el('n').value || 50 } });
+  // date ranges, like geoguessr's: today (your midnight), the week (from monday 00:00 utc), the season (monthly, from the 1st, utc)
+  const utcWeekStart = () => { const now = new Date(); return (Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - (now.getUTCDay() + 6) % 7 * 864e5) / 1e3; };
+  const rangeStart = () => {
+    const now = new Date();
+    return { today: new Date(now).setHours(0, 0, 0, 0) / 1e3, week: utcWeekStart(), season: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1e3,
+      90: Date.now() / 1e3 - 90 * 86400, all: 0 }[range];
+  };
+  const RANGE_TEXT = { today: ' today', week: ' this week', season: ' this season', 90: ' in the last 90 days', all: '' };
   const bookmarks = new Set(data.bookmarks || []), roundKey = round => `${round.gameId}:${round.time}`;
   // always one mode (moving vs nm vs nmpz are too different to pool): your latest duel's; one you pick sticks (in this tab) until your next duel
   const MODES = ['moving', 'nm', 'nmpz'], latestId = ratings.at(-1)?.gameId, chosen = window.__pinsightMode;
@@ -923,6 +941,9 @@ function dashboardApp(COLUMNS, showLoadError) {
     layers: [
       { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
+      // heatmap view: a small kernel that grows with zoom (stays sharp), stepped colors for contour bands, nothing where there are no rounds
+      { id: 'heat', type: 'heatmap', source: 'pts', layout: { visibility: 'none' },
+        paint: { 'heatmap-radius': ['interpolate', ['exponential', 1.6], ['zoom'], 0, 4, 9, 275], 'heatmap-color': ['step', ['heatmap-density'], 'rgba(0,0,0,0)', .5, '#fff'] } },
       { id: 'borders', type: 'line', source: 'omt', 'source-layer': 'boundary',
         filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
         paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, .5, 6, 1.2] } },
@@ -968,7 +989,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   function renderAll() {
     if (!window.Chart || closed) return;
     readPalette(); colorCache.clear();
-    const since = rangeDays ? Date.now() / 1e3 - rangeDays * 86400 : 0;
+    const since = rangeStart();
     const inView = row => row.time >= since && row.mode === mode;
     view = { since, rounds: rounds.filter(inView), ratings: ratings.filter(inView), duels: duels.filter(inView) };
     view.scores = view.rounds.map(round => round.score);
@@ -984,6 +1005,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderProgress();
     renderPractice();
     renderDuelList();
+    renderMore();
     root.classList.remove('pt-loading');
   }
 
@@ -998,7 +1020,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('elo-now').textContent = last ? formatInt(ratingAfter(last)) : '–';
     el('elo-d').innerHTML = last ? `${arrow(lastChange)} last duel`
       : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.'
-      : !ratings.length ? 'no duels yet. hit import duels to grab your recent ones.' : `no ranked ${mode} duels${rangeDays ? ` in the last ${rangeDays} days` : ' yet'}`;
+      : !ratings.length ? 'no duels yet. hit import duels to grab your recent ones.' : `no ranked ${mode} duels${range === 'all' ? ' yet' : RANGE_TEXT[range]}`;
     const midnight = new Date(Date.now()).setHours(0, 0, 0, 0) / 1e3, today = ratings.filter(rating => rating.mode === mode && rating.time >= midnight);
     const ratedToday = today.filter(hasRating), wonToday = today.filter(rating => rating.win).length;
     const todayChange = ratedToday.length ? ratingAfter(ratedToday.at(-1)) - ratingBefore(ratedToday[0]) : null;
@@ -1007,10 +1029,10 @@ function dashboardApp(COLUMNS, showLoadError) {
       : ratings.length ? 'no duels today' : '';
     el('elo-modes').innerHTML = MODES.map((m, i) =>
       `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${[palette.peach, palette.mint, palette.pink][i]}" title="show ${m}"><span>${m}</span><b class="tabular">${currentModeRatings[m] != null ? formatInt(currentModeRatings[m]) : '–'}</b></button>`).join('');
-    const thisWeek = shown.filter(rating => rating.time > Date.now() / 1e3 - 7 * 86400);
-    const weekChange = thisWeek.length ? ratingAfter(last) - ratingBefore(thisWeek[0]) : 0;
+    const weekStart = utcWeekStart(), thisWeek = ratings.filter(rating => rating.mode === mode && hasRating(rating) && rating.time >= weekStart); // whatever the range
+    const weekChange = thisWeek.length ? ratingAfter(thisWeek.at(-1)) - ratingBefore(thisWeek[0]) : 0;
     el('elo-foot').innerHTML = stat('peak', shown.length ? formatInt(maxOf(shown.map(ratingAfter))) : '–') +
-      stat('last 7 days', thisWeek.length ? signed(weekChange) : '–', thisWeek.length ? tone(weekChange) : '') +
+      stat('this week', thisWeek.length ? signed(weekChange) : '–', thisWeek.length ? tone(weekChange) : '') +
       stat('overall rating', (last => last ? formatInt(last.ratingAfter) : '–')(ratings.findLast(rating => rating.ratingAfter != null))); // across modes, as geoguessr shows it
   }
 
@@ -1067,10 +1089,37 @@ function dashboardApp(COLUMNS, showLoadError) {
   function renderMap() {
     mapRounds = selectedGame ? roundsOf[selectedGame] || [] : view.rounds;
     el('map-empty').hidden = !!mapRounds.length;
-    mapPoints = mapRounds.map((round, i) => point([round.lng, round.lat], { c: roundRgb(round) }, i));
+    mapPoints = mapRounds.map((round, i) => point([round.lng, round.lat], { c: roundRgb(round), l: (5000 - round.score) / 5000 }, i));
     put('pts', mapPoints); // the map can arrive after the charts; the sources simply fill in once it's there
     drawSelection();
     renderGameChip();
+    applyMapView();
+  }
+  // dots, or a heatmap of where your rounds are (density) or where you lose points (lost). a picked duel always shows dots, so they stay clickable
+  const rgbOf = hex => hex.match(/\w\w/g).map(x => parseInt(x, 16));
+  const mix = (a, b, f) => a.map((c, i) => Math.round(c + (b[i] - c) * f));
+  const HEAT_STOPS = [.03, .14, .28, .44, .62, .8], HEAT_ALPHA = [.3, .45, .58, .7, .82, .95];
+  const heatBands = () => HEAT_STOPS.map((stop, i) => {
+    const f = i / (HEAT_STOPS.length - 1);
+    const rgb = mapView === 'lost' ? rampAt(.62 * (1 - f)) : mix(rgbOf(palette.blue), rgbOf(palette.lav), f); // lost: yellow → pink
+    return [stop, `rgba(${rgb.join(',')},${HEAT_ALPHA[i]})`];
+  });
+  const DOTS_LEGEND = '<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span>';
+  function applyMapView() {
+    const heat = mapView !== 'dots' && !selectedGame;
+    const bands = heat && heatBands(), band = 100 / HEAT_STOPS.length;
+    el('legend').title = heat ? (mapView === 'lost' ? 'where you lose the most points' : 'where your rounds are') : 'how far off you were';
+    el('legend').innerHTML = !heat ? DOTS_LEGEND : `<span class="pt-meta">fewer</span><span class="pt-ramp" style="background:linear-gradient(90deg,${bands.map(([, color], i) => `${color} ${i * band}% ${(i + 1) * band}%`).join(',')})"></span><span class="pt-meta">${mapView === 'lost' ? 'more points lost' : 'more rounds'}</span>`;
+    if (!map?.getLayer('heat')) return;
+    for (const id of ['glow', 'dots']) map.setLayoutProperty(id, 'visibility', heat ? 'none' : 'visible');
+    map.setLayoutProperty('heat', 'visibility', heat ? 'visible' : 'none');
+    if (!heat) return;
+    // fewer rounds → each counts for more, so a small history still shows up and a big one doesn't turn into one blob
+    const lostMean = mean(mapRounds.map(round => 1 - round.score / 5000));
+    const scale = Math.min(1, Math.max(.04, 6 / Math.sqrt(mapRounds.length || 1))) / (mapView === 'lost' ? Math.max(.1, lostMean) : 1);
+    map.setPaintProperty('heat', 'heatmap-weight', mapView === 'lost' ? ['get', 'l'] : 1);
+    map.setPaintProperty('heat', 'heatmap-intensity', scale); // flat: the kernel already grows with zoom, so a lone round stays one faint band
+    map.setPaintProperty('heat', 'heatmap-color', ['step', ['heatmap-density'], 'rgba(0,0,0,0)', ...bands.flat()]);
   }
   function renderGameChip() {
     el('gchip').hidden = !selectedGame;
@@ -1228,8 +1277,13 @@ function dashboardApp(COLUMNS, showLoadError) {
     all: () => true, win: duel => duel.win, loss: duel => !duel.win,
     any: () => true, higher: duel => opponentGap(duel) > 0, lower: duel => opponentGap(duel) < 0,
   };
+  // search: every word has to match the map, the opponent's country (name or code), the date or win / loss
+  const plainCountry = code => { try { return isCountryCode(code) ? regionNames.of(code.toUpperCase()) : ''; } catch { return ''; } };
+  const searchTextOf = {};
+  const duelText = duel => searchTextOf[duel.gameId] ??= [duel.map, duel.theirCountry, plainCountry(duel.theirCountry), when(duel.time), duel.win ? 'win' : 'loss'].join(' ').toLowerCase();
+  const matchesQuery = duel => !duelQuery || duelQuery.split(/\s+/).every(word => duelText(duel).includes(word));
   function renderDuelList() {
-    duelRows = view.duels.filter(duel => DUEL_FILTERS[duelResult](duel) && DUEL_FILTERS[duelOpponent](duel)).reverse();
+    duelRows = view.duels.filter(duel => DUEL_FILTERS[duelResult](duel) && DUEL_FILTERS[duelOpponent](duel) && matchesQuery(duel)).reverse();
     renderDuelPage();
   }
   function renderDuelPage() {
@@ -1248,7 +1302,29 @@ function dashboardApp(COLUMNS, showLoadError) {
         <span class="pt-opp">${ratingsVs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
     }).join('') + (duelRows.length > DUEL_PAGE_SIZE ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_PAGE_SIZE - pageRows.length) : '') ||
-      emptyBox(view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${mode} duels${rangeDays ? ` in the last ${rangeDays} days` : ''}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
+      emptyBox(view.duels.length ? (duelQuery ? `no duels match “${escapeHtml(duelQuery)}”.` : 'no duels match these filters.') : ratings.length ? `no ranked ${mode} duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
+  }
+
+  // more: guess time and rating gap, for the filters at the top
+  const xrow = (label, sub, fill, value) => `<div class="pt-crow pt-xrow"><span class="pt-cname"><span class="pt-clip">${label}</span><small>${sub}</small></span>
+    <span class="pt-meter"><span style="width:${fill == null ? 0 : 100 * Math.min(1, Math.max(0, fill))}%;background:rgb(${rampAt(fill ?? 0)})"></span></span><b class="tabular${fill == null ? ' pt-dim' : ''}">${value}</b></div>`;
+  const TIME_BUCKETS = [[0, 10, 'under 10 s'], [10, 20, '10–20 s'], [20, 40, '20–40 s'], [40, Infinity, '40 s or more']];
+  const GAP_BUCKETS = [[-Infinity, -150, '150+ lower'], [-150, -50, '50–150 lower'], [-50, 50, 'within 50'], [50, 150, '50–150 higher'], [150, Infinity, '150+ higher']];
+  function renderMore() {
+    const timed = view.rounds.filter(round => isFinite(round.seconds) && round.seconds >= 0);
+    el('gt-meta').textContent = timed.length ? `median ${formatInt(median(timed.map(round => round.seconds)))} s · includes the ~4 s countdown` : 'includes the ~4 s countdown';
+    el('gt').innerHTML = timed.length ? TIME_BUCKETS.map(([low, high, label]) => {
+      const list = timed.filter(round => round.seconds >= low && round.seconds < high), avg = list.length ? mean(list.map(round => round.score)) : null;
+      return xrow(label, list.length ? `${count(list.length, 'round')} · ${Math.round(100 * list.filter(round => round.score >= 4500).length / list.length)}% 4,500+` : 'no rounds',
+        avg == null ? null : avg / 5000, avg == null ? '–' : formatInt(avg));
+    }).join('') : emptyBox('no rounds in these filters.');
+    const gapped = view.duels.map(duel => ({ duel, gap: opponentGap(duel) })).filter(x => x.gap != null);
+    el('gap').innerHTML = gapped.length ? GAP_BUCKETS.map(([low, high, label]) => {
+      const list = gapped.filter(x => x.gap >= low && x.gap < high), rate = list.length ? list.filter(x => x.duel.win).length / list.length : null;
+      const changes = list.map(x => ratingChange(ratingOf[x.duel.gameId])).filter(change => change != null);
+      return xrow(label, list.length ? `${count(list.length, 'duel')}${changes.length ? ` · avg ${signed(Math.round(mean(changes)))} rating` : ''}` : 'no duels',
+        rate, rate == null ? '–' : Math.round(100 * rate) + '%');
+    }).join('') : emptyBox('no rated duels in these filters.');
   }
 
   // ---------- selection: a round (click a dot) or a whole duel (click a duel) ----------
@@ -1275,7 +1351,7 @@ function dashboardApp(COLUMNS, showLoadError) {
       `${round.guessCountry ? `<div class="pt-pguess ${missed ? 'pt-miss' : 'pt-hit'}">${missed ? `${flag(round.guessCountry)}you guessed ${countryName(round.guessCountry)}` : 'right country'}</div>` : ''}
        <span class="pt-label">${when(round.time)} · ${escapeHtml(round.mode)}</span>`,
       [stat('score', `<i class="pt-sw" style="background:${roundRgb(round)}"></i>${formatInt(round.score)}`), stat('off by', `${formatInt(round.km)} km`), stat('time', `${round.seconds}s`)],
-      `<div class="pt-row pt-pactions">${bookmarkButton(round)}<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${streetView}">open in google maps ↗</a></div>`);
+      `<div class="pt-row pt-pactions">${bookmarkButton(round)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(round.gameId)}/summary" title="this round's duel on geoguessr">geoguessr ↗</a><a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">google maps ↗</a></div>`);
     drawSelection();
   }
   function showGame() {
@@ -1314,12 +1390,24 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (event.target.closest('[data-unpick]')) deselect();
     if (event.target.closest('[data-bookmark]') && selectedRound) toggleBookmark(selectedRound);
   });
-  const onEscape = event => {
-    if (event.key !== 'Escape' || root.classList.contains('pt-away') || el('detail').classList.contains('pt-idle') || event.target.closest?.('input,textarea')) return;
-    event.preventDefault(); event.stopPropagation();
-    deselect();
+  // with a round or duel picked: ← → step through the rounds on the map (in time order), b bookmarks, esc steps back
+  const keepInView = round => { if (map && !map.getBounds().contains([round.lng, round.lat])) map.easeTo({ center: [round.lng, round.lat], duration: 400 }); };
+  function stepRound(step) {
+    if (!selectedRound && !selectedGame) return false; // nothing picked: the keys belong to the page
+    const i = selectedRound ? mapRounds.indexOf(selectedRound) : -1;
+    const next = mapRounds[i < 0 ? (step > 0 ? 0 : mapRounds.length - 1) : i + step];
+    if (next) { showRound(next); keepInView(next); }
+    return true; // at either end: stay put
+  }
+  const onKey = event => {
+    if (closed || root.classList.contains('pt-away') || event.ctrlKey || event.metaKey || event.altKey || event.target.closest?.('input,textarea,select')) return;
+    const handled = event.key === 'Escape' ? !el('detail').classList.contains('pt-idle') && (deselect(), true)
+      : event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? stepRound(event.key === 'ArrowRight' ? 1 : -1)
+      : event.key.toLowerCase() === 'b' && selectedRound && data.hotkey.toLowerCase() !== 'b' ? (toggleBookmark(selectedRound), true) : false;
+    if (handled) { event.preventDefault(); event.stopPropagation(); }
   };
-  document.addEventListener('keydown', onEscape, true);
+  const onEscape = onKey; // closeApp removes it under this name
+  document.addEventListener('keydown', onKey, true);
 
   // ---------- controls ----------
   const filterBar = root.querySelector('.pt-filterbar');
@@ -1339,12 +1427,21 @@ function dashboardApp(COLUMNS, showLoadError) {
   });
   segmented('data-mode', value => { mode = value; window.__pinsightMode = { mode: value, last: latestId }; renderAll(); });
   root.querySelector(`[data-mode="${mode}"]`).classList.add('pt-on');
-  segmented('data-range', value => { rangeDays = +value; renderAll(); });
-  segmented('data-prog', value => { progressView = value; renderProgress(); });
-  segmented('data-dres', value => { duelResult = value; duelPage = 0; renderDuelList(); });
-  segmented('data-dopp', value => { duelOpponent = value; duelPage = 0; renderDuelList(); });
-  segmented('data-practice', value => { practiceSource = value; renderPractice(); });
-  segmented('data-ccm', value => { countryMetric = value; renderBestWorst(); });
+  segmented('data-range', value => { range = value; renderAll(); savePrefs(); });
+  segmented('data-prog', value => { progressView = value; renderProgress(); savePrefs(); });
+  segmented('data-dres', value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
+  segmented('data-dopp', value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
+  segmented('data-practice', value => { practiceSource = value; renderPractice(); savePrefs(); });
+  segmented('data-ccm', value => { countryMetric = value; renderBestWorst(); savePrefs(); });
+  segmented('data-mapview', value => { mapView = value; applyMapView(); savePrefs(); });
+  // the saved picks, highlighted
+  for (const [attribute, value] of [['data-range', range], ['data-prog', progressView], ['data-dres', duelResult], ['data-dopp', duelOpponent],
+    ['data-practice', practiceSource], ['data-ccm', countryMetric], ['data-mapview', mapView]]) {
+    root.querySelectorAll(`[${attribute}]`).forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
+  }
+  if (Number.isInteger(prefs.n) && prefs.n > 0) el('n').value = prefs.n;
+  let searchTimer;
+  el('dq').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { duelQuery = el('dq').value.trim().toLowerCase(); duelPage = 0; if (view) renderDuelList(); }, 120); };
   root.querySelector(`[data-cb="${data.colorblind ? 1 : 0}"]`).classList.add('pt-on');
   segmented('data-cb', value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forgetCharts(); renderAll(); });
   el('elo-modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) root.querySelector(`[data-mode="${pill.dataset.pickmode}"]`).click(); };
@@ -1355,14 +1452,28 @@ function dashboardApp(COLUMNS, showLoadError) {
   el('duels').addEventListener('keydown', event => { const row = event.target.closest('[data-game]'); if (row && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); selectGame(row.dataset.game); } });
   root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { // click again to flip
     sortDir = sortBy === th.dataset.s ? -sortDir : 1; sortBy = th.dataset.s; tablePage = 0;
-    renderCountryTable();
+    renderCountryTable(); savePrefs();
   });
-  el('n').onchange = renderPractice;
+  el('n').onchange = () => { renderPractice(); savePrefs(); };
 
   el('export').onclick = () => download(`pinsight-${mode}-${practiceSource}-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · ${practiceSource === 'bookmarked' ? 'bookmarked' : 'worst'} · ${mode}`,
     customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
   el('backup').onclick = () => { download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] }); send({ pt: 'backedUp' }); };
   el('backup').disabled = !rounds.length;
+  // csv: every round, or every duel, for spreadsheets (the json download is the one that loads back in)
+  const csvCell = value => value == null ? '' : /[",\n]/.test(String(value)) ? `"${String(value).replace(/"/g, '""')}"` : String(value);
+  const toCsv = (header, rows) => [header, ...rows].map(row => row.map(csvCell).join(',')).join('\n') + '\n';
+  const isoTime = seconds => new Date(seconds * 1e3).toISOString().replace('.000', '');
+  el('csv-rounds').onclick = () => downloadText(`pinsight-rounds-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(
+    ['time_utc', 'mode', 'map', 'country', 'guess_country', 'score', 'km', 'seconds', 'vs_opponent', 'duel_won', 'lat', 'lng', 'guess_lat', 'guess_lng', 'pano', 'game_id'],
+    rounds.map(round => [isoTime(round.time), round.mode, round.map, round.country, round.guessCountry, round.score, round.km, round.seconds, round.vs,
+      duelOf[round.gameId] ? +!!duelOf[round.gameId].win : null, round.lat, round.lng, round.guessLat, round.guessLng, round.pano, round.gameId])), 'text/csv');
+  el('csv-duels').onclick = () => downloadText(`pinsight-duels-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(
+    ['time_utc', 'mode', 'map', 'won', 'rounds', 'seconds', 'avg_score', 'my_rating', 'their_rating', 'their_country', 'mode_rating_before', 'mode_rating_after', 'overall_before', 'overall_after', 'game_id'],
+    duels.map(duel => { const rating = ratingOf[duel.gameId] || {}, list = roundsOf[duel.gameId] || [];
+      return [isoTime(duel.time), duel.mode, duel.map, +!!duel.win, duel.rounds.length, duel.seconds, list.length ? Math.round(mean(list.map(round => round.score))) : null,
+        duel.myRating ?? rating.ratingBefore, duel.theirRating ?? rating.theirRating, duel.theirCountry, rating.modeRatingBefore, rating.modeRatingAfter, rating.ratingBefore, rating.ratingAfter, duel.gameId]; })), 'text/csv');
+  el('csv-rounds').disabled = el('csv-duels').disabled = !rounds.length;
   // shortcut: click, then press the key you want (esc cancels)
   const showHotkey = () => { el('hotkey').textContent = data.hotkey; el('close').title = `close (${data.hotkey})`; };
   showHotkey();
@@ -1394,9 +1505,10 @@ function dashboardApp(COLUMNS, showLoadError) {
     catch { el('stat').textContent = "that doesn't look like a pinsight backup."; }
   };
   el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${rounds.length.toLocaleString()} rounds saved in this browser`;
-  function download(name, object) {
+  function download(name, object) { downloadText(name, JSON.stringify(object), 'application/json'); }
+  function downloadText(name, text, type) {
     const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob([JSON.stringify(object)], { type: 'application/json' }));
+    link.href = URL.createObjectURL(new Blob([text], { type }));
     link.download = name; link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1e4);
   }
@@ -1454,7 +1566,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : showRound(mapRounds[i])); // the same dot again: deselect
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
-    if (!closed) { put('pts', mapPoints); drawSelection(); } // whatever renderAll already worked out
+    if (!closed) { put('pts', mapPoints); drawSelection(); if (palette.blue) applyMapView(); } // whatever renderAll already worked out
   }, () => {
     mapNote = "the map didn't load. you might be offline, or something blocked it.";
     el('stat').textContent = mapNote;
@@ -1486,7 +1598,7 @@ const HTML = `
     </div>
     <div class="pt-row">
       <span class="pt-meta tabular" id="pt-stat">loading…</span>
-      <div class="pt-seg"><button data-range="7">7d</button><button data-range="30" class="pt-on">30d</button><button data-range="90">90d</button><button data-range="0">all</button></div>
+      <div class="pt-seg"><button data-range="today" title="since your midnight">today</button><button data-range="week" title="since monday 00:00 utc">week</button><button data-range="season" title="since the 1st of the month, utc. geoguessr's ranked seasons are monthly">season</button><button data-range="90">90d</button><button data-range="all">all</button></div>
     </div>
   </div>
 
@@ -1520,7 +1632,8 @@ const HTML = `
   <section class="pt-section"><h2>duels</h2>
     <article class="pt-card">
       <header class="pt-ch"><h3>duel history</h3>
-        <div class="pt-row"><div class="pt-seg pt-sm"><button data-dres="all" class="pt-on">all</button><button data-dres="win">wins</button><button data-dres="loss">losses</button></div>
+        <div class="pt-row"><input class="pt-input pt-search" id="pt-dq" type="search" placeholder="search map, country, date" aria-label="search duels" autocomplete="off">
+        <div class="pt-seg pt-sm"><button data-dres="all" class="pt-on">all</button><button data-dres="win">wins</button><button data-dres="loss">losses</button></div>
         <div class="pt-seg pt-sm"><button data-dopp="any" class="pt-on">any opponent</button><button data-dopp="higher" title="opponents rated above you">higher rated</button><button data-dopp="lower" title="opponents rated below you">lower rated</button></div>
         <div class="pt-row pt-key"><i style="background:var(--p-mint)"></i><span class="pt-meta">you</span><i style="background:var(--p-pink)"></i><span class="pt-meta">them</span></div>
         <div class="pt-pager" id="pt-duel-pages" hidden></div></div></header>
@@ -1534,12 +1647,13 @@ const HTML = `
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
         <div class="pt-float pt-tl pt-row">
-          <div class="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span></div>
+          <div class="pt-seg pt-sm pt-mapseg"><button data-mapview="dots" class="pt-on">dots</button><button data-mapview="density" title="where your rounds are">density</button><button data-mapview="lost" title="where you lose the most points">points lost</button></div>
+          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span></div>
         </div>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
         <div class="pt-pinfo" id="pt-pinfo"></div>
-        <p class="pt-dempty">click any dot to see that round and where you guessed.</p>
+        <p class="pt-dempty">click any dot to see that round and where you guessed. then <span class="pt-kbd">←</span> <span class="pt-kbd">→</span> step through rounds and <span class="pt-kbd">b</span> bookmarks.</p>
       </div>
     </article>
   </section>
@@ -1559,12 +1673,19 @@ const HTML = `
     </div>
   </section>
 
+  <section class="pt-section"><h2>more</h2>
+    <div class="pt-grid">
+      <article class="pt-card"><header class="pt-ch"><h3>avg score by guess time</h3><span class="pt-meta" id="pt-gt-meta"></span></header><div id="pt-gt"></div></article>
+      <article class="pt-card"><header class="pt-ch"><h3>win rate by rating gap</h3><span class="pt-meta">their rating vs yours</span></header><div id="pt-gap"></div></article>
+    </div>
+  </section>
+
   <section class="pt-section"><h2>options</h2>
     <div class="pt-grid pt-optgrid">
       <div class="pt-optcol">
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>your data</h3></header>
-          <div class="pt-set"><div><h3 id="pt-stored"></h3><p class="pt-note">save a copy of all your duels.</p></div>
-            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-backup">download</button></div>
+          <div class="pt-set"><div><h3 id="pt-stored"></h3><p class="pt-note">save a copy of all your duels. the json loads back in; csv opens in a spreadsheet.</p></div>
+            <div class="pt-row"><button class="pt-btn pt-sm pt-sec" type="button" id="pt-backup">json</button><button class="pt-btn pt-sm pt-sec" type="button" id="pt-csv-rounds" title="one row per round">rounds csv</button><button class="pt-btn pt-sm pt-sec" type="button" id="pt-csv-duels" title="one row per duel">duels csv</button></div></div>
           <div class="pt-set"><div><h3>load a file</h3><p class="pt-note">adds duels from a pinsight download. nothing gets overwritten.</p></div>
             <label class="pt-btn pt-sm pt-sec">load file<input type="file" id="pt-restore" accept=".json" hidden></label></div>
           <div class="pt-set"><div><h3>delete data in this browser</h3><p class="pt-note">clears this browser. your cloud copy stays, and sync now brings it back.</p></div>
@@ -1619,10 +1740,16 @@ const CSS = `
 #pt.pt-away *{visibility:hidden!important} /* maplibre's attribution sets visibility:visible, which beats an inherited hidden */
 #pt .pt-loader{display:none;position:absolute;z-index:30;top:50%;left:50%;transform:translate(-50%,-50%);align-items:center;gap:10px;height:var(--h);padding:0 16px;
   border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);box-shadow:var(--sh);font-size:13px;font-weight:500;color:var(--muted)}
-#pt.pt-loading .pt-loader{display:flex}
-#pt.pt-failed .pt-loader{flex-direction:column;align-items:flex-start;gap:4px;height:auto;max-width:440px;padding:14px 16px;color:var(--fg)}
+#pt.pt-failed .pt-loader{display:flex;flex-direction:column;align-items:flex-start;gap:4px;height:auto;max-width:440px;padding:14px 16px;color:var(--fg)}
 #pt.pt-failed .pt-loader small{font-size:12px;font-weight:400;color:var(--subtle)}
-#pt.pt-loading .pt-section{opacity:.35;pointer-events:none}
+/* loading: every card is a shimmering placeholder of its real size */
+#pt.pt-loading .pt-section{pointer-events:none}
+#pt.pt-loading .pt-section .pt-card>*{visibility:hidden}
+#pt.pt-loading .pt-section .pt-card{background:linear-gradient(100deg,var(--surface) 35%,var(--raised) 50%,var(--surface) 65%) 0 0/300% 100%;animation:pt-shimmer 1.4s ease-in-out infinite}
+#pt.pt-failed .pt-section .pt-card{animation:none}
+#pt.pt-loading #pt-stats{min-height:190px}#pt.pt-loading #pt-duels{min-height:336px}#pt.pt-loading :is(#pt-best,#pt-worst,#pt-gt,#pt-gap){min-height:200px}
+#pt.pt-loading .pt-chart{min-height:220px}#pt.pt-loading #pt-cal{min-height:120px}
+@keyframes pt-shimmer{from{background-position:100% 0}to{background-position:0 0}}
 #pt .pt-spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--wash-2);border-top-color:var(--p-lav);animation:pt-spin .8s linear infinite}
 @keyframes pt-spin{to{transform:rotate(360deg)}}
 #pt .pt-maploading{position:absolute;inset:0;display:grid;place-items:center}
@@ -1755,6 +1882,10 @@ const CSS = `
 #pt .pt-drow:first-child,#pt .pt-crow:first-child{border-top-color:transparent}
 #pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;height:56px;cursor:pointer}
 #pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 96px 72px}
+#pt .pt-crow.pt-xrow{grid-template-columns:minmax(0,1fr) 96px 64px}
+#pt .pt-input.pt-search{height:30px;width:200px;padding:0 12px;font-size:12px;border-radius:var(--r-in);border-color:var(--line)}
+#pt .pt-mapseg{box-shadow:var(--sh)}
+#pt .pt-kbd{display:inline-block;min-width:18px;padding:0 5px;border-radius:4px;background:var(--wash-2);border:1px solid var(--line);font:500 11px/16px ui-monospace,monospace;color:var(--muted);text-align:center}
 #pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cell .pt-clip{max-width:200px}
 #pt .pt-titled{flex-wrap:nowrap;gap:8px}
