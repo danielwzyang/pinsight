@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.2.1
+// @version      1.2.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -222,9 +222,21 @@ async function wipeCloud() {
 
 // ---------- import recent games ----------
 // the activity feed (what your profile's activities page shows) lists your recent duel ids (parse keeps the ranked solo ones)
-function gmGet(url) {
+// geoguessr rate-limits (429): requests start at most every 350 ms, and a 429 waits (retry-after, else 2/4/8/16/32 s) and tries again
+let nextAt = 0;
+async function gmGet(url, tries = 0) {
+  const wait = Math.max(0, nextAt - Date.now()); nextAt = Date.now() + wait + 350;
+  if (wait) await new Promise(r => setTimeout(r, wait));
   return new Promise((ok, no) => GM_xmlhttpRequest({ url,
-    onload: r => { if (r.status >= 300) return no(new Error(`geoguessr answered ${r.status}`)); try { ok(JSON.parse(r.responseText)); } catch (e) { no(e); } },
+    onload: r => {
+      if (r.status === 429 && tries < 5) {
+        const s = +(/retry-after:\s*(\d+)/i.exec(r.responseHeaders || '') || [])[1] || 2 ** (tries + 1);
+        nextAt = Math.max(nextAt, Date.now() + s * 1e3);
+        return ok(gmGet(url, tries + 1));
+      }
+      if (r.status >= 300) return no(new Error(r.status === 429 ? 'geoguessr is rate-limiting. try again in a few minutes.' : `geoguessr answered ${r.status}`));
+      try { ok(JSON.parse(r.responseText)); } catch (e) { no(e); }
+    },
     onerror: () => no(new Error("couldn't reach geoguessr.")) }));
 }
 function feedIds(entry, out) {
@@ -256,7 +268,7 @@ async function importRecent(max = 500, step = () => {}, quick = false, all = fal
     const fetchAll = async todo => {
       const got = { R: [], E: [], U: [] }, finished = [];
       let i = 0;
-      const worker = async () => { // 4 at a time: quick, still gentle on geoguessr
+      const worker = async () => { // 2 at a time; gmGet paces the requests
         while (i < todo.length && found < max) {
           const id = todo[i++];
           try {
@@ -270,7 +282,7 @@ async function importRecent(max = 500, step = () => {}, quick = false, all = fal
           } catch {} // one broken duel shouldn't stop the rest
         }
       };
-      await Promise.all([1, 2, 3, 4].map(worker));
+      await Promise.all([1, 2].map(worker));
       added += store(got); // one write per batch, so a closed tab keeps what's done
       const d = GM_getValue(S('done'), {}); for (const id of finished) d[id] = done[id] = 1; GM_setValue(S('done'), d);
       if (session()) new Set(got.R.map(r => r[14])).forEach(queue);
@@ -707,6 +719,9 @@ function app() {
     gmap.fitBounds([[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]], { padding: 60, maxZoom, duration: 500 });
   };
 
+  // axis titles, so it's clear what each axis counts
+  const axes = (x, y, yExtra = {}) => { const t = text => ({ display: true, text, color: tok('subtle'), font: { size: 11 } });
+    return { x: { ...OPTS.scales.x, title: t(x) }, y: { ...OPTS.scales.y, ...yExtra, title: t(y) } }; };
   const OPTS = { maintainAspectRatio: false, animation: false, layout: { padding: { left: 4, right: 4 } }, interaction: { mode: 'index', intersect: false },
     plugins: { legend: { align: 'end', labels: { boxWidth: 8, boxHeight: 8, useBorderRadius: true, borderRadius: 4, padding: 14 } },
       tooltip: { backgroundColor: '#26262b', borderColor: '#3a3a40', borderWidth: 1, padding: 10, cornerRadius: 10, boxPadding: 4 } },
@@ -856,23 +871,18 @@ function app() {
     const progEmpty = prog === 'rating' ? es.length < 2 : prog === 'overall' ? os.length < 2 : rs.length < 2;
     $('prog-empty').hidden = !progEmpty; $('prog').style.visibility = progEmpty ? 'hidden' : '';
     if (prog !== 'score') {
-      // every duel stores the rating before and after it. when a duel's "before" isn't the previous logged duel's "after",
-      // the rating moved between them (decay, or a duel pinsight didn't log): that stretch is drawn dotted, ending at the
-      // "before" point just ahead of the duel, and is never counted as a duel's result
-      const series = (src, A, B) => { const pts = [];
-        src.forEach((e, i) => { const g = i ? B(e) - A(src[i - 1]) : 0; if (g) pts.push({ x: e[0] - 1, y: B(e), g }); pts.push({ x: e[0], y: A(e) }); });
-        return thin(pts, 400); };
-      const ov = prog === 'overall', S = [ov ? series(os, e => e[3], e => e[2]) : series(es, after, before)];
-      const color = ov ? P.lav : { moving: P.peach, nm: P.mint, nmpz: P.pink }[modeSel], xs = S[0].map(p => p.x);
-      const ds = (label, data, c, fill) => ({ ...line(label, data, c, fill), cubicInterpolationMode: 'monotone', segment: { borderDash: k => data[k.p1DataIndex]?.g ? [3, 4] : undefined } });
-      const tip = { ...OPTS.plugins.tooltip, callbacks: { title: ([c]) => c ? day(c.parsed.x) : '',
-        footer: ([c]) => { const p = c && S[c.datasetIndex][c.dataIndex]; return p?.g ? `${signed(p.g)} before this duel (between logged duels)` : ''; } } };
-      chart('prog', { type: 'line', options: { ...OPTS, interaction: { mode: 'nearest', axis: 'x', intersect: false }, plugins: { ...OPTS.plugins, tooltip: tip },
-          scales: { ...OPTS.scales, x: { ...OPTS.scales.x, type: 'linear', min: xs.length ? Math.min(...xs) : undefined, max: xs.length ? Math.max(...xs) : undefined, ticks: { ...OPTS.scales.x.ticks, callback: v => isFinite(v) ? day(v) : '' } } } },
-        data: { datasets: [ds(ov ? 'overall rating' : `${modeSel} rating`, S[0], color, color + '1c')] } });
+      // one evenly spaced point per logged duel (its rating after). every duel also stores the rating before it: when that
+      // doesn't match the previous logged duel's "after", the rating moved in between (decay, or a duel pinsight didn't log),
+      // so the step into that duel is drawn dotted. the difference is never counted as a duel's result
+      const ov = prog === 'overall', src = ov ? os : es, A = ov ? e => e[3] : after, B = ov ? e => e[2] : before;
+      const pts = thin(src.map((e, i) => ({ e, y: A(e), g: i ? B(e) - A(src[i - 1]) : 0 })), 400);
+      const color = ov ? P.lav : { moving: P.peach, nm: P.mint, nmpz: P.pink }[modeSel];
+      const tip = { ...OPTS.plugins.tooltip, callbacks: { footer: ([c]) => { const p = c && pts[c.dataIndex]; return p?.g ? `${signed(p.g)} between the previous logged duel and this one` : ''; } } };
+      chart('prog', { type: 'line', options: { ...OPTS, plugins: { ...OPTS.plugins, tooltip: tip }, scales: axes('duels, oldest → newest', 'rating') }, data: { labels: pts.map(p => day(p.e[0])),
+        datasets: [{ ...line(ov ? 'overall rating' : `${modeSel} rating`, pts.map(p => p.y), color, color + '1c'), segment: { borderDash: k => pts[k.p1DataIndex]?.g ? [3, 4] : undefined } }] } });
     } else {
       const W = Math.min(50, Math.max(5, rs.length >> 2));
-      chart('prog', { type: 'line', options: { ...OPTS, scales: { ...OPTS.scales, y: { ...OPTS.scales.y, min: 0, max: 5000 } } },
+      chart('prog', { type: 'line', options: { ...OPTS, scales: axes('rounds, oldest → newest', `avg score (last ${W} rounds)`, { min: 0, max: 5000 }) },
         data: { labels: thin(rs).map(r => day(r[T])), datasets: [line(`avg score · rolling ${W} rounds`, thin(roll(sc, W)), P.blue, P.blue + '22')] } });
     }
     $('n-max').textContent = rs.length.toLocaleString();
@@ -1141,8 +1151,8 @@ const HTML = `
     <div class="pt-ov2">
       <article class="pt-card">
         <header class="pt-ch"><h3>progress</h3><div class="pt-row"><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
-            <p><b>solid</b>: your rating after each logged duel, over time.</p>
-            <p><b>dotted</b>: your rating changed between two logged duels. every duel stores your rating before and after it; when a duel's "before" doesn't match the previous duel's "after", the difference happened in between: decay, or a duel pinsight didn't log. it's never counted as a duel's result.</p></div></details>
+            <p>one point per logged duel: your rating after it. points are evenly spaced, not by date.</p>
+            <p><b>dotted</b>: the step into a duel whose starting rating doesn't match where the previous logged duel ended. the difference happened in between: decay, or a duel pinsight didn't log. it's never counted as a duel's result.</p></div></details>
           <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button></div></div></header>
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden>no ranked duels in these filters.</p></div>
       </article>
@@ -1189,7 +1199,7 @@ const HTML = `
     </article>
     <div class="pt-grid">
       <article class="pt-card pt-wide">
-        <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">points lost: wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
+        <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
         <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country, and its share of all the points you lost. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
       </article>
     </div>
@@ -1411,7 +1421,7 @@ const CSS = `
 #pt .pt-opp{display:inline-flex;align-items:center;gap:8px;justify-content:flex-end}
 #pt .pt-opp .pt-dim{font-size:12px;font-weight:500}
 #pt .pt-opp .pt-flag{width:20px;height:14px}
-#pt .pt-key{gap:6px}#pt .pt-key i{width:8px;height:8px;border-radius:3px}
+#pt .pt-key{gap:6px}#pt .pt-ch .pt-key+.pt-pager{margin-left:16px} /* room between a legend and the page arrows (none when there's one page) */#pt .pt-key i{width:8px;height:8px;border-radius:3px}
 #pt .pt-flag{width:28px;height:20px;object-fit:contain;object-position:center;display:inline-block;flex:none} /* contain: nepal etc. keep their shape */
 #pt .pt-cell{display:flex;align-items:center;gap:10px}
 #pt .pt-cell .pt-flag{width:22px;height:16px}
