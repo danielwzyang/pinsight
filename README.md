@@ -7,7 +7,7 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 - today's duels, record and rating change for the mode
 - your mode rating and overall rating over time on one chart, plus avg score and your win rate over the last 20 duels. rating changes between logged duels (decay, or a duel pinsight missed) are shown dotted and never counted as a loss
 - win rate, rounds won, guessed first %, points vs your opponent per round, avg score, 4,500+ rate, 5ks, right-country rate
-- every round on a map, colored by how far off you were. click a dot for that round: both guesses on the map (you mint, them pink), both scores, who guessed first, and the damage. click a duel for all its rounds as a table, like geoguessr's summary. **← →** step through rounds (in a duel they cycle through the overview and every round), **b** bookmarks
+- every round on a map, colored by how far off you were, with a summary panel beside it. click a dot for that round: both guesses on the map (you mint, them pink), both scores, who guessed first, and the damage. click a duel for all its rounds as a table, like geoguessr's summary. **← →** step through rounds (in a duel they cycle through the overview and every round), **b** bookmarks
 - 5ks in gold, and round numbers on a picked duel's pins
 - duel history with hp round by round, filterable by wins / losses and higher / lower rated opponents, or just one day
 - best and worst countries by right country, region, avg score, 4,500+, rounds won or points vs your opponent
