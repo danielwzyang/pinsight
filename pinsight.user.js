@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.12.2
+// @version      1.12.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -861,13 +861,13 @@ function dashboardApp(COLUMNS, showLoadError) {
   let range = oneOf(prefs.range, ['today', 'week', 'season', '90', 'all'], 'season');
   let sortBy = oneOf(prefs.sortBy, ['name', 'n', 's', 'good', 'hit', 'region', 'lost', 'won'], 'lost'), sortDir = prefs.sortDir === -1 ? -1 : 1;
   let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
-  let progressView = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
+  let progressViewPicked = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
   let duelResult = oneOf(prefs.duelResult, ['all', 'win', 'loss'], 'all'), duelOpponent = oneOf(prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst'), mapView = oneOf(prefs.mapView, ['dots', 'density', 'score'], 'dots');
   const HEAT_SIZES = { fine: 10, medium: 30, coarse: 80 }; // how far each round spreads on the ground, in km
   let heatSize = oneOf(prefs.heatSize, Object.keys(HEAT_SIZES), 'medium'), heatKm = HEAT_SIZES[heatSize];
   let selectedGame = '', selectedRound = null, duelDay = '';
-  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView, duelResult, duelOpponent, practiceSource, mapView, heatSize, n: +el('n').value || 50 } });
+  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, mapView, heatSize, n: +el('n').value || 50 } });
   // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
   // only the labels on duels and rounds (and searching them) are in your own time zone
   const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
@@ -1300,6 +1300,11 @@ function dashboardApp(COLUMNS, showLoadError) {
 
   // progress: one chart, rating or score
   function renderProgress() {
+    // all modes: one rating chart with every mode's line plus overall, so 'mode rating' and 'overall rating' become one button
+    const allView = mode === 'all', progressView = allView && progressViewPicked === 'overall' ? 'rating' : progressViewPicked;
+    root.querySelector('[data-prog="overall"]').hidden = allView;
+    root.querySelector('[data-prog="rating"]').textContent = allView ? 'rating' : 'mode rating';
+    root.querySelectorAll('[data-prog]').forEach(button => button.classList.toggle('pt-on', button.dataset.prog === progressView));
     const { since, rounds: shownRounds, scores } = view, shown = view.ratings.filter(hasRating); // rating lines: rated duels only
     const allModes = ratings.filter(rating => rating.time >= since && rating.ratingAfter != null && rating.ratingBefore != null); // overall rating: every mode
     const empty = progressView === 'overall' ? allModes.length < 2 : progressView === 'score' ? shownRounds.length < 2
@@ -1308,7 +1313,17 @@ function dashboardApp(COLUMNS, showLoadError) {
     const points = progressView === 'score' ? shownRounds.length : progressView === 'overall' ? allModes.length : progressView === 'winrate' ? view.ratings.length : shown.length;
     el('prog-empty').firstChild.textContent = points === 1 ? 'one more and there\'s a line to draw.' : progressView === 'score' ? 'no rounds in these filters.' : 'no ranked duels in these filters.';
     const key = view.key + '|' + progressView;
-    if (progressView === 'winrate') { // rolling win rate over your last 20 duels in this mode
+    if (allView && progressView === 'rating') {
+      // one point per rated duel; each mode's line holds its last rating between that mode's duels
+      const last = {}, MODE_COLORS = { moving: palette.peach, nm: palette.mint, nmpz: palette.pink };
+      const points = thin(allModes.map(rating => { if (rating.modeRatingAfter != null) last[rating.mode] = rating.modeRatingAfter; return { rating, ...last }; }), 400);
+      const legend = { display: true, position: 'top', align: 'end', labels: { usePointStyle: true, pointStyle: 'circle', boxWidth: 6, boxHeight: 6, color: token('muted'), font: { size: 11 } } };
+      const tooltip = { ...CHART_OPTIONS.plugins.tooltip, callbacks: { label: item => ` ${item.dataset.label} ${formatInt(item.parsed.y)}` } };
+      chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, legend, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
+        data: { labels: points.map(p => shortDate(p.rating.time)), datasets: [
+          ...MODES.map(m => ({ ...line(m, points.map(p => p[m] ?? null), MODE_COLORS[m]), borderWidth: 1.5, tension: 0 })),
+          { ...line('overall', points.map(p => p.rating.ratingAfter), palette.lav), borderWidth: 2.5 }] } });
+    } else if (progressView === 'winrate') { // rolling win rate over your last 20 duels in this mode
       const windowSize = 20, points = thin(view.ratings.map((rating, i) => ({ rating, i })), 400); // every duel, rated or not
       const rates = rollingMean(view.ratings.map(rating => rating.win ? 100 : 0), windowSize);
       const tooltip = { ...CHART_OPTIONS.plugins.tooltip, callbacks: { label: item => ` ${Math.round(item.parsed.y)}% of the last ${Math.min(points[item.dataIndex].i + 1, windowSize)} duels` } };
@@ -1514,7 +1529,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   segmented('data-mode', value => { mode = value; window.__pinsightMode = { mode: value, last: latestId }; renderAll(); });
   root.querySelector(`[data-mode="${mode}"]`).classList.add('pt-on');
   segmented('data-range', value => { range = value; renderAll(); savePrefs(); });
-  segmented('data-prog', value => { progressView = value; renderProgress(); savePrefs(); });
+  segmented('data-prog', value => { progressViewPicked = value; renderProgress(); savePrefs(); });
   segmented('data-dres', value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
   segmented('data-dopp', value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
   segmented('data-practice', value => { practiceSource = value; renderPractice(); savePrefs(); });
@@ -1522,7 +1537,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   segmented('data-mapview', value => { mapView = value; applyMapView(); savePrefs(); });
   segmented('data-heatsize', value => { heatSize = value; heatKm = HEAT_SIZES[value]; applyMapView(); savePrefs(); });
   // the saved picks, highlighted
-  for (const [attribute, value] of [['data-range', range], ['data-prog', progressView], ['data-dres', duelResult], ['data-dopp', duelOpponent],
+  for (const [attribute, value] of [['data-range', range], ['data-prog', progressViewPicked], ['data-dres', duelResult], ['data-dopp', duelOpponent],
     ['data-practice', practiceSource], ['data-ccm', countryMetric], ['data-mapview', mapView], ['data-heatsize', heatSize]]) {
     root.querySelectorAll(`[${attribute}]`).forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
   }
