@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.5.0
+// @version      1.6.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -538,7 +538,7 @@ function build_dashboard(hidden = false) {
   const root = document.createElement('div');
   root.id = 'pt';
   root.className = (hidden ? 'pt-away pt-loading' : 'pt-loading') + (colorblind() ? ' pt-cb' : '');
-  const data = { ...read_tables(), hotkey: hotkey(), logging_on: logging_on(), colorblind: colorblind(), nick: account.nick };
+  const data = { ...read_tables(), bookmarks: get_saved('marks', []), hotkey: hotkey(), logging_on: logging_on(), colorblind: colorblind(), nick: account.nick };
   root.innerHTML = `<style>${CSS}</style>${HTML}
     <script type="application/json" id="pt-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
   document.body.append(root);
@@ -648,15 +648,22 @@ window.addEventListener('message', event => {
     case 'restore': {
       const game_ids = [...new Set((Array.isArray(message.R) ? message.R : []).map(row => row?.[ROUND.game_id]).filter(id => typeof id === 'string'))];
       save_rows(message);
+      if (Array.isArray(message.bookmarks)) set_saved('marks', [...new Set([...get_saved('marks', []), ...message.bookmarks.filter(key => typeof key === 'string')])]);
       if (get_session()) { game_ids.forEach(queue_upload); sync_soon(0); }
       dashboard_stale = true; open_dashboard();
       break;
     }
     case 'backed_up': set_saved('sincebk', 0); break;
+    case 'bookmark': { // bookmarked rounds live only in this browser (and in downloads), not in the cloud copy
+      const marks = new Set(get_saved('marks', []));
+      if (typeof message.key === 'string') message.on ? marks.add(message.key) : marks.delete(message.key);
+      set_saved('marks', [...marks]);
+      break;
+    }
     case 'retry_skipped': set_saved('done', {}); toast('skipped duels forgotten. run an import to recheck them.'); break;
     case 'delete_local':
       // the sync cursor stays, so the cloud copy isn't pulled straight back ('lastbk' is from older versions)
-      for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged']) delete_saved(name);
+      for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged', 'marks']) delete_saved(name);
       set_saved('imported500', Date.now()); // don't refill it straight away; import is a button away
       dashboard_stale = true; open_dashboard(); toast('pinsight data in this browser deleted.');
       break;
@@ -790,6 +797,8 @@ function dashboard_app(COLUMNS) {
   const app_id = Math.random(); // tells this dashboard apart from a newer one sharing the map
   let closed = false, map_note = '', map, charts = {}, worst = [];
   let range_days = 0, sort_by = 'lost', sort_dir = 1, country_metric = 'hit', progress_view = 'rating', selected_game = '', selected_round = null;
+  let duel_result = 'all', duel_opponent = 'any', practice_source = 'worst';
+  const bookmarks = new Set(data.bookmarks || []), round_key = round => `${round.game_id}:${round.time}`;
   // always one mode (moving vs nm vs nmpz are too different to pool): your latest duel's; one you pick sticks (in this tab) until your next duel
   const MODES = ['moving', 'nm', 'nmpz'], latest_id = ratings.at(-1)?.game_id, chosen = window.__pinsight_mode;
   let mode = chosen && chosen.last === latest_id ? chosen.mode : ratings.at(-1)?.mode || 'moving';
@@ -798,8 +807,18 @@ function dashboard_app(COLUMNS) {
 
   // ---------- charts ----------
   // a chart is only rebuilt when what it shows changed (its key), not for every redraw
+  // x labels: about 6, evenly spaced, and never the same date twice (a busy day has many points under one date)
+  const spaced_labels = (labels, max = 6) => {
+    const shown = labels.map(() => ''), step = Math.max(1, Math.ceil(labels.length / max));
+    for (let i = 0, last = -Infinity; i < labels.length; i++) {
+      if (i - last >= step && (last < 0 || labels[i] !== labels[last])) { shown[i] = labels[i]; last = i; }
+    }
+    return shown;
+  };
   const chart = (id, key, config) => {
     if (charts[id]?.key === key) return;
+    const shown = spaced_labels(config.data.labels), x = config.options.scales.x;
+    config.options.scales.x = { ...x, ticks: { ...x.ticks, autoSkip: false, maxRotation: 0, callback: (_, i) => shown[i] } };
     charts[id]?.destroy(); charts[id] = Object.assign(new Chart(el(id), config), { key });
   };
   const forget_charts = () => { for (const c of Object.values(charts)) c.key = null; }; // theme or fonts changed: redraw them all
@@ -901,9 +920,7 @@ function dashboard_app(COLUMNS) {
     render_best_worst();
     render_country_table();
     render_progress();
-    render_worst_export();
-    el('n-max').textContent = view.rounds.length.toLocaleString();
-    if (view.rounds.length && +el('n').value > view.rounds.length) el('n').value = view.rounds.length; // never "50 of 27"
+    render_practice();
     render_duel_list();
     root.classList.remove('pt-loading');
   }
@@ -917,6 +934,11 @@ function dashboard_app(COLUMNS) {
     el('elo-title').textContent = `${mode} rating`;
     el('elo-now').textContent = last ? format_int(rating_after(last)) : '–';
     el('elo-d').innerHTML = last ? `${arrow(last_change)} last duel` : `no ranked ${mode} duels${range_days ? ' in this range' : ' yet'}`;
+    const midnight = new Date(Date.now()).setHours(0, 0, 0, 0) / 1e3, today = ratings.filter(rating => rating.mode === mode && rating.time >= midnight);
+    const won_today = today.filter(rating => rating.win).length, today_change = today.length ? rating_after(today.at(-1)) - rating_before(today[0]) : 0;
+    el('elo-today').innerHTML = today.length
+      ? `today <b>${count(today.length, 'duel')}</b> · ${won_today}–${today.length - won_today} · <span class="${tone(today_change)}">${signed(today_change)}</span>`
+      : 'no duels today';
     el('elo-modes').innerHTML = MODES.map((m, i) =>
       `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${[palette.peach, palette.mint, palette.pink][i]}" title="show ${m}"><span>${m}</span><b class="tabular">${current_mode_ratings[m] != null ? format_int(current_mode_ratings[m]) : '–'}</b></button>`).join('');
     const this_week = shown.filter(rating => rating.time > Date.now() / 1e3 - 7 * 86400);
@@ -936,7 +958,7 @@ function dashboard_app(COLUMNS) {
       kpi('win rate', percent(wins, shown_duels.length), shown_duels.length ? `${wins}–${shown_duels.length - wins}` : ''),
       kpi('avg score', shown.length ? format_int(average) : '–', scores.length > 75 ? `${arrow(recent_change)} last 50` : ''),
       kpi('rounds won', percent(duel_rounds.filter(r => r.my_score > r.their_score).length, duel_rounds.length), duel_rounds.length ? `of ${duel_rounds.length.toLocaleString()}` : ''),
-      kpi('4,500+', percent(scores.filter(x => x >= 4500).length, shown.length), shown.length ? count(shown.filter(round => round.km < 1).length, 'perfect 5k') : ''),
+      kpi('4,500+', percent(scores.filter(x => x >= 4500).length, shown.length), (perfect => perfect ? count(perfect, 'perfect 5k') : '')(shown.filter(round => round.km < 1).length)),
       kpi('vs opponent', duel_rounds.length ? signed(Math.round(mean(duel_rounds.map(r => r.my_score - r.their_score)))) : '–', duel_rounds.length ? 'avg points per round' : ''),
       kpi('right country', percent(tagged.filter(round => round.guess_country === round.country).length, tagged.length), ''),
     ].join('');
@@ -1023,7 +1045,8 @@ function dashboard_app(COLUMNS) {
   };
   function render_best_worst() {
     const metric = METRICS[country_metric], countries = view.countries;
-    const min_rounds = Math.min(5, max_of(countries.map(x => x.n), 1));
+    // a country needs enough rounds to be ranked: at least 5, more as your history grows (√rounds / 2: 9 at 350 rounds, 20 at 1,600)
+    const min_rounds = Math.min(max_of(countries.map(x => x.n), 1), Math.max(5, Math.round(Math.sqrt(view.rounds.length) / 2)));
     const ranked = countries.filter(x => x.n >= min_rounds && x.code && metric.get(x) != null)
       .sort((a, b) => (metric.higher_is_better ? 1 : -1) * (metric.get(b) - metric.get(a)) || b.n - a.n);
     const max = max_of(ranked.map(metric.get), 1);
@@ -1074,10 +1097,17 @@ function dashboard_app(COLUMNS) {
   function render_progress() {
     const { since, ratings: shown, rounds: shown_rounds, scores } = view;
     const all_modes = ratings.filter(rating => rating.time >= since); // overall rating: every mode
-    const empty = progress_view === 'rating' ? shown.length < 2 : progress_view === 'overall' ? all_modes.length < 2 : shown_rounds.length < 2;
+    const empty = progress_view === 'overall' ? all_modes.length < 2 : progress_view === 'score' ? shown_rounds.length < 2 : shown.length < 2;
     el('prog-empty').hidden = !empty; el('prog').style.visibility = empty ? 'hidden' : '';
     const key = view.key + '|' + progress_view;
-    if (progress_view !== 'score') {
+    if (progress_view === 'winrate') { // rolling win rate over your last 20 duels in this mode
+      const window_size = 20, points = thin(shown.map((rating, i) => ({ rating, i })), 400);
+      const rates = rolling_mean(shown.map(rating => rating.win ? 100 : 0), window_size);
+      const tooltip = { ...CHART_OPTIONS.plugins.tooltip, callbacks: { label: item => ` ${Math.round(item.parsed.y)}% of the last ${Math.min(points[item.dataIndex].i + 1, window_size)} duels` } };
+      chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, tooltip },
+        scales: axes('duels, oldest → newest', `win rate, last ${window_size} duels`, { min: 0, max: 100, ticks: { ...CHART_OPTIONS.scales.y.ticks, callback: v => v + '%' } }) },
+        data: { labels: points.map(p => short_date(p.rating.time)), datasets: [line('win rate', points.map(p => rates[p.i]), palette.mint, palette.mint + '1c')] } });
+    } else if (progress_view !== 'score') {
       // one evenly spaced point per logged duel (its rating after). every duel also stores the rating before it: when that
       // doesn't match the previous logged duel's "after", the rating moved in between (decay, or a duel pinsight didn't log),
       // so the step into that duel is drawn dotted. the difference is never counted as a duel's result
@@ -1100,16 +1130,32 @@ function dashboard_app(COLUMNS) {
     }
   }
 
-  // practice map: the n worst rounds in the filters
-  function render_worst_export() {
-    worst = view.rounds.slice().sort((a, b) => a.score - b.score).slice(0, +el('n').value || 0);
+  // practice map, with the filters at the top (so one mode per map): your n worst rounds, or every round you bookmarked
+  function render_practice() {
+    const bookmarked = practice_source === 'bookmarked';
+    const pool = bookmarked ? view.rounds.filter(round => bookmarks.has(round_key(round))) : view.rounds;
+    if (!bookmarked && pool.length && +el('n').value > pool.length) el('n').value = pool.length; // never "50 of 27"
+    worst = bookmarked ? pool : pool.slice().sort((a, b) => a.score - b.score).slice(0, +el('n').value || 0);
+    el('n').closest('.pt-field').hidden = bookmarked;
+    el('n-max').textContent = pool.length.toLocaleString();
     el('export').disabled = !worst.length;
+    el('practice-note').textContent = bookmarked
+      ? (pool.length ? `${count(pool.length, 'bookmarked round')} in ${mode}, as a map file for the geoguessr map maker.` : `no bookmarked ${mode} rounds yet. click a dot on the map, then ☆ bookmark.`)
+      : `your worst ${mode} rounds as a map file for the geoguessr map maker.`;
   }
 
   // duel history: hp by round. every duel fills the full width, one equal step per round (the duration is in the text);
   // hp drops where each round ends, and a faint tick marks every round boundary
+  const opponent_gap = duel => { // their rating minus yours, when both are known
+    const rating = rating_of[duel.game_id], mine = duel.my_rating ?? rating?.rating_before, theirs = duel.their_rating ?? rating?.their_rating;
+    return mine != null && theirs != null ? theirs - mine : null;
+  };
+  const DUEL_FILTERS = {
+    all: () => true, win: duel => duel.win, loss: duel => !duel.win,
+    any: () => true, higher: duel => opponent_gap(duel) > 0, lower: duel => opponent_gap(duel) < 0,
+  };
   function render_duel_list() {
-    duel_rows = view.duels.slice().reverse();
+    duel_rows = view.duels.filter(duel => DUEL_FILTERS[duel_result](duel) && DUEL_FILTERS[duel_opponent](duel)).reverse();
     render_duel_page();
   }
   function render_duel_page() {
@@ -1128,7 +1174,7 @@ function dashboard_app(COLUMNS) {
         <span class="pt-opp">${ratings_vs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
     }).join('') + (duel_rows.length > DUEL_PAGE_SIZE ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_PAGE_SIZE - page_rows.length) : '') ||
-      empty_box('play a ranked duel and it shows up here.');
+      empty_box(view.duels.length ? 'no duels match these filters.' : 'play a ranked duel and it shows up here.');
   }
 
   // ---------- selection: a round (click a dot) or a whole duel (click a duel) ----------
@@ -1137,6 +1183,16 @@ function dashboard_app(COLUMNS) {
     el('pinfo').innerHTML = `<div class="pt-pmain"><div class="pt-ptitle">${title}</div>${sub}</div><div class="pt-pstats">${stats.join('')}</div>
       ${link}<button class="pt-pclose" data-unpick aria-label="close" title="close (esc)">✕</button>`;
   };
+  const bookmark_button = round => bookmarks.has(round_key(round))
+    ? '<button class="pt-btn pt-sm pt-sec pt-marked" type="button" data-bookmark title="remove from your bookmarked rounds">★ bookmarked</button>'
+    : '<button class="pt-btn pt-sm pt-sec" type="button" data-bookmark title="save this round for a practice map">☆ bookmark</button>';
+  function toggle_bookmark(round) {
+    const key = round_key(round), on = !bookmarks.has(key);
+    on ? bookmarks.add(key) : bookmarks.delete(key);
+    send({ pt: 'bookmark', key, on });
+    el('pinfo').querySelector('[data-bookmark]').outerHTML = bookmark_button(round);
+    render_practice();
+  }
   function show_round(round) {
     selected_round = round;
     const missed = round.guess_country && round.guess_country !== round.country;
@@ -1145,7 +1201,7 @@ function dashboard_app(COLUMNS) {
       `${round.guess_country ? `<div class="pt-pguess ${missed ? 'pt-miss' : 'pt-hit'}">${missed ? `${flag(round.guess_country)}you guessed ${country_name(round.guess_country)}` : 'right country'}</div>` : ''}
        <span class="pt-label">${when(round.time)} · ${escape_html(round.mode)}</span>`,
       [stat('score', `<i class="pt-sw" style="background:${score_rgb(round)}"></i>${format_int(round.score)}`), stat('off by', `${format_int(round.km)} km`), stat('time', `${round.seconds}s`)],
-      `<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${street_view}">open in google maps ↗</a>`);
+      `<div class="pt-row pt-pactions">${bookmark_button(round)}<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${street_view}">open in google maps ↗</a></div>`);
     draw_selection();
   }
   function show_game() {
@@ -1180,7 +1236,10 @@ function dashboard_app(COLUMNS) {
     selected_round = null;
     draw_selection();
   }
-  el('pinfo').addEventListener('click', event => { if (event.target.closest('[data-unpick]')) deselect(); });
+  el('pinfo').addEventListener('click', event => {
+    if (event.target.closest('[data-unpick]')) deselect();
+    if (event.target.closest('[data-bookmark]') && selected_round) toggle_bookmark(selected_round);
+  });
   const on_escape = event => {
     if (event.key !== 'Escape' || root.classList.contains('pt-away') || el('detail').classList.contains('pt-idle') || event.target.closest?.('input,textarea')) return;
     event.preventDefault(); event.stopPropagation();
@@ -1208,6 +1267,9 @@ function dashboard_app(COLUMNS) {
   root.querySelector(`[data-mode="${mode}"]`).classList.add('pt-on');
   segmented('data-range', value => { range_days = +value; render_all(); });
   segmented('data-prog', value => { progress_view = value; render_progress(); });
+  segmented('data-dres', value => { duel_result = value; duel_page = 0; render_duel_list(); });
+  segmented('data-dopp', value => { duel_opponent = value; duel_page = 0; render_duel_list(); });
+  segmented('data-practice', value => { practice_source = value; render_practice(); });
   segmented('data-ccm', value => { country_metric = value; render_best_worst(); });
   root.querySelector(`[data-cb="${data.colorblind ? 1 : 0}"]`).classList.add('pt-on');
   segmented('data-cb', value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forget_charts(); render_all(); });
@@ -1220,11 +1282,11 @@ function dashboard_app(COLUMNS) {
     sort_dir = sort_by === th.dataset.s ? -sort_dir : 1; sort_by = th.dataset.s; table_page = 0;
     render_country_table();
   });
-  el('n').onchange = render_worst_export;
+  el('n').onchange = render_practice;
 
-  el('export').onclick = () => download(`pinsight-worst-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · worst locations`,
+  el('export').onclick = () => download(`pinsight-${mode}-${practice_source}-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · ${practice_source === 'bookmarked' ? 'bookmarked' : 'worst'} · ${mode}`,
     customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
-  el('backup').onclick = () => { download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: data.R, E: data.E, U: data.U }); send({ pt: 'backed_up' }); };
+  el('backup').onclick = () => { download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] }); send({ pt: 'backed_up' }); };
   el('backup').disabled = !rounds.length;
   // shortcut: click, then press the key you want (esc cancels)
   const show_hotkey = () => { el('hotkey').textContent = data.hotkey; el('close').title = `close (${data.hotkey})`; };
@@ -1253,7 +1315,7 @@ function dashboard_app(COLUMNS) {
   el('restore').onchange = async event => {
     const file = event.target.files[0];
     if (!file) return;
-    try { const backup = JSON.parse(await file.text()); send({ pt: 'restore', R: backup.R, E: backup.E, U: backup.U }); }
+    try { const backup = JSON.parse(await file.text()); send({ pt: 'restore', R: backup.R, E: backup.E, U: backup.U, bookmarks: backup.bookmarks }); }
     catch { el('stat').textContent = "couldn't read that file. pick a pinsight backup."; }
   };
   el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${rounds.length.toLocaleString()} rounds saved in this browser`;
@@ -1357,6 +1419,7 @@ const HTML = `
       <article class="pt-card">
         <header class="pt-ch"><h3 id="pt-elo-title">ranked rating</h3><div class="pt-modes" id="pt-elo-modes"></div></header>
         <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-elo-now">–</div><div class="pt-muted tabular" id="pt-elo-d"></div></div>
+        <p class="pt-meta tabular pt-todayline" id="pt-elo-today"></p>
         <div class="pt-duo" id="pt-elo-foot"></div>
       </article>
       <article class="pt-card pt-kpis" id="pt-stats"></article>
@@ -1366,7 +1429,7 @@ const HTML = `
         <header class="pt-ch"><h3>progress</h3><div class="pt-row"><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
             <p>one point per logged duel: your rating after it. points are evenly spaced, not by date.</p>
             <p><b>dotted</b>: the step into a duel whose starting rating doesn't match where the previous logged duel ended. the difference happened in between: decay, or a duel pinsight didn't log. it's never counted as a duel's result.</p></div></details>
-          <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button></div></div></header>
+          <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></div></header>
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden>no ranked duels in these filters.</p></div>
       </article>
       <article class="pt-card">
@@ -1381,7 +1444,9 @@ const HTML = `
   <section class="pt-section"><h2>duels</h2>
     <article class="pt-card">
       <header class="pt-ch"><h3>duel history</h3>
-        <div class="pt-row"><div class="pt-row pt-key"><i style="background:var(--p-mint)"></i><span class="pt-meta">you</span><i style="background:var(--p-pink)"></i><span class="pt-meta">them</span></div>
+        <div class="pt-row"><div class="pt-seg pt-sm"><button data-dres="all" class="pt-on">all</button><button data-dres="win">wins</button><button data-dres="loss">losses</button></div>
+        <div class="pt-seg pt-sm"><button data-dopp="any" class="pt-on">any opponent</button><button data-dopp="higher" title="opponents rated above you">higher rated</button><button data-dopp="lower" title="opponents rated below you">lower rated</button></div>
+        <div class="pt-row pt-key"><i style="background:var(--p-mint)"></i><span class="pt-meta">you</span><i style="background:var(--p-pink)"></i><span class="pt-meta">them</span></div>
         <div class="pt-pager" id="pt-duel-pages" hidden></div></div></header>
       <div id="pt-duels"></div>
     </article>
@@ -1429,8 +1494,8 @@ const HTML = `
           <div class="pt-set"><div><h3>delete data in this browser</h3><p class="pt-note">removes every duel saved here. your cloud copy isn't touched: sync now brings it back.</p></div>
             <button class="pt-btn pt-sm pt-danger-btn" type="button" id="pt-wipe">delete</button></div>
         </article>
-        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>practice</h3></header>
-          <div class="pt-set"><div><h3>practice map</h3><p class="pt-note">your worst rounds (with the filters at the top) as a map file for the geoguessr map maker.</p></div>
+        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>practice</h3><div class="pt-seg pt-sm"><button data-practice="worst" class="pt-on">worst rounds</button><button data-practice="bookmarked">bookmarked</button></div></header>
+          <div class="pt-set"><div><h3>practice map</h3><p class="pt-note" id="pt-practice-note"></p></div>
             <div class="pt-row"><label class="pt-field"><input id="pt-n" type="number" value="50" min="1"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-export">export</button></div></div>
         </article>
@@ -1692,7 +1757,9 @@ const CSS = `
 #pt .pt-idle .pt-pinfo{display:none}
 #pt .pt-idle .pt-dempty{display:block}
 #pt .pt-pinfo{position:relative;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) auto;align-items:center;gap:24px;padding:18px 60px 18px 20px}
-#pt .pt-pinfo>.pt-btn{align-self:center}
+#pt .pt-pinfo>.pt-btn,#pt .pt-pactions{align-self:center}#pt .pt-pactions{flex-wrap:nowrap}
+#pt .pt-btn.pt-marked{color:var(--p-yellow)}
+#pt .pt-todayline{margin-top:-6px}#pt .pt-todayline b{color:var(--muted);font-weight:500}
 #pt .pt-pmain{display:flex;flex-direction:column;gap:6px;min-width:0}
 #pt .pt-ptitle{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:600;letter-spacing:-.02em}
 #pt .pt-pstats{display:grid;grid-template-columns:1.2fr 1.3fr .8fr;gap:16px;padding:0 24px;border-left:1px solid var(--line);border-right:1px solid var(--line)}
