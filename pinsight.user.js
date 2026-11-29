@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.18.2
+// @version      1.18.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1128,6 +1128,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('cal-m').innerHTML = months.map(([column, label]) => `<span style="grid-column:${column + 1}">${label}</span>`).join('');
     el('streak').textContent = current;
     el('cal-key').hidden = calendarColors !== 'results';
+    el('cal').classList.toggle('pt-results', calendarColors === 'results');
     el('cal-sum').innerHTML = daysPlayed.length ? `best <b>${best}</b> · <b>${daysPlayed.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
   }
 
@@ -1146,7 +1147,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     // a short list: the day's numbers, then a row per mode played
     const row = (label, value) => `<div class="pt-dayrow"><span>${label}</span><b class="tabular">${value}</b></div>`;
     const date = WEEKDAY_DATE(day * 864e5).toLowerCase();
-    el('cal-day').innerHTML = `<div class="pt-dayhead"><b>${day === today ? 'today' : date}</b>${day === today ? `<span class="pt-meta">${date}</span>` : '<button class="pt-link" type="button" data-today>today</button>'}</div>
+    el('cal-day').innerHTML = `<div class="pt-dayhead"><b>${day === today ? 'today' : date}</b>${day === today ? `<span class="pt-meta">${date}</span>` : ''}</div>
       ${!dayDuels.length ? emptyBox(day === today ? 'no duels yet today.' : 'no duels saved for this day.') : [
         row('record', `${wins}–${dayDuels.length - wins}<span class="pt-dim"> · ${Math.round(100 * wins / dayDuels.length)}%</span>`),
         row('avg score', scores.length ? formatInt(mean(scores)) : '–'),
@@ -1167,7 +1168,6 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderDay();
     setUtcDay(day); // duel history follows the picked day
   });
-  el('cal-day').addEventListener('click', event => { if (event.target.closest('[data-today]')) { pickedDay = null; renderDay(); setUtcDay(null); } });
 
   // map: every round as a dot colored by how far off you were (a focused duel only changes the map, not the stats).
   // 5ks are gold; a picked duel's dots are bigger and carry their round number
@@ -2159,7 +2159,8 @@ const CSS = `
 #pt .pt-modebar+.pt-dayrow{border-top:0}
 #pt .pt-dayrow>span{display:flex;align-items:center;gap:8px;color:var(--muted)}#pt .pt-dayrow b{font-weight:600;white-space:nowrap}
 #pt .pt-cal .pt-today{outline:1px solid var(--subtle);outline-offset:1px}
-#pt .pt-l1{background:color-mix(in srgb,var(--p-lav) 22%,transparent)!important}#pt .pt-l2{background:color-mix(in srgb,var(--p-lav) 44%,transparent)!important}#pt .pt-l3{background:color-mix(in srgb,var(--p-lav) 69%,transparent)!important}#pt .pt-l4{background:var(--p-lav)!important}
+#pt .pt-l1{background:color-mix(in srgb,var(--p-lav) 34%,transparent)!important}#pt .pt-l2{background:color-mix(in srgb,var(--p-lav) 58%,transparent)!important}#pt .pt-l3{background:color-mix(in srgb,var(--p-lav) 80%,transparent)!important}
+#pt .pt-cal.pt-results i[style]{filter:saturate(1.7) contrast(1.1)} /* the pastel ramp, pushed so good and bad days read apart */#pt .pt-l4{background:var(--p-lav)!important}
 #pt #pt-cal-sum b{color:var(--fg);font-weight:600}
 
 /* lists: duels + countries share one row rhythm */
@@ -2269,7 +2270,7 @@ const CSS = `
 #pt .pt-float{position:absolute;z-index:2}
 #pt .pt-tl{top:12px;left:12px}
 #pt .pt-legend{box-shadow:var(--sh);display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
-#pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px}
+#pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px;filter:saturate(1.7) contrast(1.1)}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
 #pt .pt-detail{height:var(--map-h);overflow-y:auto;border-left:1px solid var(--line);background:var(--surface)} /* the summary sits beside the map, scrolling on its own */
 #pt .pt-dempty{display:none;height:100%;align-items:center;justify-content:center;padding:24px}
