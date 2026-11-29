@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.11.0
+// @version      1.12.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -877,9 +877,12 @@ function dashboardApp(COLUMNS, showLoadError) {
   };
   const RANGE_TEXT = { today: ' today', week: ' this week', season: ' this season', 90: ' in the last 90 days', all: '' };
   const bookmarks = new Set(data.bookmarks || []), roundKey = round => `${round.gameId}:${round.time}`;
-  // always one mode (moving vs nm vs nmpz are too different to pool): your latest duel's; one you pick sticks (in this tab) until your next duel
+  // one mode, or all of them pooled ('all': the overall rating stands in for the mode's). opens on your latest duel's mode;
+  // one you pick sticks (in this tab) until your next duel
   const MODES = ['moving', 'nm', 'nmpz'], latestId = ratings.at(-1)?.gameId, chosen = window.__pinsightMode;
   let mode = chosen && chosen.last === latestId ? chosen.mode : ratings.at(-1)?.mode || 'moving';
+  const inMode = row => mode === 'all' || row.mode === mode;
+  const modeWord = () => mode === 'all' ? '' : mode + ' '; // 'no ranked nm duels' / 'no ranked duels'
   // what the filters at the top select; recomputed only when mode or range change
   let view = null;
 
@@ -998,7 +1001,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (!window.Chart || closed) return;
     readPalette(); colorCache.clear();
     const since = rangeStart();
-    const inView = row => row.time >= since && row.mode === mode;
+    const inView = row => row.time >= since && inMode(row);
     view = { since, rounds: rounds.filter(inView), ratings: ratings.filter(inView), duels: duels.filter(inView) };
     view.scores = view.rounds.map(round => round.score);
     view.countries = countryStats(view.rounds);
@@ -1018,18 +1021,19 @@ function dashboardApp(COLUMNS, showLoadError) {
   }
 
   // overview: the selected mode's own rating, plus every mode's current rating
-  const ratingAfter = rating => rating.modeRatingAfter ?? rating.ratingAfter, ratingBefore = rating => rating.modeRatingBefore ?? rating.ratingBefore;
+  const ratingAfter = rating => mode === 'all' ? rating.ratingAfter : rating.modeRatingAfter ?? rating.ratingAfter;
+  const ratingBefore = rating => mode === 'all' ? rating.ratingBefore : rating.modeRatingBefore ?? rating.ratingBefore;
   const hasRating = rating => ratingAfter(rating) != null && ratingBefore(rating) != null; // bronze / silver duels have none
   const currentModeRatings = {}; // each mode's latest rating, whatever the filters
   for (const rating of ratings) if (rating.modeRatingAfter != null) currentModeRatings[rating.mode] = rating.modeRatingAfter;
   function renderRatingCard() {
     const shown = view.ratings.filter(hasRating), last = shown.at(-1), lastChange = last ? ratingAfter(last) - ratingBefore(last) : 0;
-    el('elo-title').textContent = `${mode} rating`;
+    el('elo-title').textContent = mode === 'all' ? 'overall rating' : `${mode} rating`;
     el('elo-now').textContent = last ? formatInt(ratingAfter(last)) : '–';
     el('elo-d').innerHTML = last ? `${arrow(lastChange)} last duel`
       : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.'
-      : !ratings.length ? 'no duels yet. hit import duels to grab your recent ones.' : `no ranked ${mode} duels${range === 'all' ? ' yet' : RANGE_TEXT[range]}`;
-    const midnight = utcDayStart(), today = ratings.filter(rating => rating.mode === mode && rating.time >= midnight);
+      : !ratings.length ? 'no duels yet. hit import duels to grab your recent ones.' : `no ranked ${modeWord()}duels${range === 'all' ? ' yet' : RANGE_TEXT[range]}`;
+    const midnight = utcDayStart(), today = ratings.filter(rating => inMode(rating) && rating.time >= midnight);
     const ratedToday = today.filter(hasRating), wonToday = today.filter(rating => rating.win).length;
     const todayChange = ratedToday.length ? ratingAfter(ratedToday.at(-1)) - ratingBefore(ratedToday[0]) : null;
     el('elo-today').innerHTML = today.length
@@ -1037,11 +1041,12 @@ function dashboardApp(COLUMNS, showLoadError) {
       : ratings.length ? 'no duels today' : '';
     el('elo-modes').innerHTML = MODES.map((m, i) =>
       `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${[palette.peach, palette.mint, palette.pink][i]}" title="show ${m}"><span>${m}</span><b class="tabular">${currentModeRatings[m] != null ? formatInt(currentModeRatings[m]) : '–'}</b></button>`).join('');
-    const weekStart = utcWeekStart(), thisWeek = ratings.filter(rating => rating.mode === mode && hasRating(rating) && rating.time >= weekStart); // whatever the range
+    const weekStart = utcWeekStart(), thisWeek = ratings.filter(rating => inMode(rating) && hasRating(rating) && rating.time >= weekStart); // whatever the range
     const weekChange = thisWeek.length ? ratingAfter(thisWeek.at(-1)) - ratingBefore(thisWeek[0]) : 0;
     el('elo-foot').innerHTML = stat('peak', shown.length ? formatInt(maxOf(shown.map(ratingAfter))) : '–') +
       stat('this week', thisWeek.length ? signed(weekChange) : '–', thisWeek.length ? tone(weekChange) : '') +
-      stat('overall rating', (last => last ? formatInt(last.ratingAfter) : '–')(ratings.findLast(rating => rating.ratingAfter != null))); // across modes, as geoguessr shows it
+      (mode === 'all' ? stat('duels', formatInt(view.ratings.length)) // the big number already is the overall rating
+        : stat('overall rating', (last => last ? formatInt(last.ratingAfter) : '–')(ratings.findLast(rating => rating.ratingAfter != null)))); // across modes, as geoguessr shows it
   }
 
   // overview: the numbers
@@ -1288,10 +1293,10 @@ function dashboardApp(COLUMNS, showLoadError) {
       const overall = progressView === 'overall', source = overall ? allModes : shown;
       const after = overall ? rating => rating.ratingAfter : ratingAfter, before = overall ? rating => rating.ratingBefore : ratingBefore;
       const points = thin(source.map((rating, i) => ({ rating, y: after(rating), gap: i ? before(rating) - after(source[i - 1]) : 0 })), 400);
-      const color = overall ? palette.lav : { moving: palette.peach, nm: palette.mint, nmpz: palette.pink }[mode];
+      const color = overall ? palette.lav : { moving: palette.peach, nm: palette.mint, nmpz: palette.pink, all: palette.lav }[mode];
       const tooltip = { ...CHART_OPTIONS.plugins.tooltip, filter: item => item.datasetIndex === 1, // the fill layer has no tooltip
         callbacks: { footer: ([item]) => { const p = item && points[item.dataIndex]; return p?.gap ? `${signed(p.gap)} since the last duel pinsight saw\n(decay, a new season, or a missed duel)` : ''; } } };
-      const values = points.map(p => p.y), label = overall ? 'overall rating' : `${mode} rating`;
+      const values = points.map(p => p.y), label = overall || mode === 'all' ? 'overall rating' : `${mode} rating`;
       chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
         data: { labels: points.map(p => shortDate(p.rating.time)),
           // a dashed segment splits chart.js's fill into strips, so the fill is its own borderless layer under the line
@@ -1315,8 +1320,8 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('n-max').textContent = pool.length.toLocaleString();
     el('export').disabled = !worst.length;
     el('practice-note').textContent = bookmarked
-      ? (pool.length ? `${count(pool.length, 'bookmarked round')} in ${mode}, as a map for the geoguessr map maker.` : `no bookmarked ${mode} rounds yet. click a dot on the map and hit ☆ bookmark.`)
-      : `your worst ${mode} rounds, as a map for the geoguessr map maker.`;
+      ? (pool.length ? `${count(pool.length, 'bookmarked round')}${mode === 'all' ? '' : ` in ${mode}`}, as a map for the geoguessr map maker.` : `no bookmarked ${modeWord()}rounds yet. click a dot on the map and hit ☆ bookmark.`)
+      : `your worst ${modeWord()}rounds, as a map for the geoguessr map maker.${mode === 'all' ? ' pick a mode first to keep them apart.' : ''}`;
   }
 
   // duel history: hp by round. every duel fills the full width, one equal step per round (the duration is in the text);
@@ -1333,7 +1338,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   const pad2 = n => String(n).padStart(2, '0');
   const localDay = seconds => { const d = new Date(seconds * 1e3); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
   function renderDuelList() {
-    const pool = duelDay ? duels.filter(duel => duel.mode === mode && localDay(duel.time) === duelDay) : view.duels;
+    const pool = duelDay ? duels.filter(duel => inMode(duel) && localDay(duel.time) === duelDay) : view.duels;
     duelRows = pool.filter(duel => DUEL_FILTERS[duelResult](duel) && DUEL_FILTERS[duelOpponent](duel)).reverse();
     renderDuelPage();
   }
@@ -1353,7 +1358,7 @@ function dashboardApp(COLUMNS, showLoadError) {
         <span class="pt-opp">${ratingsVs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
     }).join('') + (duelRows.length > DUEL_PAGE_SIZE ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_PAGE_SIZE - pageRows.length) : '') ||
-      emptyBox(duelDay ? `no ${mode} duels on ${escapeHtml(duelDay)}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${mode} duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
+      emptyBox(duelDay ? `no ${modeWord()}duels on ${escapeHtml(duelDay)}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${modeWord()}duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
   }
 
   // more: guess time and rating gap, for the filters at the top
@@ -1645,7 +1650,7 @@ const HTML = `
 
   <div class="pt-filterbar">
     <div class="pt-filters pt-row">
-      <div class="pt-seg"><button data-mode="moving">moving</button><button data-mode="nm">nm</button><button data-mode="nmpz">nmpz</button></div>
+      <div class="pt-seg"><button data-mode="moving">moving</button><button data-mode="nm">nm</button><button data-mode="nmpz">nmpz</button><button data-mode="all" title="every mode together, with your overall rating">all</button></div>
       <button class="pt-chip pt-ccchip" id="pt-gchip" hidden title="clear duel"></button>
     </div>
     <div class="pt-row">
