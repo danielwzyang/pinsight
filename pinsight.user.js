@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.7.0
+// @version      1.7.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -497,15 +497,15 @@ function show_duel_result(game) {
 }
 
 // ---------- notices ----------
-// one stack in the top-left corner, out of the way of the game and its result screen (bottom-left while pinsight is open),
+// one stack in the bottom-left corner, clear of geoguessr's top bar and of pinsight's own,
 // styled like the dashboard. pointer-events:none, so a notice never takes a click from the game.
-const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;top:16px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;
+const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;
   pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
 #pt-notes .n{width:320px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);box-shadow:0 8px 24px -12px rgb(0 0 0/.6)}
 #pt-notes .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}
 #pt-notes .m{margin-top:2px;font-size:12px;color:#8e909a}
 #pt-notes .t{margin-top:10px;height:2px;border-radius:1px;background:rgb(255 255 255/.1);overflow:hidden}#pt-notes .t i{display:block;height:100%;background:#c4b2ff}
-#pt-notes .pos{color:#97e3c2}#pt-notes .neg{color:#f7a8c4}#pt-notes.in{top:auto;bottom:16px}#pt-notes.cb .pos{color:#6cb6ff}#pt-notes.cb .neg{color:#ffa35c}#pt-notes .tab{font-variant-numeric:tabular-nums}`;
+#pt-notes .pos{color:#97e3c2}#pt-notes .neg{color:#f7a8c4}#pt-notes.cb .pos{color:#6cb6ff}#pt-notes.cb .neg{color:#ffa35c}#pt-notes .tab{font-variant-numeric:tabular-nums}`;
 function show_note(head, meta = '', options = {}) { // head and meta are html: escape anything that isn't ours
   let stack = document.getElementById('pt-notes');
   if (!stack) {
@@ -513,7 +513,6 @@ function show_note(head, meta = '', options = {}) { // head and meta are html: e
     document.documentElement.append(stack = Object.assign(document.createElement('div'), { id: 'pt-notes' }));
   }
   stack.classList.toggle('cb', colorblind());
-  stack.classList.toggle('in', dashboard_open()); // pinsight open: bottom-left, so its own top bar stays clear
   let card = options.id && stack.querySelector(`[data-id="${options.id}"]`);
   if (!card) { card = document.createElement('div'); card.className = 'n'; if (options.id) card.dataset.id = options.id; stack.append(card); }
   card.innerHTML = `<div class="h">${head}</div>${meta ? `<div class="m">${meta}</div>` : ''}${options.bar != null ? `<div class="t"><i style="width:${options.bar}%"></i></div>` : ''}`;
@@ -537,13 +536,11 @@ function close_dashboard() { // also folds the sync panel, which drops the sign-
   const popup = document.getElementById('pt-syncpop');
   if (popup && !popup.hidden) { popup.hidden = true; render_sync_panel(); }
   dashboard()?.classList.add('pt-away');
-  document.getElementById('pt-notes')?.classList.remove('in');
 }
 function open_dashboard() {
   if (!account) return load_account(problem => account ? open_dashboard() : toast(problem || 'sign in to geoguessr first.'));
   if (dashboard_stale || !dashboard()) build_dashboard();
   dashboard().classList.remove('pt-away');
-  document.getElementById('pt-notes')?.classList.add('in');
   render_sync_panel();
   if (get_session()) sync().catch(() => {}).finally(render_sync_panel);
 }
