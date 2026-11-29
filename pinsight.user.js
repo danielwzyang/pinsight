@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.12.0
+// @version      1.12.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -864,8 +864,10 @@ function dashboardApp(COLUMNS, showLoadError) {
   let progressView = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
   let duelResult = oneOf(prefs.duelResult, ['all', 'win', 'loss'], 'all'), duelOpponent = oneOf(prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst'), mapView = oneOf(prefs.mapView, ['dots', 'density', 'score'], 'dots');
+  const HEAT_SIZES = { fine: 10, medium: 30, coarse: 80 }; // how far each round spreads on the ground, in km
+  let heatSize = oneOf(prefs.heatSize, Object.keys(HEAT_SIZES), 'medium'), heatKm = HEAT_SIZES[heatSize];
   let selectedGame = '', selectedRound = null, duelDay = '';
-  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView, duelResult, duelOpponent, practiceSource, mapView, n: +el('n').value || 50 } });
+  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView, duelResult, duelOpponent, practiceSource, mapView, heatSize, n: +el('n').value || 50 } });
   // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
   // only the labels on duels and rounds (and searching them) are in your own time zone
   const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
@@ -924,9 +926,10 @@ function dashboardApp(COLUMNS, showLoadError) {
   const closeApp = () => {
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
-    ['pts', 'lines', 'guesses', 'ring', 'heat'].forEach(source => put(source, [])); // nothing left drawing while closed
+    ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
     if (window.__pinsightMap?.app === appId) window.__pinsightMap.pick = null;
     closed = true;
+    map?.off('move', queueHeat); map?.off('resize', queueHeat); heatCanvas?.remove();
     document.removeEventListener('keydown', onEscape, true);
   };
   root.addEventListener('pt-close', closeApp);
@@ -942,11 +945,10 @@ function dashboardApp(COLUMNS, showLoadError) {
   // basemap: openfreemap vector tiles (free, no key), drawn with just what we need: land, water, borders, country names
   const mapStyle = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
-      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring', 'heat'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
+      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
     layers: [
       { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
-      { id: 'heat', type: 'fill', source: 'heat', layout: { visibility: 'none' }, paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false } },
       { id: 'borders', type: 'line', source: 'omt', 'source-layer': 'boundary',
         filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
         paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, .5, 6, 1.2] } },
@@ -1110,54 +1112,67 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderGameChip();
     applyMapView();
   }
-  // heatmap views, drawn as a raster: every round is splatted onto a fixed web-mercator grid (1024 cells for the world, about
-  // 40 km a cell at the equator) with a small gaussian, then each cell gets a stepped color. the grid is tied to the map,
-  // not the screen, so it looks the same at every zoom (just bigger cells). empty cells stay transparent.
+  // heatmap views, drawn on a canvas over the map: every round is a soft spot of a fixed size on the ground (heatKm), so zooming
+  // only magnifies the picture: spots never grow, shrink or merge differently. spots add up, then each pixel gets a color.
   // density: how many rounds are around there. score: how close you usually are around there (same colors as the dots).
-  // a picked duel always shows dots, so they stay clickable
+  // redrawn as the map moves. a picked duel always shows dots, so they stay clickable
   const rgbOf = hex => hex.match(/\w\w/g).map(x => parseInt(x, 16));
-  const HEAT_SIZE = 1024, HEAT_LAT = 85.0511, SIGMA = 2.5, KERNEL_R = 7, MIN_WEIGHT = .2;
-  const KERNEL = []; for (let dy = -KERNEL_R; dy <= KERNEL_R; dy++) for (let dx = -KERNEL_R; dx <= KERNEL_R; dx++) KERNEL.push([dx, dy, Math.exp(-(dx * dx + dy * dy) / (2 * SIGMA * SIGMA))]);
-  const mercatorY = lat => { const s = Math.sin(Math.max(-HEAT_LAT, Math.min(HEAT_LAT, lat)) * Math.PI / 180); return (.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * HEAT_SIZE; };
-  const DENSITY_ALPHA = [.6, .72, .82, .9, .95, 1];
+  // a round's spot is a gaussian heatKm wide (fine / medium / coarse). amounts are in lone-round peaks, and the density colors step at fixed amounts
+  // (≈ 1, 2, 4, 8, 16+ rounds on top of each other), so a place has the same color at every zoom
+  const DENSITY_STEPS = [.3, 1, 2, 4, 8, 16], DENSITY_ALPHA = [.6, .72, .82, .9, .95, 1];
   const densityBands = () => [palette.blue, palette.lav, palette.pink, palette.peach, palette.yellow, '#ffffff'].map((hex, i) => [...rgbOf(hex), DENSITY_ALPHA[i]]);
   const SCORE_BANDS = 8, scoreBands = () => Array.from({ length: SCORE_BANDS }, (_, i) => [...rampAt((i + .5) / SCORE_BANDS), .9]);
-  let heatKey = '';
-  // the grid → square cells on the map: each row's runs of one color become one rectangle, so the map gets a few thousand shapes, not a texture
-  const latOfRow = y => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / HEAT_SIZE))) * 180 / Math.PI;
+  let heatCanvas = null, heatFrame = 0;
+  const heatOn = () => mapView !== 'dots' && !selectedGame && !closed;
   function drawHeat() {
-    const key = mapView + '|' + view.key + '|' + mapRounds.length + '|' + palette.pink;
-    if (key === heatKey) return;
-    heatKey = key;
-    const W = HEAT_SIZE, weight = new Float32Array(W * W), good = new Float32Array(W * W);
+    heatFrame = 0;
+    if (!heatCanvas) heatCanvas = Object.assign(document.createElement('canvas'), { className: 'pt-heat' });
+    if (heatCanvas.parentNode !== el('gmap')) el('gmap').append(heatCanvas);
+    heatCanvas.hidden = !heatOn() || !map;
+    if (heatCanvas.hidden) return;
+    const box = el('gmap'), W = box.clientWidth, H = box.clientHeight;
+    if (!W || !H) return;
+    if (heatCanvas.width !== W || heatCanvas.height !== H) Object.assign(heatCanvas, { width: W, height: H });
+    // add up on a coarse float grid (a spot spans ~20 cells whatever the zoom), then sample it smoothly per pixel
+    const worldPx = 512 * 2 ** map.getZoom(), pxPerKm = worldPx / 40075, toRad = Math.PI / 180;
+    const cell = Math.max(1.5, heatKm * pxPerKm / Math.cos(map.getCenter().lat * toRad) / 3.5);
+    const gw = Math.ceil(W / cell) + 2, gh = Math.ceil(H / cell) + 2, weight = new Float32Array(gw * gh), good = new Float32Array(gw * gh);
+    const score = mapView === 'score';
     for (const round of mapRounds) {
-      const x0 = Math.round((round.lng + 180) / 360 * W), y0 = Math.round(mercatorY(round.lat)), g = goodnessOf(round);
-      for (const [dx, dy, w] of KERNEL) {
-        const y = y0 + dy; if (y < 0 || y >= W) continue;
-        const i = y * W + ((x0 + dx) % W + W) % W; // wraps round the antimeridian
-        weight[i] += w; good[i] += w * g;
-      }
-    }
-    let max = MIN_WEIGHT; for (const w of weight) if (w > max) max = w;
-    const bands = mapView === 'score' ? scoreBands() : densityBands(), logMax = Math.log(max / MIN_WEIGHT) || 1;
-    const colors = bands.map(([r, g, b, a]) => `rgba(${r},${g},${b},${a})`), cells = [];
-    const bandAt = i => weight[i] < MIN_WEIGHT ? -1 : mapView === 'score' ? Math.min(SCORE_BANDS - 1, Math.floor(good[i] / weight[i] * SCORE_BANDS))
-      : Math.min(bands.length - 1, Math.floor(Math.log(weight[i] / MIN_WEIGHT) / logMax * bands.length)); // log: one round still shows, a hotspot doesn't drown it
-    for (let y = 0; y < W; y++) {
-      const north = latOfRow(y), south = latOfRow(y + 1);
-      for (let x = 0; x < W;) {
-        const band = bandAt(y * W + x);
-        let end = x + 1;
-        while (end < W && bandAt(y * W + end) === band) end++;
-        if (band >= 0) {
-          const west = x / W * 360 - 180, east = end / W * 360 - 180;
-          cells.push({ type: 'Feature', properties: { c: colors[band] }, geometry: { type: 'Polygon', coordinates: [[[west, north], [east, north], [east, south], [west, south], [west, north]]] } });
+      const p = map.project([round.lng, round.lat]), sigma = Math.max(.8, heatKm * pxPerKm / Math.cos(round.lat * toRad) / cell); // mercator stretches toward the poles
+      const reach = 3 * sigma, twoSigma2 = 2 * sigma * sigma, g = score ? goodnessOf(round) : 0;
+      for (const shift of [0, -worldPx, worldPx]) { // world copies either side
+        const cx = (p.x + shift) / cell, cy = p.y / cell;
+        if (cx + reach < 0 || cx - reach > gw || cy + reach < 0 || cy - reach > gh) continue;
+        for (let gy = Math.max(0, Math.ceil(cy - reach)), y1 = Math.min(gh - 1, cy + reach); gy <= y1; gy++) {
+          const dy2 = (gy - cy) ** 2;
+          for (let gx = Math.max(0, Math.ceil(cx - reach)), x1 = Math.min(gw - 1, cx + reach); gx <= x1; gx++) {
+            const w = Math.exp(-((gx - cx) ** 2 + dy2) / twoSigma2), i = gy * gw + gx;
+            weight[i] += w; if (score) good[i] += w * g;
+          }
         }
-        x = end;
       }
     }
-    put('heat', cells);
+    const bands = score ? scoreBands() : densityBands();
+    const context = heatCanvas.getContext('2d'), image = context.createImageData(W, H), px = image.data;
+    for (let y = 0; y < H; y++) {
+      const fy = y / cell, y0 = fy | 0, ty = fy - y0, row0 = y0 * gw, row1 = row0 + gw;
+      for (let x = 0; x < W; x++) {
+        const fx = x / cell, x0 = fx | 0, tx = fx - x0, a = row0 + x0, b = row1 + x0;
+        const amount = (weight[a] * (1 - tx) + weight[a + 1] * tx) * (1 - ty) + (weight[b] * (1 - tx) + weight[b + 1] * tx) * ty;
+        if (amount < DENSITY_STEPS[0]) continue;
+        let band;
+        if (score) {
+          const sum = (good[a] * (1 - tx) + good[a + 1] * tx) * (1 - ty) + (good[b] * (1 - tx) + good[b + 1] * tx) * ty;
+          band = Math.min(SCORE_BANDS - 1, Math.max(0, Math.floor(sum / amount * SCORE_BANDS)));
+        } else { band = 0; while (band < DENSITY_STEPS.length - 1 && amount >= DENSITY_STEPS[band + 1]) band++; }
+        const color = bands[band], o = (y * W + x) * 4;
+        px[o] = color[0]; px[o + 1] = color[1]; px[o + 2] = color[2]; px[o + 3] = color[3] * 255;
+      }
+    }
+    context.putImageData(image, 0, 0);
   }
+  const queueHeat = () => { if (heatOn() && !heatFrame) heatFrame = requestAnimationFrame(drawHeat); };
   const kbd = key => `<span class="pt-kbd">${key}</span>`;
   const MAP_HINTS = {
     dots: `click any dot to see that round and where you guessed. then ${kbd('←')} ${kbd('→')} step through rounds and ${kbd('b')} bookmarks.`,
@@ -1169,14 +1184,13 @@ function dashboardApp(COLUMNS, showLoadError) {
   function applyMapView() {
     const heat = mapView !== 'dots' && !selectedGame;
     el('dempty').innerHTML = MAP_HINTS[heat ? mapView : 'dots'];
+    el('heatsize').hidden = !heat;
     el('legend').title = !heat ? 'how far off you were' : mapView === 'score' ? 'how far off you usually are around there' : 'where your rounds are';
     el('legend').innerHTML = !heat ? `<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold"><i></i>5k</span>`
       : mapView === 'score' ? `<span class="pt-meta">far</span>${swatches(scoreBands())}<span class="pt-meta">close</span>`
-      : `<span class="pt-meta">fewer</span>${swatches(densityBands())}<span class="pt-meta">more rounds</span>`;
-    if (!map?.getLayer('heat')) return;
-    for (const id of ['glow', 'dots', 'nums']) map.setLayoutProperty(id, 'visibility', heat ? 'none' : 'visible');
-    map.setLayoutProperty('heat', 'visibility', heat ? 'visible' : 'none');
-    if (heat) drawHeat();
+      : `<span class="pt-meta">fewer</span>${swatches(densityBands())}<span class="pt-meta">16+ rounds</span>`;
+    if (map?.getLayer('dots')) for (const id of ['glow', 'dots', 'nums']) map.setLayoutProperty(id, 'visibility', heat ? 'none' : 'visible');
+    drawHeat();
   }
   function renderGameChip() {
     el('gchip').hidden = !selectedGame;
@@ -1490,9 +1504,10 @@ function dashboardApp(COLUMNS, showLoadError) {
   segmented('data-practice', value => { practiceSource = value; renderPractice(); savePrefs(); });
   segmented('data-ccm', value => { countryMetric = value; renderBestWorst(); savePrefs(); });
   segmented('data-mapview', value => { mapView = value; applyMapView(); savePrefs(); });
+  segmented('data-heatsize', value => { heatSize = value; heatKm = HEAT_SIZES[value]; queueHeat(); savePrefs(); });
   // the saved picks, highlighted
   for (const [attribute, value] of [['data-range', range], ['data-prog', progressView], ['data-dres', duelResult], ['data-dopp', duelOpponent],
-    ['data-practice', practiceSource], ['data-ccm', countryMetric], ['data-mapview', mapView]]) {
+    ['data-practice', practiceSource], ['data-ccm', countryMetric], ['data-mapview', mapView], ['data-heatsize', heatSize]]) {
     root.querySelectorAll(`[${attribute}]`).forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
   }
   if (Number.isInteger(prefs.n) && prefs.n > 0) el('n').value = prefs.n;
@@ -1619,6 +1634,7 @@ function dashboardApp(COLUMNS, showLoadError) {
       newMap.on('mouseleave', 'dots', () => { if (shared.hover != null) setHover(shared.hover, false); shared.hover = null; newMap.getCanvas().style.cursor = ''; });
     } else { el('gmap').append(window.__pinsightMap.container); window.__pinsightMap.map.resize(); }
     map = window.__pinsightMap.map;
+    map.on('move', queueHeat); map.on('resize', queueHeat);
     window.__pinsightMap.app = appId;
     window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : showRound(mapRounds[i])); // the same dot again: deselect
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
@@ -1705,6 +1721,7 @@ const HTML = `
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
         <div class="pt-float pt-tl pt-row">
           <div class="pt-seg pt-sm pt-mapseg"><button data-mapview="dots" class="pt-on">dots</button><button data-mapview="density" title="where your rounds are">density</button><button data-mapview="score" title="how far off you usually are around there">avg score</button></div>
+          <div class="pt-seg pt-sm pt-mapseg" id="pt-heatsize" hidden><button data-heatsize="fine" title="each round spreads ~10 km: detail inside a country">fine</button><button data-heatsize="medium" title="each round spreads ~30 km">medium</button><button data-heatsize="coarse" title="each round spreads ~80 km: the big picture">coarse</button></div>
           <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span></div>
         </div>
       </div>
@@ -1945,6 +1962,7 @@ const CSS = `
 #pt .pt-dclear{width:24px;height:24px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:11px;cursor:pointer}#pt .pt-dclear:hover{background:var(--wash);color:var(--fg)}
 #pt .pt-gold{display:inline-flex;align-items:center;gap:5px;padding-left:6px;border-left:1px solid var(--line)}#pt .pt-gold i{width:8px;height:8px;border-radius:50%;background:var(--p-gold);box-shadow:0 0 0 1px #fff}
 #pt .pt-mapseg{box-shadow:var(--sh)}
+#pt .pt-heat{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1}
 #pt .pt-kbd{display:inline-block;min-width:18px;padding:0 5px;border-radius:4px;background:var(--wash-2);border:1px solid var(--line);font:500 11px/16px ui-monospace,monospace;color:var(--muted);text-align:center}
 #pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cell .pt-clip{max-width:200px}
