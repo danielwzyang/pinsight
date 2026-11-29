@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.2.7
+// @version      1.2.8
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -698,9 +698,9 @@ function app() {
 
   const appId = Math.random(); // tells this dashboard apart from a newer one sharing the map
   let closed = false, mapNote = '', gmap, charts = {}, worst = [], range = 0, lastShown = [], lastPts = [], lastCol = () => [255, 255, 255], sortBy = 'lost', sortDir = 1, ccMetric = 'hit', prog = 'rating', gameSel = '';
-  // always one mode (moving vs nm vs nmpz are too different to pool): the one picked last in this tab, else the one you play most
-  const MODES = ['moving', 'nm', 'nmpz'], played = m => E.filter(e => e[1] === m).length;
-  let modeSel = MODES.includes(window.__ptMode) ? window.__ptMode : MODES.reduce((a, b) => played(b) > played(a) ? b : a);
+  // always one mode (moving vs nm vs nmpz are too different to pool): your latest duel's; one you pick sticks (in this tab) until your next duel
+  const MODES = ['moving', 'nm', 'nmpz'], lastId = E.at(-1)?.[10], chosen = window.__ptMode;
+  let modeSel = chosen && chosen.last === lastId ? chosen.m : E.at(-1)?.[1] || 'moving';
   // charts only rebuild when the data filters change (not for map-only switches like bad/meh/good)
   let fkey = '';
   const chart = (id, cfg) => {
@@ -1047,7 +1047,7 @@ function app() {
   root.querySelector(`[data-cb="${D.cb ? 1 : 0}"]`).classList.add('pt-on');
   seg('data-cb', v => { root.classList.toggle('pt-cb', v === '1'); post({ pt: 'cb', on: v === '1' }); for (const c of Object.values(charts)) c.fkey = null; });
   root.querySelector(`[data-mode="${modeSel}"]`).classList.add('pt-on');
-  seg('data-mode', v => (modeSel = window.__ptMode = v));
+  seg('data-mode', v => { modeSel = v; window.__ptMode = { m: v, last: lastId }; });
   $('elo-modes').onclick = e => { const b = e.target.closest('[data-pickmode]'); if (b) root.querySelector(`[data-mode="${b.dataset.pickmode}"]`).click(); };
   // the chart's info button: a <details>, closed again by any click outside it
   root.addEventListener('click', e => root.querySelectorAll('details.pt-info[open]').forEach(d => d.contains(e.target) || d.removeAttribute('open')));
