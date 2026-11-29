@@ -8,10 +8,11 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 - every round on a map, colored by score. click a dot to see where you guessed, or a duel to see all its rounds
 - duel history with hp round by round
 - best and worst countries by right country, region, avg score, 4,500+ or points vs your opponent
-- points lost per country, split into rounds where you missed the country and rounds where you had it but guessed far off
+- every country in one table: points lost (split into missed the country vs had it but guessed far off) and hp lost to your opponent, sortable
+- click a country to see its rounds on the map with a heatmap of where you guessed
 - a notice after each duel with your rating change, avg score vs your last 20 duels and your last-20 win rate
 - a 6-month activity calendar and day streak (utc, like geoguessr's)
-- export your worst rounds as a practice map
+- export a practice map: your worst rounds in a mode, or in one country plus rounds elsewhere you guessed as that country
 - a colorblind color option
 
 ### how it works
