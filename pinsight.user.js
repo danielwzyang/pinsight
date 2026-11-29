@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.16.3
+// @version      1.16.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1099,12 +1099,17 @@ function dashboardApp(COLUMNS, showLoadError) {
     const counts = daysPlayed.filter(day => day >= start).map(day => scoresByDay[day].length).sort((a, b) => a - b);
     const quantile = f => counts[Math.floor(f * (counts.length - 1))] || 1;
     const level = n => !n ? 0 : n <= quantile(.25) ? 1 : n <= quantile(.5) ? 2 : n <= quantile(.75) ? 3 : 4;
-    let cells = '', months = '', lastMonth = -1, lastLabel = -9;
+    let cells = '', lastMonth = -1;
+    const months = []; // [column, label]
     for (let day = start; day <= today; day++) {
       const scores = scoresByDay[day] || [], date = new Date(day * 864e5), column = (day - start) / 7 | 0;
-      cells += `<i class="pt-l${level(scores.length)}${day === today ? ' pt-today' : ''}"${scores.length || day === today ? ` data-day="${day}"` : ''} title="${WEEKDAY_DATE(date)} · ${scores.length ? `${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}` : 'no games'}"></i>`;
+      // seasons are calendar months: a stepped line where a month starts, left of it (the week before) and above it (the day before)
+      const newMonth = other => date.getUTCMonth() !== new Date(other * 864e5).getUTCMonth();
+      const edges = (column && newMonth(day - 7) ? ' pt-ml' : '') + (date.getUTCDay() && newMonth(day - 1) ? ' pt-mt' : '');
+      cells += `<i class="pt-l${level(scores.length)}${edges}${day === today ? ' pt-today' : ''}"${scores.length || day === today ? ` data-day="${day}"` : ''} title="${WEEKDAY_DATE(date)} · ${scores.length ? `${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}` : 'no games'}"></i>`;
       if (date.getUTCDay() === 0 && date.getUTCMonth() !== lastMonth) {
-        if (column - lastLabel >= 3) months += `<span style="grid-column:${column + 1}">${MONTH(date).toLowerCase()}</span>`, lastLabel = column;
+        if (months.length && column - months.at(-1)[0] < 3) months.pop(); // too close: the newer month keeps its label
+        months.push([column, MONTH(date).toLowerCase()]);
         lastMonth = date.getUTCMonth();
       }
     }
@@ -1113,7 +1118,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     daysPlayed.forEach((day, i) => { run = i && day === daysPlayed[i - 1] + 1 ? run + 1 : 1; best = Math.max(best, run); });
     const current = daysPlayed.length && daysPlayed.at(-1) >= today - 1 ? run : 0;
     el('cal').innerHTML = cells;
-    el('cal-m').innerHTML = months;
+    el('cal-m').innerHTML = months.map(([column, label]) => `<span style="grid-column:${column + 1}">${label}</span>`).join('');
     el('streak').textContent = current;
     el('cal-sum').innerHTML = daysPlayed.length ? `best <b>${best}</b> · <b>${daysPlayed.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
   }
@@ -1847,7 +1852,7 @@ const HTML = `
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span>no ranked duels in these filters.</span></p></div>
       </article>
       <article class="pt-card">
-        <header class="pt-ch"><h3>activity</h3><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak">all modes · utc days · click a day</span></header>
+        <header class="pt-ch"><h3>activity</h3><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak">all modes · utc days · lines split seasons · click a day</span></header>
         <div class="pt-actgrid">
           <div class="pt-actcal">
             <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-streak">0</div><div class="pt-muted">day streak</div></div>
@@ -2107,7 +2112,10 @@ const CSS = `
 #pt .pt-calm{display:grid;grid-template-columns:repeat(53,1fr);gap:3px;font-size:11px;color:var(--subtle);height:16px}
 #pt .pt-calm span{white-space:nowrap}
 #pt .pt-cal{display:grid;grid-template-rows:repeat(7,auto);grid-auto-flow:column;grid-auto-columns:1fr;gap:3px}
-#pt .pt-cal i{display:block;aspect-ratio:1;border-radius:3px;background:var(--wash)}
+#pt .pt-cal i{position:relative;display:block;aspect-ratio:1;border-radius:3px;background:var(--wash)}
+#pt .pt-cal i.pt-ml::before,#pt .pt-cal i.pt-mt::after{content:'';position:absolute;background:var(--subtle);pointer-events:none} /* a line in the gap */
+#pt .pt-cal i.pt-ml::before{left:-2px;top:-2px;bottom:-2px;width:1px}
+#pt .pt-cal i.pt-mt::after{top:-2px;left:-2px;right:-2px;height:1px}
 #pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover,#pt .pt-cal i.pt-on{outline:1px solid var(--fg);outline-offset:1px}
 #pt .pt-modebar{display:flex;gap:2px;height:4px;margin:12px 0 4px;border-radius:2px;overflow:hidden}#pt .pt-modebar span{min-width:4px}
 #pt .pt-dayrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;font-size:13px;border-top:1px solid var(--line)}
