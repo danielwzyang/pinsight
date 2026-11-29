@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.16.2
+// @version      1.16.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1090,11 +1090,12 @@ function dashboardApp(COLUMNS, showLoadError) {
   let activityDay = null, pickedDay = null; // pickedDay: the utc day clicked in the calendar
   const duelsByDay = {};
   for (const duel of duels) (duelsByDay[Math.floor(duel.time / 86400)] ??= []).push(duel);
+  const WEEKS_SHOWN = 53;
   function renderActivity() {
     const today = Math.floor(Date.now() / 864e5);
     if (today === activityDay) return;
     activityDay = today;
-    const start = today - 7 * 25 - new Date(today * 864e5).getUTCDay(); // a sunday, 26 columns back
+    const start = today - 7 * WEEKS_SHOWN + 7 - new Date(today * 864e5).getUTCDay(); // a sunday, a year of columns back
     const counts = daysPlayed.filter(day => day >= start).map(day => scoresByDay[day].length).sort((a, b) => a - b);
     const quantile = f => counts[Math.floor(f * (counts.length - 1))] || 1;
     const level = n => !n ? 0 : n <= quantile(.25) ? 1 : n <= quantile(.5) ? 2 : n <= quantile(.75) ? 3 : 4;
@@ -1129,14 +1130,21 @@ function dashboardApp(COLUMNS, showLoadError) {
       const rated = list.map(duel => ratingOf[duel.gameId]).filter(r => r?.modeRatingAfter != null && r.modeRatingBefore != null);
       return rated.length ? { change: rated.at(-1).modeRatingAfter - rated[0].modeRatingBefore, after: rated.at(-1).modeRatingAfter } : null;
     };
-    el('cal-day').innerHTML = `<div class="pt-dayhead"><span class="pt-md">${day === today ? 'today' : WEEKDAY_DATE(day * 864e5).toLowerCase()}</span>${day === today ? `<span class="pt-meta">${WEEKDAY_DATE(day * 864e5).toLowerCase()}</span>`
-        : '<button class="pt-link" type="button" data-today>back to today</button>'}</div>
-      <div class="pt-daybody"><div class="pt-daystats">${stat('record', dayDuels.length ? `${wins}–${dayDuels.length - wins}` : '–') + stat('win rate', dayDuels.length ? Math.round(100 * wins / dayDuels.length) + '%' : '–')
-        + stat('avg score', scores.length ? formatInt(mean(scores)) : '–') + stat('guessed first', firstShare(known))}</div>
-      <div class="pt-daymodes">${dayDuels.length ? `<div class="pt-modebar">${byMode.map(({ m, list }) => `<span style="flex:${list.length};background:${palette.modes[m]}" title="${m}: ${count(list.length, 'duel')}"></span>`).join('')}</div>
-      ${byMode.map(({ m, list }) => { const w = list.filter(duel => duel.win).length, r = modeChange(list);
-        return `<div class="pt-dayrow"><span><i class="pt-pin" style="background:${palette.modes[m]}"></i>${m}</span><span class="pt-meta tabular">${count(list.length, 'duel')} · ${w}–${list.length - w}</span>
-          <b class="tabular">${r ? `<span class="${tone(r.change)}">${signed(r.change)}</span><span class="pt-dim"> → ${formatInt(r.after)}</span>` : '<span class="pt-dim">no rating</span>'}</b></div>`; }).join('')}` : emptyBox(day === today ? 'no duels yet today.' : 'no duels saved for this day.')}</div></div>`;
+    // a short list: the day's numbers, then a row per mode played
+    const row = (label, value) => `<div class="pt-dayrow"><span>${label}</span><b class="tabular">${value}</b></div>`;
+    const date = WEEKDAY_DATE(day * 864e5).toLowerCase();
+    el('cal-day').innerHTML = `<div class="pt-dayhead"><b>${day === today ? 'today' : date}</b>${day === today ? `<span class="pt-meta">${date}</span>` : '<button class="pt-link" type="button" data-today>today</button>'}</div>
+      ${!dayDuels.length ? emptyBox(day === today ? 'no duels yet today.' : 'no duels saved for this day.') : [
+        row('record', `${wins}–${dayDuels.length - wins}<span class="pt-dim"> · ${Math.round(100 * wins / dayDuels.length)}%</span>`),
+        row('avg score', scores.length ? formatInt(mean(scores)) : '–'),
+        row('guessed first', firstShare(known)),
+        `<div class="pt-modebar">${byMode.map(({ m, list }) => `<span style="flex:${list.length};background:${palette.modes[m]}" title="${m}: ${count(list.length, 'duel')}"></span>`).join('')}</div>`,
+        ...byMode.map(({ m, list }) => {
+          const w = list.filter(duel => duel.win).length, r = modeChange(list);
+          return row(`<i class="pt-pin" style="background:${palette.modes[m]}"></i>${m}<span class="pt-dim tabular">${w}–${list.length - w}</span>`,
+            r ? `<span class="${tone(r.change)}">${signed(r.change)}</span><span class="pt-dim"> → ${formatInt(r.after)}</span>` : '<span class="pt-dim">no rating</span>');
+        }),
+      ].join('')}`;
   }
   el('cal').addEventListener('click', event => {
     const cell = event.target.closest('[data-day]');
@@ -2083,10 +2091,10 @@ const CSS = `
 #pt .pt-pill.pt-on{border-color:var(--k);color:var(--fg)}
 #pt .pt-ov{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:12px}
 #pt .pt-ov2{display:flex;flex-direction:column;gap:12px}
-#pt .pt-actgrid{display:grid;grid-template-columns:minmax(0,440px) minmax(0,1fr);gap:24px 40px}
+#pt .pt-actgrid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:24px 32px}
 #pt .pt-actcal{display:flex;flex-direction:column;gap:14px;min-width:0}
-#pt .pt-dayside{display:flex;flex-direction:column;gap:16px;min-width:0;padding-left:40px;border-left:1px solid var(--line)}
-#pt .pt-dayhead{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+#pt .pt-dayside{display:flex;flex-direction:column;min-width:0;padding-left:32px;border-left:1px solid var(--line)}
+#pt .pt-dayhead{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding-bottom:8px;font-size:13px}#pt .pt-dayhead b{font-weight:600}
 #pt .pt-duo{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line)}
 #pt .pt-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:0;padding:4px 0}
 #pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
@@ -2096,18 +2104,15 @@ const CSS = `
 #pt .pt-seg.pt-sm{height:30px;padding:2px}#pt .pt-seg.pt-sm button{height:24px;padding:0 10px;font-size:12px}
 
 /* activity */
-#pt .pt-calm{display:grid;grid-template-columns:repeat(26,1fr);gap:3px;font-size:11px;color:var(--subtle);height:16px}
+#pt .pt-calm{display:grid;grid-template-columns:repeat(53,1fr);gap:3px;font-size:11px;color:var(--subtle);height:16px}
 #pt .pt-calm span{white-space:nowrap}
-#pt .pt-calm,#pt .pt-cal{max-width:440px}
 #pt .pt-cal{display:grid;grid-template-rows:repeat(7,auto);grid-auto-flow:column;grid-auto-columns:1fr;gap:3px}
 #pt .pt-cal i{display:block;aspect-ratio:1;border-radius:3px;background:var(--wash)}
 #pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover,#pt .pt-cal i.pt-on{outline:1px solid var(--fg);outline-offset:1px}
-#pt .pt-daybody{display:flex;flex-direction:column;gap:16px}
-#pt .pt-daystats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
-#pt .pt-daymodes{display:flex;flex-direction:column;gap:10px}
-#pt .pt-modebar{display:flex;gap:2px;height:6px;border-radius:3px;overflow:hidden}#pt .pt-modebar span{min-width:4px}
-#pt .pt-dayrow{display:grid;grid-template-columns:72px minmax(0,1fr) auto;align-items:center;gap:12px;font-size:13px}
-#pt .pt-dayrow>span:first-child{display:flex;align-items:center;gap:8px;font-weight:500}#pt .pt-dayrow b{font-weight:600}
+#pt .pt-modebar{display:flex;gap:2px;height:4px;margin:12px 0 4px;border-radius:2px;overflow:hidden}#pt .pt-modebar span{min-width:4px}
+#pt .pt-dayrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;font-size:13px;border-top:1px solid var(--line)}
+#pt .pt-modebar+.pt-dayrow{border-top:0}
+#pt .pt-dayrow>span{display:flex;align-items:center;gap:8px;color:var(--muted)}#pt .pt-dayrow b{font-weight:600;white-space:nowrap}
 #pt .pt-cal .pt-today{outline:1px solid var(--subtle);outline-offset:1px}
 #pt .pt-l1{background:color-mix(in srgb,var(--p-lav) 22%,transparent)!important}#pt .pt-l2{background:color-mix(in srgb,var(--p-lav) 44%,transparent)!important}#pt .pt-l3{background:color-mix(in srgb,var(--p-lav) 69%,transparent)!important}#pt .pt-l4{background:var(--p-lav)!important}
 #pt #pt-cal-sum b{color:var(--fg);font-weight:600}
@@ -2268,7 +2273,7 @@ const CSS = `
 
 @media (max-width:1000px){#pt .pt-ov{grid-template-columns:1fr}#pt .pt-grid.pt-three{grid-template-columns:repeat(2,minmax(0,1fr))}#pt .pt-three>:last-child{grid-column:1/-1}}
 @media (max-width:920px){#pt .pt-actgrid,#pt .pt-pinfo{grid-template-columns:1fr}#pt .pt-dayside{padding:16px 0 0;border-left:0;border-top:1px solid var(--line)}#pt .pt-phead{padding-right:40px}#pt .pt-pactions{margin-right:0;flex-wrap:wrap}}
-@media (max-width:560px){#pt .pt-vs{grid-template-columns:1fr}#pt .pt-daystats{grid-template-columns:1fr 1fr}}
+@media (max-width:560px){#pt .pt-vs{grid-template-columns:1fr}}
 @media (max-width:760px){#pt .pt-grid,#pt .pt-grid.pt-three,#pt .pt-bw{grid-template-columns:1fr}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}
   #pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
   #pt .pt-kpis{grid-template-columns:1fr 1fr}
