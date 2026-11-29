@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.13.3
+// @version      1.13.5
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -962,13 +962,14 @@ function dashboardApp(COLUMNS, showLoadError) {
       // dots; a picked duel's dots (n = round number) are big enough to hold their number. a 5k (g) is a gold star (the 'stars'
       // layer) over an invisible dot of its own, so it stays clickable like the rest
       { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['get', 'g'] }, paint: {
-        'circle-radius': ['case', ['has', 'n'], ['case', ['boolean', ['feature-state', 'hover'], false], 9, 8], ['==', ['get', 'g'], 1], 7, ['boolean', ['feature-state', 'hover'], false], 5.5, 3.5],
+        'circle-radius': ['case', ['has', 'n'], ['case', ['boolean', ['feature-state', 'hover'], false], 9, 8], ['==', ['get', 'g'], 1], 5, ['boolean', ['feature-state', 'hover'], false], 5.5, 3.5],
         'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-opacity': ['case', ['==', ['get', 'g'], 1], 0, 1],
         'circle-stroke-width': ['case', ['==', ['get', 'g'], 1], 0, ['boolean', ['feature-state', 'hover'], false], 1.5, 0] } },
       { id: 'stars', type: 'symbol', source: 'pts', filter: ['==', ['get', 'g'], 1], layout: { 'icon-image': 'pt-star', 'icon-allow-overlap': true, 'icon-ignore-placement': true,
-        'icon-size': ['case', ['has', 'n'], 1.35, 1] } },
-      { id: 'nums', type: 'symbol', source: 'pts', filter: ['has', 'n'], layout: { 'text-field': ['to-string', ['get', 'n']], 'text-font': ['Noto Sans Regular'],
-        'text-size': 11, 'text-allow-overlap': true, 'text-ignore-placement': true }, paint: { 'text-color': '#141418' } },
+        'icon-size': ['case', ['has', 'n'], 1, .5] } }, // the size of a dot (a picked duel's: the size of its numbered dots)
+      // round numbers: drawn as little images in the dashboard's font (the map's own text uses its glyph font)
+      { id: 'nums', type: 'symbol', source: 'pts', filter: ['has', 'n'], layout: { 'icon-image': ['concat', 'pt-n', ['to-string', ['get', 'n']]],
+        'icon-allow-overlap': true, 'icon-ignore-placement': true } },
     ] });
   const fit = (lngLats, maxZoom) => {
     if (!map || !lngLats.length) return;
@@ -1379,7 +1380,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     panel(`${flag(round.country)}<span>${countryName(round.country)}</span>`,
       `${round.guessCountry ? `<div class="pt-pguess ${missed ? 'pt-miss' : 'pt-hit'}">${missed ? `${flag(round.guessCountry)}you guessed ${countryName(round.guessCountry)}` : 'right country'}</div>` : ''}
        <span class="pt-label">${round.number ? `round ${round.number} · ` : ''}${when(round.time)} · ${escapeHtml(round.mode)}</span>`,
-      [stat('score', `<i class="pt-sw" style="background:${roundRgb(round)}"></i>${formatInt(round.score)}`), stat('off by', `${formatInt(round.km)} km`), stat('time', `${round.seconds}s`)],
+      [stat('score', `${round.score >= 5000 ? '<i class="pt-star" title="5k">★</i>' : `<i class="pt-sw" style="background:${roundRgb(round)}"></i>`}${formatInt(round.score)}`), stat('off by', `${formatInt(round.km)} km`), stat('time', `${round.seconds}s`)],
       `<div class="pt-row pt-pactions">${bookmarkButton(round)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(round.gameId)}/summary" title="this round's duel on geoguessr">geoguessr ↗</a><a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">google maps ↗</a></div>`);
     drawSelection();
   }
@@ -1630,6 +1631,13 @@ function dashboardApp(COLUMNS, showLoadError) {
       newMap.on('click', 'dots', event => shared.pick?.(event.features[0].id));
       // the 5k star: drawn once on a canvas (2× for sharp screens) when the map first asks for it
       newMap.on('styleimagemissing', event => {
+        const number = /^pt-n(\d+)$/.exec(event.id)?.[1];
+        if (number && !newMap.hasImage(event.id)) { // a round number, 2× for sharp screens
+          const canvas = Object.assign(document.createElement('canvas'), { width: 36, height: 36 }), context = canvas.getContext('2d');
+          context.font = '600 21px "Geist Variable", system-ui, sans-serif'; context.textAlign = 'center'; context.textBaseline = 'middle';
+          context.fillStyle = '#141418'; context.fillText(number, 18, 19.5);
+          return newMap.addImage(event.id, context.getImageData(0, 0, 36, 36), { pixelRatio: 2 });
+        }
         if (event.id !== 'pt-star' || newMap.hasImage('pt-star')) return;
         const size = 44, canvas = Object.assign(document.createElement('canvas'), { width: size, height: size }), context = canvas.getContext('2d');
         context.beginPath();
@@ -2085,6 +2093,7 @@ const CSS = `
 #pt .pt-pstats{display:grid;grid-template-columns:1.2fr 1.3fr .8fr;gap:16px;padding:0 24px;border-left:1px solid var(--line);border-right:1px solid var(--line)}
 #pt .pt-pstats .pt-md{display:flex;align-items:center;gap:8px}
 #pt .pt-pstats .pt-opp{display:flex;justify-content:flex-start}
+#pt .pt-star{font-style:normal;font-size:15px;line-height:1;color:var(--p-gold);text-shadow:0 0 1px #fff,0 0 1px #fff}
 #pt .pt-sw{width:10px;height:10px;border-radius:50%;flex:none}
 #pt .pt-pguess{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500}
 #pt .pt-pguess .pt-flag{width:22px;height:16px}
