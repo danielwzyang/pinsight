@@ -21,6 +21,7 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 - **auto import:** new ranked duels are saved as you play, and ones it missed are picked up from your activity feed.
 - **sync (optional):** make an account to keep a copy in the cloud and use it on more than one device. it only uploads your duels, and only you can see them.
 - team duels, unranked duels, private games and classic games are ignored.
+- ranked duels from bronze and silver, where geoguessr shows no rating, are saved too: they count everywhere except the rating charts.
 
 made by [wz](https://www.geoguessr.com/user/62d815a0ed3393823c148f6b) with claude
 
