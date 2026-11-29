@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.14.4
+// @version      1.14.5
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1495,16 +1495,8 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (event.target.closest('[data-bookmark]') && selectedRound) toggleBookmark(selectedRound);
   });
   // with a round or duel picked: ← → step through the rounds on the map (in time order), b bookmarks, esc steps back
-  // zoom to fit the round: its location and both guesses (always, when stepping with the keys; when clicking, only if any is off screen)
-  const roundPoints = round => {
-    const d = duelRoundOf(round);
-    return [[round.lng, round.lat], ...(round.guessLat != null ? [guessPoint(round)] : []), ...(d?.theirLat != null ? [[near(round.lng, d.theirLng), d.theirLat]] : [])];
-  };
-  const keepInView = (round, always = true) => {
-    if (!map) return;
-    const points = roundPoints(round), bounds = map.getBounds();
-    if (always || points.some(p => !bounds.contains(p))) fit(points, 6);
-  };
+  // stepping with the keys: pan (never zoom) to a round whose location is off screen
+  const keepInView = round => { if (map && !map.getBounds().contains([round.lng, round.lat])) map.easeTo({ center: [round.lng, round.lat], duration: 400 }); };
   function stepRound(step) {
     if (!selectedRound && !selectedGame) return false; // nothing picked: the keys belong to the page
     const i = selectedRound ? mapRounds.indexOf(selectedRound) : -1;
@@ -1739,7 +1731,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     } else { el('gmap').append(window.__pinsightMap.container); window.__pinsightMap.map.resize(); }
     map = window.__pinsightMap.map;
     window.__pinsightMap.app = appId;
-    window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : (showRound(mapRounds[i]), keepInView(mapRounds[i], false))); // the same dot again: deselect
+    window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : showRound(mapRounds[i])); // the same dot again: deselect
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
     if (!closed) { put('pts', mapPoints); drawSelection(); if (palette.blue) applyMapView(); } // whatever renderAll already worked out
