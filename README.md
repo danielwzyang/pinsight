@@ -16,7 +16,7 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 
 ### how it works
 - **local by default.** everything is saved in your browser through tampermonkey.
-- **first run:** it imports your last 100 ranked duels from your activity feed. **import duels** (top right) gets the last 12 months, and **import all** in options gets everything the feed still has.
+- **first run:** it imports your last 100 ranked duels from your activity feed. **import duels** (top right) gets the last 3 months, and **import year** in options goes back a year, as far as geoguessr's activity feed reaches. duels already saved stay forever.
 - **auto import:** new ranked duels are saved as you play, and ones it missed are picked up from your activity feed.
 - **sync (optional):** make an account to keep a copy in the cloud and use it on more than one device. it only uploads your duels, and only you can see them.
 - team duels, unranked duels, private games and classic games are ignored.

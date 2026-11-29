@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.2.9
+// @version      1.2.11
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -224,10 +224,10 @@ async function wipeCloud() {
 // the activity feed (what your profile's activities page shows) lists your recent duel ids (parse keeps the ranked solo ones)
 // at most one geoguessr request per second (their terms forbid scripts making multiple requests per second);
 // a 429 waits (retry-after, else 2/4/8/16/32 s) and tries again
-let nextAt = 0;
+let nextAt = 0, queue0 = Promise.resolve(); // one queue: each request starts ≥ 1 s after the previous one actually started
+const pace = () => queue0 = queue0.then(() => new Promise(r => setTimeout(r, Math.max(0, nextAt - Date.now())))).then(() => { nextAt = Date.now() + 1000; });
 async function gmGet(url, tries = 0) {
-  const wait = Math.max(0, nextAt - Date.now()); nextAt = Date.now() + wait + 1000;
-  if (wait) await new Promise(r => setTimeout(r, wait));
+  await pace();
   return new Promise((ok, no) => GM_xmlhttpRequest({ url,
     onload: r => {
       if (r.status === 429 && tries < 5) {
@@ -255,12 +255,11 @@ let importing = false;
 // walks the feed newest → oldest until it has `max` ranked duels or reaches a year back; unranked ones are skipped
 // quick: a catch-up after missed duels (played on another device, or while pinsight was off). it stops at the first
 // feed page with nothing new, instead of walking back a whole year.
-async function importRecent(max = 500, step = () => {}, quick = false, all = false) {
+async function importRecent(max = Infinity, step = () => {}, quick = false, days = 90) {
   if (importing || !ME) return null;
   importing = true;
   try {
-    const cutoff = all ? 0 : Date.now() - 365 * 864e5;
-    if (all) max = Infinity;
+    const cutoff = Date.now() - days * 864e5; // the feed only goes back a year anyway
     const have = new Set(GM_getValue(S('E'), []).map(e => e[10])), done = GM_getValue(S('done'), {}), seen = new Set();
     // duels saved without their rating change (fetched before geoguessr had written it): fetch those again
     const half = new Set(GM_getValue(S('U'), []).map(u => u[1]).filter(id => !have.has(id)));
@@ -288,7 +287,7 @@ async function importRecent(max = 500, step = () => {}, quick = false, all = fal
       const d = GM_getValue(S('done'), {}); for (const id of finished) d[id] = done[id] = 1; GM_setValue(S('done'), d);
       if (session()) new Set(got.R.map(r => r[14])).forEach(queue);
     };
-    for (let page = 0; page < (quick ? 10 : all ? 5000 : 300) && !old && found < max; page++) {
+    for (let page = 0; page < (quick ? 10 : 1000) && !old && found < max; page++) {
       const f = await gmGet(`https://www.geoguessr.com/api/v4/feed/private${token ? `?paginationToken=${encodeURIComponent(token)}` : ''}`);
       const ids = new Set();
       for (const e of f.entries || []) {
@@ -303,9 +302,11 @@ async function importRecent(max = 500, step = () => {}, quick = false, all = fal
         else if (!done[id] || half.has(id)) todo.push(id); // done and not half-saved = not a ranked duel, skip
       }
       await fetchAll(todo);
-      step(Math.min(found, max), max);
+      step(Math.min(found, max), max, page + 1);
       if (quick && ids.size && !todo.length) break; // caught up
-      if (!(token = f.paginationToken)) break;
+      // end of the feed: no next page, an empty page, or the same page again (geoguessr does that instead of stopping)
+      if (!f.entries?.length || !f.paginationToken || f.paginationToken === token) break;
+      token = f.paginationToken;
     }
     await fetchAll([...half].filter(id => !seen.has(id))); // half-saved duels older than the feed reaches
     if (!quick) GM_setValue(S('imported500'), Date.now());
@@ -316,7 +317,7 @@ async function importRecent(max = 500, step = () => {}, quick = false, all = fal
 // first run: import the last 100 ranked duels. after that: at most once an hour, silently; says something only when it found duels
 async function catchUp() {
   if (importing || !ME || !on() || playing()) return;
-  if (!GM_getValue(S('imported500'), 0)) return runImport(null, false, 100);
+  if (!GM_getValue(S('imported500'), 0)) return runImport(null, 90, 100);
   if (!GM_getValue(S('E'), []).length || Date.now() - GM_getValue(S('caught'), 0) < 3600e3) return;
   GM_setValue(S('caught'), Date.now());
   const n = await importRecent(500, () => {}, true).catch(() => null);
@@ -325,18 +326,18 @@ async function catchUp() {
 let progress = null; // { i, n } while an import runs
 function showProgress() { // one notice that updates in place
   if (!progress) return unnote('imp');
-  const { i, n } = progress;
+  const { i, n, p } = progress;
   const pct = !n ? 0 : n === Infinity ? Math.min(95, Math.round(100 * i / (i + 200))) : Math.round(100 * i / n); // 'everything' has no known end
-  note('importing ranked duels', !n ? 'finding your duels…' : n === Infinity ? `${i} found` : `${i} of up to ${n}`, { id: 'imp', ms: 0, bar: pct });
+  note('importing ranked duels', (!n ? 'finding your duels…' : n === Infinity ? `${i} found` : `${i} of up to ${n}`) + (p ? ` · activity page ${p}` : ''), { id: 'imp', ms: 0, bar: pct });
 }
-// the top-bar button: last 12 months, up to 500. options → "import everything" walks the whole feed. first run: 100.
-function runImport(btn, all = false, max = 500) {
+// the top-bar button: last 3 months. options: the last year (as far back as the feed goes). first run: the last 100.
+function runImport(btn, days = 90, max = Infinity) {
   if (importing) return;
   const label = btn?.textContent;
   document.querySelectorAll('#pt-import,#pt-importall').forEach(b => (b.disabled = true));
   progress = { i: 0, n: 0 }; showProgress();
-  importRecent(max, (i, n) => { progress = { i, n }; showProgress(); if (btn) btn.textContent = `importing ${i}…`; }, false, all)
-    .then(n => { if (n != null) toast(n ? `imported ${n} ranked duel${n > 1 ? 's' : ''}` : `no new ranked duels ${all ? 'in your activity feed' : 'in the last 12 months'}`); stale = true; shown() ? open() : prewarm(); },
+  importRecent(max, (i, n, p) => { progress = { i, n, p: p ?? progress?.p }; showProgress(); if (btn) btn.textContent = `importing ${i}…`; }, false, days)
+    .then(n => { if (n != null) toast(n ? `imported ${n} ranked duel${n > 1 ? 's' : ''}` : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`); stale = true; shown() ? open() : prewarm(); },
           e => toast(`import stopped: ${e.message}`))
     .finally(() => { progress = null; showProgress(); document.querySelectorAll('#pt-import,#pt-importall').forEach(b => (b.disabled = false)); if (btn?.isConnected) btn.textContent = label; });
 }
@@ -461,9 +462,9 @@ function build(away = false) {
     <script type="application/json" id="pt-data">${JSON.stringify({ R: GM_getValue(S('R'), []), E: GM_getValue(S('E'), []), U: GM_getValue(S('U'), []), hotkey: hotkey(), on: on(), cb: GM_getValue('cb', false), nick: ME.nick }).replace(/</g, '\\u003c')}</script>`;
   document.body.append(root);
   requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) boot(root); })); // paint the loading state before the heavy part
-  for (const [id, all] of [['pt-import', false], ['pt-importall', true]]) {
+  for (const [id, days] of [['pt-import', 90], ['pt-importall', 365]]) {
     const b = document.getElementById(id);
-    b.onclick = () => runImport(b, all);
+    b.onclick = () => runImport(b, days);
     b.disabled = importing;
   }
   syncUI();
@@ -1122,7 +1123,7 @@ const HTML = `
       <div class="pt-syncwrap"><button class="pt-chip" id="pt-syncchip" aria-haspopup="dialog" aria-expanded="false"></button>
         <div class="pt-pop" id="pt-syncpop" role="dialog" aria-label="sync" hidden><header class="pt-ch"><h3>sync</h3><span class="pt-meta">optional</span></header><div class="pt-syncbox" id="pt-sync"></div></div></div>
       <button class="pt-chip" id="pt-log"></button>
-      <button class="pt-btn" type="button" id="pt-import" title="ranked duels from the last 12 months (up to 500) that aren't saved yet">import duels</button>
+      <button class="pt-btn" type="button" id="pt-import" title="ranked duels from the last 3 months that aren't saved yet">import duels</button>
       <button class="pt-iconbtn" id="pt-close" aria-label="close" title="close (\`)">✕</button>
     </div>
   </header>
@@ -1223,8 +1224,8 @@ const HTML = `
       </div>
       <div class="pt-optcol">
         <article class="pt-card pt-settings"><h3 class="pt-sh">import</h3>
-          <div class="pt-set"><div><h3>import everything</h3><p class="pt-note">import duels (top right) takes the last 12 months. this walks your whole activity feed. geoguessr doesn't say how long it keeps that, so very old duels may be out of reach.</p></div>
-            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-importall">import all</button></div>
+          <div class="pt-set"><div><h3>import the last year</h3><p class="pt-note">import duels (top right) takes the last 3 months. this goes back a year, as far as geoguessr's activity feed reaches. duels you already have are skipped.</p></div>
+            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-importall">import year</button></div>
           <div class="pt-set"><div><h3>retry skipped duels</h3><p class="pt-note">forgets which duels pinsight checked and skipped (unranked, team, not finished loading), so the next import looks at them again.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-forget">retry</button></div>
         </article>
