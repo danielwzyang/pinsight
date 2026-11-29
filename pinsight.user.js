@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.6.4
+// @version      1.6.5
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -60,16 +60,21 @@ const set_saved = (name, value) => GM_setValue(`${account.id}:${name}`, value);
 const delete_saved = name => GM_deleteValue(`${account.id}:${name}`);
 const read_tables = () => ({ R: get_saved('R', []), E: get_saved('E', []), U: get_saved('U', []) });
 
+// on_done gets '' when it worked, or a message saying what went wrong (not signed in, geoguessr down, no connection)
 function load_account(on_done) {
-  GM_xmlhttpRequest({ url: 'https://www.geoguessr.com/api/v3/profiles',
+  const done = problem => on_done?.(problem);
+  GM_xmlhttpRequest({ url: 'https://www.geoguessr.com/api/v3/profiles', timeout: 15000,
     onload: response => {
+      if (response.status === 401 || response.status === 403) return done('sign in to geoguessr first.');
+      if (response.status >= 300) return done(`couldn't load your geoguessr account: geoguessr answered ${response.status}. try again in a minute.`);
       try {
         const user = JSON.parse(response.responseText).user;
-        if (user?.id) { account = { id: user.id, nick: user.nick }; GM_setValue('me', account); }
+        if (user?.id) { account = { id: user.id, nick: user.nick }; GM_setValue('me', account); return done(''); }
       } catch {}
-      on_done?.();
+      done('sign in to geoguessr first.');
     },
-    onerror: () => on_done?.() });
+    onerror: () => done("couldn't reach geoguessr to load your account. check your connection and try again."),
+    ontimeout: () => done('geoguessr took too long to load your account. try again in a minute.') });
 }
 
 // ---------- reading a duel ----------
@@ -528,7 +533,7 @@ function close_dashboard() { // also folds the sync panel, which drops the sign-
   document.getElementById('pt-notes')?.classList.remove('in');
 }
 function open_dashboard() {
-  if (!account) return load_account(() => account ? open_dashboard() : toast('sign in to geoguessr first.'));
+  if (!account) return load_account(problem => account ? open_dashboard() : toast(problem || 'sign in to geoguessr first.'));
   if (dashboard_stale || !dashboard()) build_dashboard();
   dashboard().classList.remove('pt-away');
   document.getElementById('pt-notes')?.classList.add('in');
@@ -562,8 +567,18 @@ function start_dashboard_app(root) {
     if (text) document.head.append(Object.assign(document.createElement(tag), { id, textContent: text }));
   }
   const script = document.createElement('script'); // page context: maps and charts need the real window
-  script.textContent = `(${dashboard_app})(${JSON.stringify(COLUMNS)})`;
+  script.textContent = `try { (${dashboard_app})(${JSON.stringify(COLUMNS)}, ${show_load_error}); } catch (error) { (${show_load_error})(error); }`;
   root.append(script);
+}
+// the dashboard broke while loading: say so (and that the data is safe) instead of spinning forever.
+// runs in the page, like the dashboard app
+function show_load_error(error) {
+  console.error('pinsight:', error);
+  const root = document.getElementById('pt'), loader = root?.querySelector('.pt-loader');
+  if (!loader) return;
+  root.classList.add('pt-loading', 'pt-failed');
+  loader.replaceChildren(Object.assign(document.createElement('div'), { textContent: "pinsight couldn't load your duels." }),
+    Object.assign(document.createElement('small'), { textContent: `${error?.message || error}. your saved duels are untouched: reload the page to try again, and if it keeps happening, send this message to wenzhong on discord.` }));
 }
 // build ahead of time when the browser is idle, but never during a game (geoguessr needs the cpu there)
 const in_game = () => /^\/(duels|team-duels|game|challenge|battle-royale|live-challenge|bullseye|party|competitive)/.test(location.pathname);
@@ -723,7 +738,7 @@ setInterval(() => {
 // ---------- the dashboard app (runs in the page) ----------
 // gets the stored tables as json (#pt-data) and the column names. it never writes storage itself: everything that
 // should stick is sent to the userscript with postMessage.
-function dashboard_app(COLUMNS) {
+function dashboard_app(COLUMNS, show_load_error) {
   const data = JSON.parse(document.getElementById('pt-data').textContent);
   const root = document.getElementById('pt');
   const el = id => document.getElementById('pt-' + id);
@@ -1366,7 +1381,8 @@ function dashboard_app(COLUMNS) {
     // charts measure text when drawn; redraw once geist arrives so labels use it and don't clip
     const font = '500 12px "Geist Variable"';
     if (!document.fonts.check(font)) document.fonts.load(font).then(apply_theme).catch(() => {});
-  }, () => { root.classList.remove('pt-loading'); el('stat').textContent = "couldn't load charts. you're offline or a script was blocked."; });
+  }, () => { root.classList.remove('pt-loading'); el('stat').textContent = "couldn't load charts. you're offline or a script was blocked."; })
+    .catch(show_load_error); // anything that breaks while drawing the first time
   maplibre_js.then(async () => {
     if (closed) return; // a newer dashboard owns the shared map now
     // one map + one webgl context per tab: reopening moves the same map node in instead of building a new one
@@ -1556,6 +1572,8 @@ const CSS = `
 #pt .pt-loader{display:none;position:absolute;z-index:30;top:50%;left:50%;transform:translate(-50%,-50%);align-items:center;gap:10px;height:var(--h);padding:0 16px;
   border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);box-shadow:var(--sh);font-size:13px;font-weight:500;color:var(--muted)}
 #pt.pt-loading .pt-loader{display:flex}
+#pt.pt-failed .pt-loader{flex-direction:column;align-items:flex-start;gap:4px;height:auto;max-width:440px;padding:14px 16px;color:var(--fg)}
+#pt.pt-failed .pt-loader small{font-size:12px;font-weight:400;color:var(--subtle)}
 #pt.pt-loading .pt-section{opacity:.35;pointer-events:none}
 #pt .pt-spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--wash-2);border-top-color:var(--p-lav);animation:pt-spin .8s linear infinite}
 @keyframes pt-spin{to{transform:rotate(360deg)}}
