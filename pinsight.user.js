@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.18.0
+// @version      1.18.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1915,7 +1915,11 @@ const HTML = `
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
         <div class="pt-pinfo" id="pt-pinfo"></div>
-        <p class="pt-dempty">click any dot for that round, or a duel below for all its rounds.<br><span class="pt-kbd">←</span> <span class="pt-kbd">→</span> step through rounds, <span class="pt-kbd">b</span> bookmarks.</p>
+        <div class="pt-dempty"><div class="pt-hint">
+          <b>nothing picked</b>
+          <p>click a dot for that round, or a duel in duel history for all of its rounds.</p>
+          <div class="pt-keys"><span><span class="pt-kbd">←</span><span class="pt-kbd">→</span></span>step through rounds<span><span class="pt-kbd">b</span></span>bookmark a round<span><span class="pt-kbd">esc</span></span>close</div>
+        </div></div>
       </div>
     </article>
   </section>
@@ -2262,9 +2266,13 @@ const CSS = `
 #pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
 #pt .pt-detail{height:var(--map-h);overflow-y:auto;border-left:1px solid var(--line);background:var(--surface)} /* the summary sits beside the map, scrolling on its own */
-#pt .pt-dempty{display:none;height:100%;place-content:center;padding:24px;font-size:13px;line-height:2;color:var(--subtle);text-align:center}
+#pt .pt-dempty{display:none;height:100%;align-items:center;justify-content:center;padding:24px}
+#pt .pt-hint{display:flex;flex-direction:column;gap:8px;max-width:260px;font-size:13px;color:var(--subtle)}
+#pt .pt-hint b{font-size:14px;font-weight:600;color:var(--muted)}#pt .pt-hint p{line-height:1.5}
+#pt .pt-keys{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:8px 12px;margin-top:8px;padding-top:16px;border-top:1px solid var(--line)}
+#pt .pt-keys>span{display:flex;gap:4px}
 #pt .pt-idle .pt-pinfo{display:none}
-#pt .pt-idle .pt-dempty{display:grid}
+#pt .pt-idle .pt-dempty{display:flex}
 /* selection panel (a round or a whole duel): head + actions, then full-width rows */
 #pt .pt-pinfo{position:relative;display:flex;flex-direction:column;gap:16px;padding:18px 20px}
 #pt .pt-phead{display:flex;flex-direction:column;gap:4px;min-width:0;padding-right:36px} /* clear of the close button */
