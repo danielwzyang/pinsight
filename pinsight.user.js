@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.8.0
+// @version      1.8.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -66,15 +66,15 @@ function load_account(on_done) {
   GM_xmlhttpRequest({ url: 'https://www.geoguessr.com/api/v3/profiles', timeout: 15000,
     onload: response => {
       if (response.status === 401 || response.status === 403) return done('sign in to geoguessr first.');
-      if (response.status >= 300) return done(`couldn't load your geoguessr account: geoguessr answered ${response.status}. try again in a minute.`);
+      if (response.status >= 300) return done(`geoguessr isn't responding (${response.status}). try again in a minute.`);
       try {
         const user = JSON.parse(response.responseText).user;
         if (user?.id) { account = { id: user.id, nick: user.nick }; GM_setValue('me', account); return done(''); }
       } catch {}
       done('sign in to geoguessr first.');
     },
-    onerror: () => done("couldn't reach geoguessr to load your account. check your connection and try again."),
-    ontimeout: () => done('geoguessr took too long to load your account. try again in a minute.') });
+    onerror: () => done("couldn't reach geoguessr. check your connection."),
+    ontimeout: () => done('geoguessr is taking too long. try again in a minute.') });
 }
 
 // ---------- reading a duel ----------
@@ -401,7 +401,7 @@ async function catch_up() {
   if (!get_saved('E', []).length || Date.now() - get_saved('caught', 0) < 3600e3) return;
   set_saved('caught', Date.now());
   const added = (await import_recent(500, () => {}, true).catch(() => null))?.added;
-  if (added) { toast(`logged ${added} duel${added > 1 ? 's' : ''} pinsight had missed`); dashboard_stale = true; refresh_dashboard(); }
+  if (added) { toast(`found ${added} duel${added > 1 ? 's' : ''} pinsight missed`); dashboard_stale = true; refresh_dashboard(); }
 }
 let import_progress = null; // { found, max, page, checked } while an import runs
 function show_import_progress() { // one notice that updates in place
@@ -420,8 +420,7 @@ function render_broken_row() {
   const note = document.getElementById('pt-broken-note'), button = document.getElementById('pt-retrybroken');
   if (!note) return;
   const n = get_saved('broken', []).length;
-  note.textContent = n ? `${n} duel${n > 1 ? 's' : ''} failed to load in earlier imports (geoguessr errored or took too long). retry fetches just those.`
-    : 'none: every duel pinsight tried to import loaded fine.';
+  note.textContent = n ? `${n} duel${n > 1 ? 's' : ''} didn't load last time. retry tries just those.` : 'none. everything loaded fine.';
   button.disabled = !n || importing;
 }
 // the top-bar button: the last 3 months. options: the last year (as far back as the feed goes), or just the duels that
@@ -441,7 +440,7 @@ function run_import(button, days = 90, max_duels = Infinity, only_ids = null) {
       if (result) {
         const { added, failed } = result, duels = n => `${n} ranked duel${n > 1 ? 's' : ''}`;
         const summary = only_ids ? (added ? `imported ${duels(added)}` : 'nothing new imported') : added ? `imported ${duels(added)}` : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`;
-        toast(summary + (failed ? ` · ${failed} ${only_ids ? 'still ' : ''}couldn't be read${only_ids ? '' : ': retry them in options'}` : ''));
+        toast(summary + (failed ? ` · ${failed} ${only_ids ? 'still ' : ''}didn't load${only_ids ? '' : ' (retry in options)'}` : ''));
       }
       dashboard_stale = true; refresh_dashboard();
     }, error => toast(`import stopped: ${error.message}`))
@@ -608,7 +607,7 @@ function show_load_error(error) {
   if (!loader) return;
   root.classList.add('pt-loading', 'pt-failed');
   loader.replaceChildren(Object.assign(document.createElement('div'), { textContent: "pinsight couldn't load your duels." }),
-    Object.assign(document.createElement('small'), { textContent: `${error?.message || error}. your saved duels are untouched: reload the page to try again, and if it keeps happening, send this message to wenzhong on discord.` }));
+    Object.assign(document.createElement('small'), { textContent: `${error?.message || error}. your duels are safe. reload to try again, and if it keeps happening, send this to wenzhong on discord.` }));
 }
 // build ahead of time when the browser is idle, but never during a game (geoguessr needs the cpu there)
 const in_game = () => /^\/(duels|team-duels|game|challenge|battle-royale|live-challenge|bullseye|party|competitive)/.test(location.pathname);
@@ -631,7 +630,7 @@ function render_sync_panel(message = '') {
   if (chip) {
     chip.textContent = !session ? 'sign in to sync' : sync_running ? 'syncing…' : waiting ? `${waiting} to upload` : last_sync ? `synced ${time_ago(last_sync)}` : 'not synced yet';
     chip.classList.toggle('pt-off', !session);
-    chip.title = session ? `signed in as ${session.email}` : 'your duels are only in this browser. sign in to keep a copy in the cloud.';
+    chip.title = session ? `signed in as ${session.email}` : 'your duels only live in this browser. sign in to back them up.';
     // the panel opens right under the chip; a click outside or esc closes it
     const popup = document.getElementById('pt-syncpop');
     const set_open = open => { popup.hidden = !open; chip.setAttribute('aria-expanded', open); if (!get_session()) render_sync_panel(); if (open) popup.querySelector('input,button')?.focus(); };
@@ -645,7 +644,7 @@ function render_sync_panel(message = '') {
   if (!session) {
     // the email/password form only exists while the panel is open: a hidden one makes password managers (bitwarden) act up on every page
     if (document.getElementById('pt-syncpop')?.hidden) return box.replaceChildren();
-    box.innerHTML = `<p class="pt-muted">pinsight keeps everything in this browser. make a free account to sync your games across devices and keep a copy in the cloud.</p>
+    box.innerHTML = `<p class="pt-muted">everything's saved in this browser. make a free account to sync across devices and keep a backup in the cloud.</p>
       <form class="pt-form" id="pt-auth">
         <input class="pt-input" type="email" name="email" placeholder="email" autocomplete="email" required>
         <input class="pt-input" type="password" name="password" placeholder="password (8+ characters)" autocomplete="new-password" minlength="8" required>
@@ -663,8 +662,8 @@ function render_sync_panel(message = '') {
     form.querySelector('[data-create]').onclick = () => submit(true);
     return;
   }
-  const status = message || (sync_running ? 'syncing…' : waiting ? `${waiting} game${waiting > 1 ? 's' : ''} waiting to upload` : last_sync ? `last synced ${time_ago(last_sync)}` : error);
-  box.innerHTML = `<p class="pt-muted">signed in as <b>${escape_html(session.email)}</b>. new games upload as you play; other devices pick them up when they open pinsight.</p>
+  const status = message || (sync_running ? 'syncing…' : waiting ? `${waiting} duel${waiting > 1 ? 's' : ''} waiting to upload` : last_sync ? `last synced ${time_ago(last_sync)}` : error);
+  box.innerHTML = `<p class="pt-muted">signed in as <b>${escape_html(session.email)}</b>. new duels upload as you play, and your other devices grab them when you open pinsight.</p>
     <p class="pt-note ${error && !last_sync ? 'pt-neg' : ''}" id="pt-syncmsg">${escape_html(status)}</p>
     <div class="pt-row pt-foot2"><button class="pt-link pt-danger" type="button" data-wipe>delete my cloud data</button>
       <div class="pt-row"><button class="pt-btn pt-sm pt-sec" type="button" data-out>sign out</button><button class="pt-btn pt-sm" type="button" data-now>sync now</button></div></div>`;
@@ -675,13 +674,13 @@ function render_sync_panel(message = '') {
     sync().then(() => {
       const downloaded = get_saved('E', []).length - had, duels = n => `${n} duel${n === 1 ? '' : 's'}`;
       if (downloaded) { dashboard_stale = true; open_dashboard(); }
-      render_sync_panel(!to_upload && !downloaded ? 'up to date: nothing waiting to upload, nothing in the cloud missing here.' : `synced: uploaded ${duels(to_upload)}, downloaded ${duels(downloaded)}.`);
+      render_sync_panel(!to_upload && !downloaded ? 'all synced up.' : `uploaded ${duels(to_upload)}, downloaded ${duels(downloaded)}.`);
     }, error => render_sync_panel(error.message));
   };
-  box.querySelector('[data-out]').onclick = () => { GM_setValue('sb', null); render_sync_panel('signed out. your games are still in this browser.'); };
+  box.querySelector('[data-out]').onclick = () => { GM_setValue('sb', null); render_sync_panel('signed out. your duels are still here.'); };
   box.querySelector('[data-wipe]').onclick = async () => {
-    if (!confirm('delete every game pinsight has uploaded for this geoguessr account? games in this browser stay.')) return;
-    try { await delete_cloud_games(); render_sync_panel('cloud copy deleted. games in this browser are untouched.'); } catch (error) { render_sync_panel(error.message); }
+    if (!confirm('delete your cloud copy? duels in this browser stay.')) return;
+    try { await delete_cloud_games(); render_sync_panel('deleted your cloud copy. everything in this browser is still here.'); } catch (error) { render_sync_panel(error.message); }
   };
 }
 
@@ -709,12 +708,12 @@ window.addEventListener('message', event => {
       set_saved('marks', [...marks]);
       break;
     }
-    case 'retry_skipped': set_saved('done', {}); toast('skipped duels forgotten. run an import to recheck them.'); break;
+    case 'retry_skipped': set_saved('done', {}); toast('done. the next import will look at them again.'); break;
     case 'delete_local':
       // the sync cursor stays, so the cloud copy isn't pulled straight back ('lastbk' is from older versions)
       for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged', 'marks', 'broken']) delete_saved(name);
       set_saved('imported500', Date.now()); // don't refill it straight away; import is a button away
-      dashboard_stale = true; open_dashboard(); toast('pinsight data in this browser deleted.');
+      dashboard_stale = true; open_dashboard(); toast('deleted everything in this browser.');
       break;
   }
 });
@@ -747,7 +746,7 @@ const watch_saved_tables = () => {
 load_account(problem => {
   // signed out of geoguessr: nothing to log, nothing to say. anything else (geoguessr down, no connection): say so,
   // since duels played on this page won't be logged
-  if (!account) return problem && !problem.startsWith('sign in') && toast(`duels on this page won't be logged: ${problem}`);
+  if (!account) return problem && !problem.startsWith('sign in') && toast(`can't log duels right now: ${problem}`);
   watch_saved_tables();
   prebuild_dashboard();
   if (Date.now() - get_saved('synced', 0) > 600e3) sync_soon(3000);
@@ -996,7 +995,7 @@ function dashboard_app(COLUMNS, show_load_error) {
     el('elo-title').textContent = `${mode} rating`;
     el('elo-now').textContent = last ? format_int(rating_after(last)) : '–';
     el('elo-d').innerHTML = last ? `${arrow(last_change)} last duel`
-      : view.ratings.length ? 'no rating yet: geoguessr shows one from gold division up' : `no ranked ${mode} duels${range_days ? ' in this range' : ' yet'}`;
+      : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.' : `no ranked ${mode} duels${range_days ? ' in this range' : ' yet'}`;
     const midnight = new Date(Date.now()).setHours(0, 0, 0, 0) / 1e3, today = ratings.filter(rating => rating.mode === mode && rating.time >= midnight);
     const rated_today = today.filter(has_rating), won_today = today.filter(rating => rating.win).length;
     const today_change = rated_today.length ? rating_after(rated_today.at(-1)) - rating_before(rated_today[0]) : null;
@@ -1100,12 +1099,12 @@ function dashboard_app(COLUMNS, show_load_error) {
   }
   // best/worst by one plain stat at a time, picked with the switch; a country needs a few rounds to be ranked
   const METRICS = {
-    hit: { get: x => x.hit, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'how often your guess lands in the country' },
-    region: { get: x => x.region, format: v => format_int(v) + ' km', bar: (v, max) => 1 - v / (max * 1.1), higher_is_better: false, sub: 'median km off, in rounds you got the country right' },
-    s: { get: x => x.avg, format: format_int, bar: v => v / 5000, higher_is_better: true, sub: 'avg score per round' },
-    good: { get: x => x.good, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'share of rounds scoring 4,500+' },
-    won: { get: x => x.round_win, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'share of rounds where you outscored your opponent' },
-    vs: { get: x => x.vs, format: v => signed(Math.round(v)), bar: v => (v + 2000) / 4000, higher_is_better: true, sub: 'avg points you gain or lose vs your opponent per round (the damage you deal)' },
+    hit: { get: x => x.hit, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'how often you guess the right country' },
+    region: { get: x => x.region, format: v => format_int(v) + ' km', bar: (v, max) => 1 - v / (max * 1.1), higher_is_better: false, sub: 'how far off you usually are when you get the country' },
+    s: { get: x => x.avg, format: format_int, bar: v => v / 5000, higher_is_better: true, sub: 'your average score' },
+    good: { get: x => x.good, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'how often you score 4,500+' },
+    won: { get: x => x.round_win, format: v => Math.round(100 * v) + '%', bar: v => v, higher_is_better: true, sub: 'how often you beat your opponent\'s score' },
+    vs: { get: x => x.vs, format: v => signed(Math.round(v)), bar: v => (v + 2000) / 4000, higher_is_better: true, sub: 'how many points you win or lose rounds by, on average' },
   };
   function render_best_worst() {
     const metric = METRICS[country_metric], countries = view.countries;
@@ -1119,10 +1118,10 @@ function dashboard_app(COLUMNS, show_load_error) {
       <span class="pt-cname">${country_name(x.code)}<small>${count(x.n, 'round')}</small></span>
       <span class="pt-meter"><span style="width:${100 * Math.min(1, fill)}%;background:${color}"></span></span><b class="tabular">${metric.format(metric.get(x))}</b></div>`;
     const best_count = Math.min(5, Math.ceil(ranked.length / 2)); // split so a country never shows up in both lists
-    const none = empty_box(view.rounds.length ? 'a country shows up here after a few rounds in it.' : 'no rounds in these filters.');
+    const none = empty_box(view.rounds.length ? 'play a few rounds in a country and it shows up here.' : 'no rounds in these filters.');
     el('best').innerHTML = ranked.slice(0, best_count).map((x, i) => row(x, i)).join('') || none;
     el('worst').innerHTML = ranked.slice(best_count).reverse().slice(0, 5).map((x, i) => row(x, i)).join('') || none;
-    el('minn').textContent = `${metric.sub} · min ${count(min_rounds, 'round')}`;
+    el('minn').textContent = `${metric.sub} · needs ${min_rounds}+ rounds`;
   }
 
   // the "every country" table: sortable, paged
@@ -1182,7 +1181,7 @@ function dashboard_app(COLUMNS, show_load_error) {
       const points = thin(source.map((rating, i) => ({ rating, y: after(rating), gap: i ? before(rating) - after(source[i - 1]) : 0 })), 400);
       const color = overall ? palette.lav : { moving: palette.peach, nm: palette.mint, nmpz: palette.pink }[mode];
       const tooltip = { ...CHART_OPTIONS.plugins.tooltip, filter: item => item.datasetIndex === 1, // the fill layer has no tooltip
-        callbacks: { footer: ([item]) => { const p = item && points[item.dataIndex]; return p?.gap ? `${signed(p.gap)} between the previous logged duel and this one\n(decay, a new season, or a duel pinsight didn't log)` : ''; } } };
+        callbacks: { footer: ([item]) => { const p = item && points[item.dataIndex]; return p?.gap ? `${signed(p.gap)} since the last duel pinsight saw\n(decay, a new season, or a missed duel)` : ''; } } };
       const values = points.map(p => p.y), label = overall ? 'overall rating' : `${mode} rating`;
       chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
         data: { labels: points.map(p => short_date(p.rating.time)),
@@ -1206,8 +1205,8 @@ function dashboard_app(COLUMNS, show_load_error) {
     el('n-max').textContent = pool.length.toLocaleString();
     el('export').disabled = !worst.length;
     el('practice-note').textContent = bookmarked
-      ? (pool.length ? `${count(pool.length, 'bookmarked round')} in ${mode}, as a map file for the geoguessr map maker.` : `no bookmarked ${mode} rounds yet. click a dot on the map, then ☆ bookmark.`)
-      : `your worst ${mode} rounds as a map file for the geoguessr map maker.`;
+      ? (pool.length ? `${count(pool.length, 'bookmarked round')} in ${mode}, as a map for the geoguessr map maker.` : `no bookmarked ${mode} rounds yet. click a dot on the map and hit ☆ bookmark.`)
+      : `your worst ${mode} rounds, as a map for the geoguessr map maker.`;
   }
 
   // duel history: hp by round. every duel fills the full width, one equal step per round (the duration is in the text);
@@ -1250,8 +1249,8 @@ function dashboard_app(COLUMNS, show_load_error) {
       ${link}<button class="pt-pclose" data-unpick aria-label="close" title="close (esc)">✕</button>`;
   };
   const bookmark_button = round => bookmarks.has(round_key(round))
-    ? '<button class="pt-btn pt-sm pt-sec pt-marked" type="button" data-bookmark title="remove from your bookmarked rounds">★ bookmarked</button>'
-    : '<button class="pt-btn pt-sm pt-sec" type="button" data-bookmark title="save this round for a practice map">☆ bookmark</button>';
+    ? '<button class="pt-btn pt-sm pt-sec pt-marked" type="button" data-bookmark title="remove bookmark">★ bookmarked</button>'
+    : '<button class="pt-btn pt-sm pt-sec" type="button" data-bookmark title="save it for a practice map">☆ bookmark</button>';
   function toggle_bookmark(round) {
     const key = round_key(round), on = !bookmarks.has(key);
     on ? bookmarks.add(key) : bookmarks.delete(key);
@@ -1318,7 +1317,7 @@ function dashboard_app(COLUMNS, show_load_error) {
   root.querySelector('.pt-scroller').addEventListener('scroll', event => filter_bar.classList.toggle('pt-stuck', event.target.scrollTop > filter_bar.offsetTop - 1), { passive: true });
   const show_logging = () => {
     el('log').textContent = data.logging_on ? 'auto import on' : 'auto import off';
-    el('log').title = data.logging_on ? 'ranked duels are saved as you play, and missed ones are picked up from your activity feed. click to pause' : 'click to turn auto import back on';
+    el('log').title = data.logging_on ? 'saves your ranked duels as you play. click to pause' : 'paused. click to turn it back on';
     el('log').classList.toggle('pt-off', !data.logging_on);
   };
   show_logging();
@@ -1382,7 +1381,7 @@ function dashboard_app(COLUMNS, show_load_error) {
     const file = event.target.files[0];
     if (!file) return;
     try { const backup = JSON.parse(await file.text()); send({ pt: 'restore', R: backup.R, E: backup.E, U: backup.U, bookmarks: backup.bookmarks }); }
-    catch { el('stat').textContent = "couldn't read that file. pick a pinsight backup."; }
+    catch { el('stat').textContent = "that doesn't look like a pinsight backup."; }
   };
   el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${rounds.length.toLocaleString()} rounds saved in this browser`;
   function download(name, object) {
@@ -1418,7 +1417,7 @@ function dashboard_app(COLUMNS, show_load_error) {
     // charts measure text when drawn; redraw once geist arrives so labels use it and don't clip
     const font = '500 12px "Geist Variable"';
     if (!document.fonts.check(font)) document.fonts.load(font).then(apply_theme).catch(() => {});
-  }, () => { root.classList.remove('pt-loading'); el('stat').textContent = "couldn't load charts. you're offline or a script was blocked."; })
+  }, () => { root.classList.remove('pt-loading'); el('stat').textContent = "charts didn't load. you might be offline, or something blocked them."; })
     .catch(show_load_error); // anything that breaks while drawing the first time
   maplibre_js.then(async () => {
     if (closed) return; // a newer dashboard owns the shared map now
@@ -1447,7 +1446,7 @@ function dashboard_app(COLUMNS, show_load_error) {
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
     if (!closed) { put('pts', map_points); draw_selection(); } // whatever render_all already worked out
   }, () => {
-    map_note = "couldn't load the map. you're offline or a script was blocked.";
+    map_note = "the map didn't load. you might be offline, or something blocked it.";
     el('stat').textContent = map_note;
     el('gmap').innerHTML = `<div class="pt-empty"><div class="pt-lg">map's off</div><p class="pt-muted">${map_note}</p></div>`;
   });
@@ -1465,7 +1464,7 @@ const HTML = `
       <div class="pt-syncwrap"><button class="pt-chip" id="pt-syncchip" aria-haspopup="dialog" aria-expanded="false"></button>
         <div class="pt-pop" id="pt-syncpop" role="dialog" aria-label="sync" hidden><header class="pt-ch"><h3>sync</h3><span class="pt-meta">optional</span></header><div class="pt-syncbox" id="pt-sync"></div></div></div>
       <button class="pt-chip" id="pt-log"></button>
-      <button class="pt-btn" type="button" id="pt-import" title="ranked duels from the last 3 months that aren't saved yet">import duels</button>
+      <button class="pt-btn" type="button" id="pt-import" title="grabs your ranked duels from the last 3 months">import duels</button>
       <button class="pt-iconbtn" id="pt-close" aria-label="close" title="close (\`)">✕</button>
     </div>
   </header>
@@ -1494,13 +1493,13 @@ const HTML = `
     <div class="pt-ov2">
       <article class="pt-card">
         <header class="pt-ch"><h3>progress</h3><div class="pt-row"><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
-            <p>one point per logged duel: your rating after it. points are evenly spaced, not by date.</p>
-            <p><b>dotted</b>: the step into a duel whose starting rating doesn't match where the previous logged duel ended. the difference happened in between: decay, a new season or a rating reset by geoguessr, or a duel pinsight didn't log. it's never counted as a duel's result.</p></div></details>
+            <p>each point is one duel, spaced evenly rather than by date.</p>
+            <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details>
           <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></div></header>
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden>no ranked duels in these filters.</p></div>
       </article>
       <article class="pt-card">
-        <header class="pt-ch"><h3>activity</h3><span class="pt-meta" title="every mode counts. days start at 00:00 utc, like geoguessr's streak">all modes · utc days</span></header>
+        <header class="pt-ch"><h3>activity</h3><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak">all modes · utc days</span></header>
         <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-streak">0</div><div class="pt-muted">day streak</div></div>
         <div><div class="pt-calm" id="pt-cal-m"></div><div class="pt-cal" id="pt-cal"></div></div>
         <p class="pt-muted tabular" id="pt-cal-sum"></p>
@@ -1525,7 +1524,7 @@ const HTML = `
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden>no rounds in these filters.</p>
         <div class="pt-float pt-tl pt-row">
-          <div class="pt-legend" title="how far off your guess was, on a log scale"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span></div>
+          <div class="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span></div>
         </div>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
@@ -1545,7 +1544,7 @@ const HTML = `
     <div class="pt-grid">
       <article class="pt-card pt-wide">
         <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
-        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="5,000 minus your score, summed over every round in the country. wrong country: rounds where your guess was outside it. wrong region: you had the country but guessed far off.">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="share of rounds where you outscored your opponent">rounds won</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="median km off, in rounds you got the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
+        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="all the points you didn't get in this country, split into wrong country and wrong region">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="how often you beat your opponent's score">rounds won</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="how far off you usually are when you get the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
       </article>
     </div>
   </section>
@@ -1554,11 +1553,11 @@ const HTML = `
     <div class="pt-grid pt-optgrid">
       <div class="pt-optcol">
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>your data</h3></header>
-          <div class="pt-set"><div><h3 id="pt-stored"></h3><p class="pt-note">download everything as a file.</p></div>
+          <div class="pt-set"><div><h3 id="pt-stored"></h3><p class="pt-note">save a copy of all your duels.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-backup">download</button></div>
-          <div class="pt-set"><div><h3>load a file</h3><p class="pt-note">adds the duels from a pinsight download. nothing already saved is overwritten.</p></div>
+          <div class="pt-set"><div><h3>load a file</h3><p class="pt-note">adds duels from a pinsight download. nothing gets overwritten.</p></div>
             <label class="pt-btn pt-sm pt-sec">load file<input type="file" id="pt-restore" accept=".json" hidden></label></div>
-          <div class="pt-set"><div><h3>delete data in this browser</h3><p class="pt-note">removes every duel saved here. your cloud copy isn't touched: sync now brings it back.</p></div>
+          <div class="pt-set"><div><h3>delete data in this browser</h3><p class="pt-note">clears this browser. your cloud copy stays, and sync now brings it back.</p></div>
             <button class="pt-btn pt-sm pt-danger-btn" type="button" id="pt-wipe">delete</button></div>
         </article>
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>practice</h3><div class="pt-seg pt-sm"><button data-practice="worst" class="pt-on">worst rounds</button><button data-practice="bookmarked">bookmarked</button></div></header>
@@ -1569,17 +1568,17 @@ const HTML = `
       </div>
       <div class="pt-optcol">
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>import</h3></header>
-          <div class="pt-set"><div><h3>import the last year</h3><p class="pt-note">import duels (top right) takes the last 3 months. this goes back a year, as far as geoguessr's activity feed reaches. duels you already have are skipped.</p></div>
+          <div class="pt-set"><div><h3>import the last year</h3><p class="pt-note">goes back a year instead of 3 months. that's as far as geoguessr's activity feed goes.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-importall">import year</button></div>
           <div class="pt-set"><div><h3>duels that couldn't be read</h3><p class="pt-note" id="pt-broken-note"></p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-retrybroken">retry</button></div>
-          <div class="pt-set"><div><h3>recheck skipped duels</h3><p class="pt-note">forgets which duels pinsight checked and skipped (unranked, team, not finished loading), so the next import looks at them again.</p></div>
+          <div class="pt-set"><div><h3>recheck skipped duels</h3><p class="pt-note">the next import looks again at duels it skipped, like ones that hadn't finished yet.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-forget">recheck</button></div>
         </article>
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>preferences</h3></header>
-          <div class="pt-set"><div><h3>keyboard shortcut</h3><p class="pt-note">opens and closes pinsight on geoguessr. click, then press the key you want.</p></div>
+          <div class="pt-set"><div><h3>keyboard shortcut</h3><p class="pt-note">opens and closes pinsight. click it, then press a key.</p></div>
             <button class="pt-btn pt-sm pt-sec pt-key" type="button" id="pt-hotkey">\`</button></div>
-          <div class="pt-set"><div><h3>colors</h3><p class="pt-note">colorblind uses blue and orange instead of green and pink for good / bad, wins / losses and the map.</p></div>
+          <div class="pt-set"><div><h3>colors</h3><p class="pt-note">colorblind swaps green and pink for blue and orange.</p></div>
             <div class="pt-seg pt-sm"><button data-cb="0">default</button><button data-cb="1">colorblind</button></div></div>
         </article>
       </div>
