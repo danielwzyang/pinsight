@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.18.1
+// @version      1.18.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -977,11 +977,13 @@ function dashboardApp(COLUMNS, showLoadError) {
       { id: 'nums', type: 'symbol', source: 'pts', filter: ['has', 'n'], layout: { 'icon-image': ['concat', 'pt-n', ['to-string', ['get', 'n']]],
         'icon-allow-overlap': true, 'icon-ignore-placement': true } },
     ] });
-  const fit = (lngLats, maxZoom) => {
+  // eases the map onto these points. margin: the share of the map left empty on each side, so the points sit in the middle
+  const fit = (lngLats, maxZoom, margin = 0) => {
     if (!map || !lngLats.length) return;
     let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
     for (const [lng, lat] of lngLats) { west = Math.min(west, lng); south = Math.min(south, lat); east = Math.max(east, lng); north = Math.max(north, lat); }
-    map.fitBounds([[west, south], [east, north]], { padding: 60, maxZoom: maxZoom, duration: 500, linear: true }); // linear: straight there, no zoom out and back in
+    const { clientWidth: width, clientHeight: height } = map.getContainer(), x = Math.max(60, width * margin), y = Math.max(60, height * margin);
+    map.fitBounds([[west, south], [east, north]], { padding: { top: y, bottom: y, left: x, right: x }, maxZoom, duration: 500, linear: true }); // linear: straight there, no zoom out and back in
   };
   // distance → color, along the bad → good ramp (pink, peach, yellow, mint). rebuilt when the theme changes
   let palette = {}, ramp = [];
@@ -1524,7 +1526,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (!selectedGame) return deselect();
     showGame();
     root.querySelector('.pt-mapcard').scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-    fit((roundsOf[selectedGame] || []).flatMap(round => [[round.lng, round.lat], ...guessesOf(round).map(([lngLat]) => lngLat)]), 5);
+    focusGame();
   }
   // both guesses of a round, as [lngLat, color]: each drawn on the short way round from the location
   const guessesOf = round => {
@@ -1568,11 +1570,15 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (event.target.closest('[data-unpick]')) deselect();
     if (event.target.closest('[data-bookmark]') && selectedRound) toggleBookmark(selectedRound);
     const row = event.target.closest('[data-round]'), round = row && (roundsOf[selectedGame] || []).find(r => r.number === +row.dataset.round);
-    if (round) { showRound(round); keepInView(round); }
+    if (round) { showRound(round); focusRound(round); }
   });
   // with a round or duel picked: ← → step through the rounds on the map (in time order), b bookmarks, esc steps back
   // stepping with the keys: pan (never zoom) to a round whose location is off screen
-  const keepInView = round => { if (map && !map.getBounds().contains([round.lng, round.lat])) map.easeTo({ center: [round.lng, round.lat], duration: 400 }); };
+  // a picked round: the location and both guesses, centered, at a medium zoom (a country or two across), taking up the middle of the map.
+  // a picked duel: all its rounds and guesses
+  const roundPoints = round => [[round.lng, round.lat], ...guessesOf(round).map(([lngLat]) => lngLat)];
+  const focusRound = round => fit(roundPoints(round), 4, .3);
+  const focusGame = () => fit((roundsOf[selectedGame] || []).flatMap(roundPoints), 5, .08);
   // a picked duel cycles overview → round 1 → … → last round → overview, both ways. otherwise: every round in time order,
   // stopping at either end
   function stepRound(step) {
@@ -1580,12 +1586,12 @@ function dashboardApp(COLUMNS, showLoadError) {
     const i = selectedRound ? mapRounds.indexOf(selectedRound) : -1;
     if (selectedGame) {
       const stops = mapRounds.length + 1, next = ((i + 1 + step) % stops + stops) % stops - 1; // -1: the overview
-      if (next < 0) { selectedRound = null; drawSelection(); showGame(); return true; }
-      showRound(mapRounds[next]); keepInView(mapRounds[next]);
+      if (next < 0) { selectedRound = null; drawSelection(); showGame(); focusGame(); return true; }
+      showRound(mapRounds[next]); focusRound(mapRounds[next]);
       return true;
     }
     const next = mapRounds[i + step];
-    if (next) { showRound(next); keepInView(next); }
+    if (next) { showRound(next); focusRound(next); }
     return true;
   }
   const onKey = event => {
@@ -1820,7 +1826,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     } else { el('gmap').append(window.__pinsightMap.container); window.__pinsightMap.map.resize(); }
     map = window.__pinsightMap.map;
     window.__pinsightMap.app = appId;
-    window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : showRound(mapRounds[i])); // the same dot again: deselect
+    window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : (showRound(mapRounds[i]), focusRound(mapRounds[i]))); // the same dot again: deselect
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
     if (!closed) { put('pts', mapPoints); drawSelection(); } // whatever renderAll already worked out
