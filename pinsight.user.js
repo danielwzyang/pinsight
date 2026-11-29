@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.6.2
+// @version      1.6.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -14,6 +14,7 @@
 // @grant        GM_addValueChangeListener
 // @grant        GM_download
 // @grant        GM_getResourceText
+// @grant        GM_openInTab
 // @grant        unsafeWindow
 // @require      https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js
 // @resource     chartjs https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js
@@ -674,6 +675,12 @@ window.addEventListener('message', event => {
 const toggle_dashboard = () => dashboard_open() ? close_dashboard() : open_dashboard();
 const hotkey = () => GM_getValue('hotkey', '`');
 GM_registerMenuCommand('open / close pinsight', toggle_dashboard);
+// opens the address the script was installed from (greasy fork's update link when it came from there), which brings up
+// tampermonkey's update screen. without one, a greasy fork search for pinsight
+GM_registerMenuCommand('update pinsight', () => {
+  const script = typeof GM_info === 'object' ? GM_info.script : {};
+  GM_openInTab(script.downloadURL || script.updateURL || 'https://greasyfork.org/en/scripts?q=pinsight', { active: true });
+});
 // only the hotkey itself is touched; every other key goes to the game
 addEventListener('keydown', event => {
   if (event.key !== hotkey() || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.target.closest?.('input,textarea,select') || event.target.isContentEditable) return;
