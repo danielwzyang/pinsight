@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.14.3
+// @version      1.14.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -942,7 +942,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   const closeApp = () => {
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
-    ['pts', 'lines', 'guesses', 'ring', 'tlines', 'tguesses'].forEach(source => put(source, [])); // nothing left drawing while closed
+    ['pts', 'lines', 'guesses', 'ring', 'tguesses'].forEach(source => put(source, [])); // nothing left drawing while closed
     if (window.__pinsightMap?.app === appId) window.__pinsightMap.pick = null;
     closed = true;
     window.removeEventListener('message', onTheirGuesses);
@@ -961,7 +961,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   // basemap: openfreemap vector tiles (free, no key), drawn with just what we need: land, water, borders, country names
   const mapStyle = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
-      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring', 'tlines', 'tguesses'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
+      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring', 'tguesses'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
     layers: [
       { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
@@ -974,14 +974,12 @@ function dashboardApp(COLUMNS, showLoadError) {
         paint: { 'text-color': token('subtle'), 'text-halo-color': token('map-land'), 'text-halo-width': 1 } },
       // our data, bottom to top: glow, lines to guesses, guess pins, the selected ring, then the dots (on top, so all stay clickable)
       { id: 'glow', type: 'circle', source: 'pts', paint: { 'circle-radius': 6, 'circle-color': ['get', 'c'], 'circle-opacity': .16 } },
-      { id: 'lines', type: 'line', source: 'lines', paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
-      // the opponent's guess: a dashed line in their color, and a dot
-      { id: 'tlines', type: 'line', source: 'tlines', paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'], 'line-dasharray': [2, 2] } },
-      // guess pins (theirs red, yours white): the round's winning guess is bigger with a green ring
-      { id: 'tguesses', type: 'circle', source: 'tguesses', paint: { 'circle-radius': ['+', ['get', 'r'], ['case', ['==', ['get', 'won'], 1], 1.5, 0]], 'circle-color': token('p-red'),
-        'circle-stroke-color': ['case', ['==', ['get', 'won'], 1], token('pos'), token('surface')], 'circle-stroke-width': ['case', ['==', ['get', 'won'], 1], 2, 1.5] } },
-      { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['+', ['get', 'r'], ['case', ['==', ['get', 'won'], 1], 1.5, 0]], 'circle-color': '#fff',
-        'circle-stroke-color': ['case', ['==', ['get', 'won'], 1], token('pos'), token('surface')], 'circle-stroke-width': ['case', ['==', ['get', 'won'], 1], 2, 1.5] } },
+      // guess lines, yours and theirs (white): solid when that player won the round, dashed when they lost
+      { id: 'lines', type: 'line', source: 'lines', filter: ['!=', ['get', 'dash'], 1], paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
+      { id: 'dlines', type: 'line', source: 'lines', filter: ['==', ['get', 'dash'], 1], paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'], 'line-dasharray': [2, 2] } },
+      // guess pins: yours white, theirs red
+      { id: 'tguesses', type: 'circle', source: 'tguesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': token('p-red') } },
+      { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': '#fff' } },
       { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } },
       // dots; a picked duel's dots (n = round number) are big enough to hold their number. a 5k (g) is a gold star (the 'stars'
       // layer) over an invisible dot of its own, so it stays clickable like the rest
@@ -999,7 +997,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (!map || !lngLats.length) return;
     let west = Infinity, south = Infinity, east = -Infinity, north = -Infinity;
     for (const [lng, lat] of lngLats) { west = Math.min(west, lng); south = Math.min(south, lat); east = Math.max(east, lng); north = Math.max(north, lat); }
-    map.fitBounds([[west, south], [east, north]], { padding: 60, maxZoom: maxZoom, duration: 500 });
+    map.fitBounds([[west, south], [east, north]], { padding: 60, maxZoom: maxZoom, duration: 500, linear: true }); // linear: straight there, no zoom out and back in
   };
   // distance → color, along the bad → good ramp (pink, peach, yellow, mint). rebuilt when the theme changes
   let palette = {}, ramp = [];
@@ -1408,8 +1406,8 @@ function dashboardApp(COLUMNS, showLoadError) {
     selectedRound = round;
     const duelRound = duelRoundOf(round), gap = duelRound ? duelRound.myScore - duelRound.theirScore : 0;
     const streetView = `https://www.google.com/maps/@?api=1&map_action=pano&pano=${encodeURIComponent(round.pano || '')}&viewpoint=${round.lat},${round.lng}&heading=${round.heading || 0}`;
-    const side = (who, pin, won, score, lines) => `<div class="pt-side${won ? ' pt-won' : ''}">
-      <div class="pt-sidehead"><i class="pt-pin ${pin}"></i>${who}${won ? '<span class="pt-wonchip">won the round</span>' : ''}</div>
+    const side = (who, pin, won, score, lines, lost = false) => `<div class="pt-side${won ? ' pt-won' : ''}">
+      <div class="pt-sidehead"><i class="pt-pin ${pin}"></i><i class="pt-lnk${lost ? ' pt-dash' : ''}" title="${lost ? 'dashed line: lost the round' : 'solid line'}"></i>${who}${won ? '<span class="pt-wonchip">won the round</span>' : ''}</div>
       <div class="pt-md tabular pt-sidescore">${score}</div>${lines.filter(Boolean).map(line => `<div class="pt-meta pt-sideline">${line}</div>`).join('')}</div>`;
     const missed = round.guessCountry && round.guessCountry !== round.country;
     // hp before → after this round, for one side, with the round's multiplier
@@ -1422,12 +1420,12 @@ function dashboardApp(COLUMNS, showLoadError) {
     const you = side('you', 'pt-pin-me', gap > 0,
       `${round.score >= 5000 ? '<i class="pt-star" title="5k">★</i>' : ''}${formatInt(round.score)}`,
       [hpLine('myHp'), `${formatInt(round.km)} km off · ${round.seconds}s`,
-        round.guessCountry ? (missed ? `<span class="pt-neg pt-cline">${flag(round.guessCountry)}${clip(`guessed ${countryName(round.guessCountry)}`, `guessed ${countryName(round.guessCountry)}`)}</span>` : '<span class="pt-pos">right country</span>') : '']);
+        round.guessCountry ? (missed ? `<span class="pt-neg pt-cline">${flag(round.guessCountry)}${clip(`guessed ${countryName(round.guessCountry)}`, `guessed ${countryName(round.guessCountry)}`)}</span>` : '<span class="pt-pos">right country</span>') : ''], gap < 0);
     let versus = you;
     if (duelRound) {
       const multiplier = +(duelRound.multiplier || 1).toFixed(1), damage = Math.abs(gap) * multiplier;
       const theirKm = duelRound.theirLat != null ? kmBetween(round.lat, round.lng, duelRound.theirLat, duelRound.theirLng) : null;
-      const them = side('them', 'pt-pin-them', gap < 0, formatInt(duelRound.theirScore), [hpLine('theirHp'), theirKm != null ? `${formatInt(theirKm)} km off` : 'loading their guess…']);
+      const them = side('them', 'pt-pin-them', gap < 0, formatInt(duelRound.theirScore), [hpLine('theirHp'), theirKm != null ? `${formatInt(theirKm)} km off` : 'loading their guess…'], gap > 0);
       const hit = `<div class="pt-dmg ${gap > 0 ? 'pt-pos' : gap < 0 ? 'pt-neg' : 'pt-dim'}"><span class="pt-label">${gap > 0 ? 'dealt' : gap < 0 ? 'took' : 'tie'}</span>
         <b class="tabular">${gap < 0 ? '−' : ''}${gap ? formatInt(damage) : '0'}</b><small class="pt-mult">${multiplier}× multiplier</small><span class="pt-arrow" aria-hidden="true">${gap > 0 ? '→' : gap < 0 ? '←' : ''}</span></div>`;
       versus = you + hit + them;
@@ -1462,14 +1460,14 @@ function dashboardApp(COLUMNS, showLoadError) {
     const round = selectedRound, gameRounds = selectedGame ? (roundsOf[selectedGame] || []).filter(r => r.guessLat != null) : [];
     const lone = round && round.guessLat != null && !gameRounds.includes(round) ? [round] : [];
     put('ring', round ? [point([round.lng, round.lat], { c: roundRgb(round), r: selectedGame ? 10.5 : 6.5 })] : []);
-    put('lines', [...gameRounds.map(r => guessLine(r, r === round ? .85 : .45, r === round ? 2 : 1.25)), ...lone.map(r => guessLine(r, .85, 2))]);
     const winner = r => { const d = duelRoundOf(r); return !d ? 0 : d.myScore > d.theirScore ? 1 : d.myScore < d.theirScore ? -1 : 0; }; // 1 you, -1 them
-    put('guesses', [...gameRounds.map(r => point(guessPoint(r), { r: r === round ? 4 : 3, won: +(winner(r) === 1) })), ...lone.map(r => point(guessPoint(r), { r: 4, won: +(winner(r) === 1) }))]);
+    const line = (r, to, lost, focus) => ({ type: 'Feature', properties: { o: focus ? .85 : .4, w: focus ? 2 : 1.25, dash: +lost }, geometry: { type: 'LineString', coordinates: [[r.lng, r.lat], to] } });
     // their guesses: the picked round's, or every round of a picked duel
     const theirs = (selectedGame ? roundsOf[selectedGame] || [] : round ? [round] : []).map(r => [r, duelRoundOf(r)]).filter(([, d]) => d?.theirLat != null);
-    const theirPoint = (r, d) => [near(r.lng, d.theirLng), d.theirLat], focus = r => !round || r === round;
-    put('tlines', theirs.map(([r, d]) => ({ type: 'Feature', properties: { o: focus(r) ? .75 : .3, w: focus(r) && round ? 1.75 : 1.25 }, geometry: { type: 'LineString', coordinates: [[r.lng, r.lat], theirPoint(r, d)] } })));
-    put('tguesses', theirs.map(([r, d]) => point(theirPoint(r, d), { r: r === round ? 4 : 3, won: +(winner(r) === -1) })));
+    const theirPoint = (r, d) => [near(r.lng, d.theirLng), d.theirLat], focus = r => !selectedGame || r === round;
+    put('lines', [...[...gameRounds, ...lone].map(r => line(r, guessPoint(r), winner(r) === -1, focus(r))), ...theirs.map(([r, d]) => line(r, theirPoint(r, d), winner(r) === 1, focus(r)))]);
+    put('guesses', [...gameRounds.map(r => point(guessPoint(r), { r: r === round ? 4 : 3 })), ...lone.map(r => point(guessPoint(r), { r: 4 }))]);
+    put('tguesses', theirs.map(([r, d]) => point(theirPoint(r, d), { r: r === round ? 4 : 3 })));
     const gameId = selectedGame || round?.gameId;
     if (gameId && (selectedGame ? roundsOf[selectedGame] || [] : [round]).some(r => duelRoundOf(r) && duelRoundOf(r).theirLat == null)) askTheirGuesses(gameId);
   }
@@ -2190,9 +2188,9 @@ const CSS = `
 #pt .pt-side{display:flex;flex-direction:column;gap:4px;min-width:0;padding:12px 14px;border-radius:var(--r-inner);background:var(--wash);border:1px solid var(--line)}
 #pt .pt-side.pt-won{border-color:color-mix(in srgb,var(--pos) 70%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--pos) 35%,transparent)}
 #pt .pt-sidehead{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:500;color:var(--muted)}
-#pt .pt-pin{width:9px;height:9px;border-radius:50%;flex:none;box-shadow:0 0 0 1.5px var(--surface)}
+#pt .pt-pin{width:9px;height:9px;border-radius:50%;flex:none}
+#pt .pt-lnk{width:16px;height:0;margin:0 2px 0 -6px;border-top:2px solid var(--muted);flex:none}#pt .pt-lnk.pt-dash{border-top-style:dashed}
 #pt .pt-pin-me{background:#fff}#pt .pt-pin-them{background:var(--p-red)}
-#pt .pt-won .pt-pin{box-shadow:0 0 0 2px var(--pos)}
 #pt .pt-wonchip{margin-left:auto;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;color:var(--pos);background:color-mix(in srgb,var(--pos) 14%,transparent);white-space:nowrap}
 #pt .pt-sidescore{display:flex;align-items:center;gap:8px}
 #pt .pt-hpline b{font-weight:600;color:var(--muted)}#pt .pt-hpline b.pt-neg{color:var(--wrong)}
