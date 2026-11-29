@@ -7,12 +7,12 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 - today's duels, record and rating change for the mode
 - your mode rating and overall rating over time on one chart, plus avg score and your win rate over the last 20 duels. rating changes between logged duels (decay, or a duel pinsight missed) are shown dotted and never counted as a loss
 - win rate, avg score, rounds won, 4,500+ rate, points vs your opponent per round, right-country rate
-- every round on a map, colored by how far off you were. a round shows whether you won it, both scores, the damage with its multiplier, and your opponent's guess. click a dot to see where you guessed, or a duel to see all its rounds. **← →** step through rounds, **b** bookmarks
+- every round on a map, colored by how far off you were. click a dot for that round: both guesses on the map (you mint, them pink), both scores, who guessed first, and the damage. click a duel for all its rounds as a table, like geoguessr's summary. **← →** step through rounds, **b** bookmarks
 - 5ks in gold, and round numbers on a picked duel's pins
 - duel history with hp round by round, filterable by wins / losses and higher / lower rated opponents, or just one day
 - best and worst countries by right country, region, avg score, 4,500+, rounds won or points vs your opponent
 - points lost per country, split into rounds where you missed the country and rounds where you had it but guessed far off
-- avg score by guess time, and win rate by how your opponent's rating compares to yours
+- avg score by guess time, win rate by how your opponent's rating compares to yours, and rounds won by who guessed first
 - a notice after each duel that it was logged, with your rating change for the mode and overall
 - a 6-month activity calendar and day streak (utc, like geoguessr's)
 - bookmark rounds, and export your worst or your bookmarked rounds as a practice map (one mode per map)
@@ -24,6 +24,7 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 - **first run:** it imports your last 100 ranked duels from your activity feed. **import duels** (top right) gets the last 3 months, and **import year** in options goes back a year, as far as geoguessr's activity feed reaches. duels already saved stay forever.
 - **auto import:** new ranked duels are saved as you play, and ones it missed are picked up from your activity feed.
 - duels geoguessr fails to send during an import are counted, and **retry** in options fetches just those.
+- duels saved before 1.15 don't know who guessed first: **fill in** in options loads them again.
 - **sync (optional):** make an account to keep a copy in the cloud and use it on more than one device. it only uploads your duels, and only you can see them.
 - team duels, unranked duels, private games and classic games are ignored.
 - ranked duels from bronze and silver, where geoguessr shows no rating, are saved too: they count everywhere except the rating charts.
