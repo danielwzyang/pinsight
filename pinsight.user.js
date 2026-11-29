@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.13.1
+// @version      1.13.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -959,11 +959,14 @@ function dashboardApp(COLUMNS, showLoadError) {
       { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': '#fff',
         'circle-stroke-color': token('surface'), 'circle-stroke-width': 1.5 } },
       { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } },
-      // dots: 5ks (g) drawn on top with a white edge; a picked duel's dots (n = round number) are big enough to hold their number
+      // dots; a picked duel's dots (n = round number) are big enough to hold their number. a 5k (g) is a gold star (the 'stars'
+      // layer) over an invisible dot of its own, so it stays clickable like the rest
       { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['get', 'g'] }, paint: {
-        'circle-radius': ['case', ['has', 'n'], ['case', ['boolean', ['feature-state', 'hover'], false], 9, 8], ['boolean', ['feature-state', 'hover'], false], 5.5, ['==', ['get', 'g'], 1], 4.5, 3.5],
-        'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff',
-        'circle-stroke-width': ['case', ['boolean', ['feature-state', 'hover'], false], 1.5, ['==', ['get', 'g'], 1], 1, 0] } },
+        'circle-radius': ['case', ['has', 'n'], ['case', ['boolean', ['feature-state', 'hover'], false], 9, 8], ['==', ['get', 'g'], 1], 7, ['boolean', ['feature-state', 'hover'], false], 5.5, 3.5],
+        'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-opacity': ['case', ['==', ['get', 'g'], 1], 0, 1],
+        'circle-stroke-width': ['case', ['==', ['get', 'g'], 1], 0, ['boolean', ['feature-state', 'hover'], false], 1.5, 0] } },
+      { id: 'stars', type: 'symbol', source: 'pts', filter: ['==', ['get', 'g'], 1], layout: { 'icon-image': 'pt-star', 'icon-allow-overlap': true, 'icon-ignore-placement': true,
+        'icon-size': ['case', ['has', 'n'], 1.35, 1] } },
       { id: 'nums', type: 'symbol', source: 'pts', filter: ['has', 'n'], layout: { 'text-field': ['to-string', ['get', 'n']], 'text-font': ['Noto Sans Regular'],
         'text-size': 11, 'text-allow-overlap': true, 'text-ignore-placement': true }, paint: { 'text-color': '#141418' } },
     ] });
@@ -1427,6 +1430,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   }
   const onKey = event => {
     if (closed || root.classList.contains('pt-away') || event.ctrlKey || event.metaKey || event.altKey || event.target.closest?.('input,textarea,select')) return;
+    if (event.key === 'Escape' && !el('ddpop').hidden) { event.preventDefault(); event.stopPropagation(); return setCalendarOpen(false); } // the day picker first
     const handled = event.key === 'Escape' ? !el('detail').classList.contains('pt-idle') && (deselect(), true)
       : event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? stepRound(event.key === 'ArrowRight' ? 1 : -1)
       : event.key.toLowerCase() === 'b' && selectedRound && data.hotkey.toLowerCase() !== 'b' ? (toggleBookmark(selectedRound), true) : false;
@@ -1465,9 +1469,53 @@ function dashboardApp(COLUMNS, showLoadError) {
     root.querySelectorAll(`[${attribute}]`).forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
   }
   if (Number.isInteger(prefs.n) && prefs.n > 0) el('n').value = prefs.n;
-  if (duels.length) { el('dd').min = localDay(duels[0].time); el('dd').max = localDay(Math.max(duels.at(-1).time, Date.now() / 1e3)); }
-  el('dd').onchange = () => { duelDay = el('dd').value; duelPage = 0; el('dd-clear').hidden = !duelDay; if (view) renderDuelList(); };
-  el('dd-clear').onclick = () => { el('dd').value = ''; el('dd').onchange(); };
+  // the day picker: a month calendar in a popover. days you played (in this mode) are shaded by how many duels; the rest can't be picked
+  const DAY_LABEL = dateFormat({ month: 'short', day: 'numeric' }), MONTH_LABEL = dateFormat({ month: 'long', year: 'numeric' });
+  const dayDate = key => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
+  let calMonth = null; // the first of the month on show
+  const setDay = key => {
+    duelDay = key; duelPage = 0;
+    el('dd').textContent = key ? DAY_LABEL(dayDate(key)) : 'any day';
+    el('dd').classList.toggle('pt-on', !!key);
+    el('dd-clear').hidden = !key;
+    if (view) renderDuelList();
+  };
+  function renderCalendar() {
+    const counts = {};
+    for (const duel of duels) if (inMode(duel)) { const key = localDay(duel.time); counts[key] = (counts[key] || 0) + 1; }
+    const played = Object.keys(counts).sort(), most = maxOf(Object.values(counts), 1), today = localDay(Date.now() / 1e3);
+    const first = played[0] ? dayDate(played[0]) : new Date(), last = new Date();
+    const monthIndex = d => d.getFullYear() * 12 + d.getMonth(), y = calMonth.getFullYear(), m = calMonth.getMonth();
+    const start = new Date(y, m, 1 - new Date(y, m, 1).getDay()); // the sunday on or before the 1st
+    let cells = '';
+    for (let i = 0; i < 42; i++) {
+      const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i), key = localDay(d / 1e3), n = counts[key] || 0;
+      const cls = [d.getMonth() !== m && 'pt-out', key === today && 'pt-today', key === duelDay && 'pt-on', n && 'pt-has'].filter(Boolean).join(' ');
+      cells += `<button type="button" class="${cls}" data-day="${key}"${n ? ` style="--a:${(.2 + .55 * n / most).toFixed(2)}" title="${count(n, 'duel')}"` : ' disabled'}>${d.getDate()}</button>`;
+    }
+    el('ddpop').innerHTML = `<div class="pt-calhead"><button type="button" class="pt-calnav" data-month="-1" aria-label="previous month"${monthIndex(calMonth) <= monthIndex(first) ? ' disabled' : ''}>‹</button>
+      <span>${MONTH_LABEL(calMonth).toLowerCase()}</span><button type="button" class="pt-calnav" data-month="1" aria-label="next month"${monthIndex(calMonth) >= monthIndex(last) ? ' disabled' : ''}>›</button></div>
+      <div class="pt-calgrid pt-calwd">${['s', 'm', 't', 'w', 't', 'f', 's'].map(x => `<span>${x}</span>`).join('')}</div><div class="pt-calgrid">${cells}</div>
+      <p class="pt-meta">${played.length ? `shaded: days you played ${modeWord()}duels` : `no ${modeWord()}duels yet`}</p>`;
+  }
+  const setCalendarOpen = open => {
+    el('ddpop').hidden = !open; el('dd').setAttribute('aria-expanded', open);
+    if (!open) return;
+    calMonth = duelDay ? dayDate(duelDay) : new Date(); calMonth.setDate(1);
+    renderCalendar();
+    el('ddpop').classList.remove('pt-up'); // opens downward, unless that runs off the screen
+    if (el('ddpop').getBoundingClientRect().bottom > window.innerHeight - 8) el('ddpop').classList.add('pt-up');
+  };
+  el('dd').onclick = () => setCalendarOpen(el('ddpop').hidden);
+  el('dd-clear').onclick = () => { setDay(''); setCalendarOpen(false); };
+  el('ddpop').onclick = event => {
+    const nav = event.target.closest('[data-month]'), day = event.target.closest('[data-day]');
+    if (nav && !nav.disabled) { calMonth.setMonth(calMonth.getMonth() + +nav.dataset.month); renderCalendar(); }
+    if (day && !day.disabled) { setDay(day.dataset.day); setCalendarOpen(false); el('dd').focus(); }
+  };
+  // a click outside closes it (a month arrow re-renders the calendar, so its button is gone from the page by now: not outside)
+  root.addEventListener('click', event => { if (!el('ddpop').hidden && event.target.isConnected && !event.target.closest('.pt-datewrap')) setCalendarOpen(false); });
+  el('ddpop').addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); setCalendarOpen(false); el('dd').focus(); } });
   root.querySelector(`[data-cb="${data.colorblind ? 1 : 0}"]`).classList.add('pt-on');
   segmented('data-cb', value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forgetCharts(); renderAll(); });
   el('elo-modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) root.querySelector(`[data-mode="${pill.dataset.pickmode}"]`).click(); };
@@ -1580,6 +1628,17 @@ function dashboardApp(COLUMNS, showLoadError) {
       // events are registered once and call whichever dashboard is open now
       const setHover = (id, on) => newMap.setFeatureState({ source: 'pts', id }, { hover: on });
       newMap.on('click', 'dots', event => shared.pick?.(event.features[0].id));
+      // the 5k star: drawn once on a canvas (2× for sharp screens) when the map first asks for it
+      newMap.on('styleimagemissing', event => {
+        if (event.id !== 'pt-star' || newMap.hasImage('pt-star')) return;
+        const size = 44, canvas = Object.assign(document.createElement('canvas'), { width: size, height: size }), context = canvas.getContext('2d');
+        context.beginPath();
+        for (let i = 0; i < 10; i++) { const r = i % 2 ? 7.5 : 17, a = Math.PI / 5 * i - Math.PI / 2; context.lineTo(size / 2 + r * Math.cos(a), size / 2 + 1 + r * Math.sin(a)); }
+        context.closePath();
+        context.fillStyle = token('p-gold'); context.fill();
+        context.lineJoin = 'round'; context.lineWidth = 3; context.strokeStyle = '#fff'; context.stroke();
+        newMap.addImage('pt-star', context.getImageData(0, 0, size, size), { pixelRatio: 2 });
+      });
       newMap.on('mousemove', 'dots', event => {
         const id = event.features[0].id;
         if (shared.hover !== id) { if (shared.hover != null) setHover(shared.hover, false); setHover(id, true); shared.hover = id; }
@@ -1658,7 +1717,8 @@ const HTML = `
   <section class="pt-section"><h2>duels</h2>
     <article class="pt-card">
       <header class="pt-ch"><h3>duel history</h3>
-        <div class="pt-row"><span class="pt-datewrap"><input class="pt-input pt-date" id="pt-dd" type="date" aria-label="show the duels from one day" title="show the duels from one day"><button class="pt-dclear" id="pt-dd-clear" type="button" aria-label="clear the day" title="clear the day" hidden>✕</button></span>
+        <div class="pt-row"><span class="pt-datewrap"><button class="pt-datebtn" id="pt-dd" type="button" aria-haspopup="dialog" aria-expanded="false" title="show the duels from one day">any day</button><button class="pt-dclear" id="pt-dd-clear" type="button" aria-label="clear the day" title="clear the day" hidden>✕</button>
+          <div class="pt-pop pt-calpop" id="pt-ddpop" role="dialog" aria-label="pick a day" hidden></div></span>
         <div class="pt-seg pt-sm"><button data-dres="all" class="pt-on">all</button><button data-dres="win">wins</button><button data-dres="loss">losses</button></div>
         <div class="pt-seg pt-sm"><button data-dopp="any" class="pt-on">any opponent</button><button data-dopp="higher" title="opponents rated above you">higher rated</button><button data-dopp="lower" title="opponents rated below you">lower rated</button></div>
         <div class="pt-row pt-key"><i style="background:var(--p-mint)"></i><span class="pt-meta">you</span><i style="background:var(--p-pink)"></i><span class="pt-meta">them</span></div>
@@ -1673,7 +1733,7 @@ const HTML = `
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
         <div class="pt-float pt-tl pt-row">
-          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span></div>
+          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold"><i>★</i>5k</span></div>
         </div>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
@@ -1908,10 +1968,27 @@ const CSS = `
 #pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;height:56px;cursor:pointer}
 #pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 96px 72px}
 #pt .pt-crow.pt-xrow{grid-template-columns:minmax(0,1fr) 96px 64px}
-#pt .pt-datewrap{display:inline-flex;align-items:center;gap:2px}
-#pt .pt-input.pt-date{height:30px;width:140px;padding:0 10px;font-size:12px;border-radius:var(--r-in);border-color:var(--line)}
+#pt .pt-datewrap{position:relative;display:inline-flex;align-items:center;gap:2px}
+#pt .pt-datebtn{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px 0 10px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer}
+#pt .pt-datebtn::before{content:"";width:12px;height:12px;flex:none;background:currentColor;opacity:.8;
+  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='black' stroke-width='1.3' d='M1.5 3h9v7.5h-9zM1.5 5.2h9M4 1.5v2.5M8 1.5v2.5'/%3E%3C/svg%3E") center/contain no-repeat;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='black' stroke-width='1.3' d='M1.5 3h9v7.5h-9zM1.5 5.2h9M4 1.5v2.5M8 1.5v2.5'/%3E%3C/svg%3E") center/contain no-repeat}
+#pt .pt-datebtn:hover{background:var(--hover);color:var(--fg)}#pt .pt-datebtn.pt-on{color:var(--fg);border-color:color-mix(in srgb,var(--p-lav) 55%,transparent)}
+#pt .pt-calpop{width:264px;gap:10px;padding:14px;z-index:30}#pt .pt-calpop.pt-up{top:auto;bottom:calc(100% + 8px)}
+#pt .pt-calhead{display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:500}
+#pt .pt-calnav{width:28px;height:28px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:16px;line-height:1;cursor:pointer}
+#pt .pt-calnav:hover:not(:disabled){background:var(--wash-2);color:var(--fg)}#pt .pt-calnav:disabled{opacity:.25;cursor:default}
+#pt .pt-calgrid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px}
+#pt .pt-calwd span{text-align:center;font-size:11px;color:var(--subtle)}
+#pt .pt-calgrid button{height:32px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;font-variant-numeric:tabular-nums;cursor:pointer}
+#pt .pt-calgrid button:disabled{opacity:.35;cursor:default}
+#pt .pt-calgrid .pt-has{background:color-mix(in srgb,var(--p-lav) calc(var(--a) * 100%),transparent);color:var(--fg);font-weight:500}
+#pt .pt-calgrid .pt-has:hover{outline:1px solid var(--fg);outline-offset:-1px}
+#pt .pt-calgrid .pt-out{opacity:.4}
+#pt .pt-calgrid .pt-today{box-shadow:inset 0 0 0 1px var(--subtle)}
+#pt .pt-calgrid .pt-on{background:var(--accent);color:var(--accent-fg);opacity:1}
 #pt .pt-dclear{width:24px;height:24px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:11px;cursor:pointer}#pt .pt-dclear:hover{background:var(--wash);color:var(--fg)}
-#pt .pt-gold{display:inline-flex;align-items:center;gap:5px;padding-left:6px;border-left:1px solid var(--line)}#pt .pt-gold i{width:8px;height:8px;border-radius:50%;background:var(--p-gold);box-shadow:0 0 0 1px #fff}
+#pt .pt-gold{display:inline-flex;align-items:center;gap:4px;padding-left:6px;border-left:1px solid var(--line)}#pt .pt-gold i{font-style:normal;font-size:13px;line-height:1;color:var(--p-gold);text-shadow:0 0 1px #fff,0 0 1px #fff}
 #pt .pt-kbd{display:inline-block;min-width:18px;padding:0 5px;border-radius:4px;background:var(--wash-2);border:1px solid var(--line);font:500 11px/16px ui-monospace,monospace;color:var(--muted);text-align:center}
 #pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cell .pt-clip{max-width:200px}
