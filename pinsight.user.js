@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.12.1
+// @version      1.12.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -949,6 +949,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     layers: [
       { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
+      { id: 'heat', type: 'heatmap', source: 'pts', layout: { visibility: 'none' } }, // density view, styled in applyMapView
       { id: 'borders', type: 'line', source: 'omt', 'source-layer': 'boundary',
         filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
         paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, .5, 6, 1.2] } },
@@ -1106,7 +1107,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     mapRounds = selectedGame ? roundsOf[selectedGame] || [] : view.rounds;
     el('map-empty').hidden = !!mapRounds.length;
     mapPoints = mapRounds.map((round, i) => point([round.lng, round.lat],
-      { c: roundRgb(round), g: round.score >= 5000 ? 1 : 0, ...(selectedGame ? { n: round.number ?? i + 1 } : {}) }, i));
+      { c: roundRgb(round), g: round.score >= 5000 ? 1 : 0, s: 1 / Math.cos(Math.min(85, Math.abs(round.lat)) * Math.PI / 180), ...(selectedGame ? { n: round.number ?? i + 1 } : {}) }, i));
     put('pts', mapPoints); // the map can arrive after the charts; the sources simply fill in once it's there
     drawSelection();
     renderGameChip();
@@ -1123,27 +1124,28 @@ function dashboardApp(COLUMNS, showLoadError) {
   const densityBands = () => [palette.blue, palette.lav, palette.pink, palette.peach, palette.yellow, '#ffffff'].map((hex, i) => [...rgbOf(hex), DENSITY_ALPHA[i]]);
   const SCORE_BANDS = 8, scoreBands = () => Array.from({ length: SCORE_BANDS }, (_, i) => [...rampAt((i + .5) / SCORE_BANDS), .9]);
   let heatCanvas = null, heatFrame = 0;
-  const heatOn = () => mapView !== 'dots' && !selectedGame && !closed;
+  const heatOn = () => mapView === 'score' && !selectedGame && !closed; // the canvas: avg score only (density is the gpu heatmap)
   function drawHeat() {
     heatFrame = 0;
     if (!heatCanvas) heatCanvas = Object.assign(document.createElement('canvas'), { className: 'pt-heat' });
     if (heatCanvas.parentNode !== el('gmap')) el('gmap').append(heatCanvas);
     heatCanvas.hidden = !heatOn() || !map;
     if (heatCanvas.hidden) return;
-    const box = el('gmap'), W = box.clientWidth, H = box.clientHeight;
+    // drawn at half the screen's resolution and stretched (smoothly) by css: 4× fewer pixels to color, and the spots are soft anyway
+    const box = el('gmap'), HALF = 2, W = Math.ceil(box.clientWidth / HALF), H = Math.ceil(box.clientHeight / HALF);
     if (!W || !H) return;
     if (heatCanvas.width !== W || heatCanvas.height !== H) Object.assign(heatCanvas, { width: W, height: H });
     // add up on a coarse float grid (a spot spans ~20 cells whatever the zoom), then sample it smoothly per pixel
     const worldPx = 512 * 2 ** map.getZoom(), pxPerKm = worldPx / 40075, toRad = Math.PI / 180;
-    const cell = Math.max(1.5, heatKm * pxPerKm / Math.cos(map.getCenter().lat * toRad) / 3.5);
-    const gw = Math.ceil(W / cell) + 2, gh = Math.ceil(H / cell) + 2, weight = new Float32Array(gw * gh), good = new Float32Array(gw * gh);
+    const cell = Math.max(HALF, heatKm * pxPerKm / Math.cos(map.getCenter().lat * toRad) / 3.5);
+    const gw = Math.ceil(W * HALF / cell) + 2, gh = Math.ceil(H * HALF / cell) + 2, weight = new Float32Array(gw * gh), good = new Float32Array(gw * gh);
     const score = mapView === 'score';
     for (const round of mapRounds) {
       const p = map.project([round.lng, round.lat]), sigma = Math.max(.8, heatKm * pxPerKm / Math.cos(round.lat * toRad) / cell); // mercator stretches toward the poles
       const reach = 3 * sigma, twoSigma2 = 2 * sigma * sigma, g = score ? goodnessOf(round) : 0;
       for (const shift of [0, -worldPx, worldPx]) { // world copies either side
         const cx = (p.x + shift) / cell, cy = p.y / cell;
-        if (cx + reach < 0 || cx - reach > gw || cy + reach < 0 || cy - reach > gh) continue;
+        if (cx + reach < 0 || cx - reach > gw || cy + reach < 0 || cy - reach > gh) continue; // off screen
         for (let gy = Math.max(0, Math.ceil(cy - reach)), y1 = Math.min(gh - 1, cy + reach); gy <= y1; gy++) {
           const dy2 = (gy - cy) ** 2;
           for (let gx = Math.max(0, Math.ceil(cx - reach)), x1 = Math.min(gw - 1, cx + reach); gx <= x1; gx++) {
@@ -1156,9 +1158,9 @@ function dashboardApp(COLUMNS, showLoadError) {
     const bands = score ? scoreBands() : densityBands();
     const context = heatCanvas.getContext('2d'), image = context.createImageData(W, H), px = image.data;
     for (let y = 0; y < H; y++) {
-      const fy = y / cell, y0 = fy | 0, ty = fy - y0, row0 = y0 * gw, row1 = row0 + gw;
+      const fy = y * HALF / cell, y0 = fy | 0, ty = fy - y0, row0 = y0 * gw, row1 = row0 + gw;
       for (let x = 0; x < W; x++) {
-        const fx = x / cell, x0 = fx | 0, tx = fx - x0, a = row0 + x0, b = row1 + x0;
+        const fx = x * HALF / cell, x0 = fx | 0, tx = fx - x0, a = row0 + x0, b = row1 + x0;
         const amount = (weight[a] * (1 - tx) + weight[a + 1] * tx) * (1 - ty) + (weight[b] * (1 - tx) + weight[b + 1] * tx) * ty;
         if (amount < DENSITY_STEPS[0]) continue;
         let band;
@@ -1190,6 +1192,20 @@ function dashboardApp(COLUMNS, showLoadError) {
       : mapView === 'score' ? `<span class="pt-meta">far</span>${swatches(scoreBands())}<span class="pt-meta">close</span>`
       : `<span class="pt-meta">fewer</span>${swatches(densityBands())}<span class="pt-meta">16+ rounds</span>`;
     if (map?.getLayer('dots')) for (const id of ['glow', 'dots', 'nums']) map.setLayoutProperty(id, 'visibility', heat ? 'none' : 'visible');
+    if (map?.getLayer('heat')) {
+      const gpu = heat && mapView === 'density';
+      map.setLayoutProperty('heat', 'visibility', gpu ? 'visible' : 'none');
+      if (gpu) {
+        // a spot's radius is 3σ = 3 × heatKm on the ground: doubling every zoom level keeps it the same size on the map. s = mercator stretch
+        const r0 = 3 * heatKm * 512 / 40075;
+        map.setPaintProperty('heat', 'heatmap-radius', ['interpolate', ['exponential', 2], ['zoom'], 0, ['*', r0, ['get', 's']], 22, ['*', r0 * 2 ** 22, ['get', 's']]]);
+        // maplibre's spot peaks at 0.399 × intensity: scaled so density 1 = 16 lone-round peaks, then the same fixed steps as the legend
+        map.setPaintProperty('heat', 'heatmap-intensity', 1 / (16 * 0.3989422804014327));
+        const bands = densityBands();
+        map.setPaintProperty('heat', 'heatmap-color', ['step', ['heatmap-density'], 'rgba(0,0,0,0)',
+          ...DENSITY_STEPS.flatMap((step, i) => [Math.min(.999, step / 16), `rgba(${bands[i].join(',')})`])]);
+      }
+    }
     drawHeat();
   }
   function renderGameChip() {
@@ -1504,7 +1520,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   segmented('data-practice', value => { practiceSource = value; renderPractice(); savePrefs(); });
   segmented('data-ccm', value => { countryMetric = value; renderBestWorst(); savePrefs(); });
   segmented('data-mapview', value => { mapView = value; applyMapView(); savePrefs(); });
-  segmented('data-heatsize', value => { heatSize = value; heatKm = HEAT_SIZES[value]; queueHeat(); savePrefs(); });
+  segmented('data-heatsize', value => { heatSize = value; heatKm = HEAT_SIZES[value]; applyMapView(); savePrefs(); });
   // the saved picks, highlighted
   for (const [attribute, value] of [['data-range', range], ['data-prog', progressView], ['data-dres', duelResult], ['data-dopp', duelOpponent],
     ['data-practice', practiceSource], ['data-ccm', countryMetric], ['data-mapview', mapView], ['data-heatsize', heatSize]]) {
