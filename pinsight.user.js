@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.10.2
+// @version      1.11.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -802,7 +802,7 @@ function dashboardApp(COLUMNS, showLoadError) {
       if (!results) continue;
       let j = nextIndex[round.gameId] ?? 0;
       while (j < results.length && results[j].myScore !== round.score) j++;
-      if (j < results.length) { round.vs = round.score - results[j].theirScore; nextIndex[round.gameId] = j + 1; }
+      if (j < results.length) { round.vs = round.score - results[j].theirScore; round.number = j + 1; nextIndex[round.gameId] = j + 1; }
     }
   }
   const byTime = (a, b) => a.time - b.time;
@@ -863,8 +863,8 @@ function dashboardApp(COLUMNS, showLoadError) {
   let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
   let progressView = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
   let duelResult = oneOf(prefs.duelResult, ['all', 'win', 'loss'], 'all'), duelOpponent = oneOf(prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
-  let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst'), mapView = oneOf(prefs.mapView, ['dots', 'density', 'lost'], 'dots');
-  let selectedGame = '', selectedRound = null, duelQuery = '';
+  let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst'), mapView = oneOf(prefs.mapView, ['dots', 'density', 'score'], 'dots');
+  let selectedGame = '', selectedRound = null, duelDay = '';
   const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView, duelResult, duelOpponent, practiceSource, mapView, n: +el('n').value || 50 } });
   // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
   // only the labels on duels and rounds (and searching them) are in your own time zone
@@ -921,7 +921,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   const closeApp = () => {
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
-    ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
+    ['pts', 'lines', 'guesses', 'ring', 'heat'].forEach(source => put(source, [])); // nothing left drawing while closed
     if (window.__pinsightMap?.app === appId) window.__pinsightMap.pick = null;
     closed = true;
     document.removeEventListener('keydown', onEscape, true);
@@ -939,13 +939,11 @@ function dashboardApp(COLUMNS, showLoadError) {
   // basemap: openfreemap vector tiles (free, no key), drawn with just what we need: land, water, borders, country names
   const mapStyle = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
-      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
+      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring', 'heat'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
     layers: [
       { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
-      // heatmap view: a small kernel that grows with zoom (stays sharp), stepped colors for contour bands, nothing where there are no rounds
-      { id: 'heat', type: 'heatmap', source: 'pts', layout: { visibility: 'none' },
-        paint: { 'heatmap-radius': ['interpolate', ['exponential', 1.6], ['zoom'], 0, 4, 9, 275], 'heatmap-color': ['step', ['heatmap-density'], 'rgba(0,0,0,0)', .5, '#fff'] } },
+      { id: 'heat', type: 'fill', source: 'heat', layout: { visibility: 'none' }, paint: { 'fill-color': ['get', 'c'], 'fill-antialias': false } },
       { id: 'borders', type: 'line', source: 'omt', 'source-layer': 'boundary',
         filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
         paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, .5, 6, 1.2] } },
@@ -958,9 +956,14 @@ function dashboardApp(COLUMNS, showLoadError) {
       { id: 'lines', type: 'line', source: 'lines', paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
       { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': '#fff',
         'circle-stroke-color': token('surface'), 'circle-stroke-width': 1.5 } },
-      { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': 6.5, 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } },
-      { id: 'dots', type: 'circle', source: 'pts', paint: { 'circle-radius': ['case', ['boolean', ['feature-state', 'hover'], false], 5.5, 3.5],
-        'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': ['case', ['boolean', ['feature-state', 'hover'], false], 1.5, 0] } },
+      { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } },
+      // dots: 5ks (g) drawn on top with a white edge; a picked duel's dots (n = round number) are big enough to hold their number
+      { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['get', 'g'] }, paint: {
+        'circle-radius': ['case', ['has', 'n'], ['case', ['boolean', ['feature-state', 'hover'], false], 9, 8], ['boolean', ['feature-state', 'hover'], false], 5.5, ['==', ['get', 'g'], 1], 4.5, 3.5],
+        'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff',
+        'circle-stroke-width': ['case', ['boolean', ['feature-state', 'hover'], false], 1.5, ['==', ['get', 'g'], 1], 1, 0] } },
+      { id: 'nums', type: 'symbol', source: 'pts', filter: ['has', 'n'], layout: { 'text-field': ['to-string', ['get', 'n']], 'text-font': ['Noto Sans Regular'],
+        'text-size': 11, 'text-allow-overlap': true, 'text-ignore-placement': true }, paint: { 'text-color': '#141418' } },
     ] });
   const fit = (lngLats, maxZoom) => {
     if (!map || !lngLats.length) return;
@@ -971,7 +974,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   // distance → color, along the bad → good ramp (pink, peach, yellow, mint). rebuilt when the theme changes
   let palette = {}, ramp = [];
   const readPalette = () => {
-    palette = Object.fromEntries(['blue', 'lav', 'pink', 'peach', 'mint', 'yellow'].map(name => [name, token('p-' + name)]));
+    palette = Object.fromEntries(['blue', 'lav', 'pink', 'peach', 'mint', 'yellow', 'gold'].map(name => [name, token('p-' + name)]));
     ramp = [palette.pink, palette.peach, palette.yellow, palette.mint].map(hex => hex.match(/\w\w/g).map(x => parseInt(x, 16)));
   };
   // on a log scale of how far off you were: score falls exponentially with distance, so a linear score ramp spends most
@@ -982,8 +985,11 @@ function dashboardApp(COLUMNS, showLoadError) {
     const t = Math.min(1, Math.max(0, goodness)) * 3, i = Math.min(2, t | 0), f = t - i;
     return ramp[i].map((c, j) => Math.round(c + (ramp[i + 1][j] - c) * f));
   };
-  const roundColor = round => rampAt(Math.log(FAR_KM / Math.max(round.km, 1)) / Math.log(FAR_KM / NEAR_KM));
-  const roundRgb = round => { let rgb = colorCache.get(round.km); if (!rgb) colorCache.set(round.km, rgb = `rgb(${roundColor(round)})`); return rgb; };
+  const goodnessOf = round => Math.min(1, Math.max(0, Math.log(FAR_KM / Math.max(round.km, 1)) / Math.log(FAR_KM / NEAR_KM)));
+  const roundRgb = round => { // 5ks are gold
+    if (round.score >= 5000) return palette.gold;
+    let rgb = colorCache.get(round.km); if (!rgb) colorCache.set(round.km, rgb = `rgb(${rampAt(goodnessOf(round))})`); return rgb;
+  };
   let mapRounds = [], mapPoints = []; // what the map shows now (point i = mapRounds[i])
 
   // ---------- rendering ----------
@@ -1087,41 +1093,85 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('cal-sum').innerHTML = daysPlayed.length ? `best <b>${best}</b> · <b>${daysPlayed.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
   }
 
-  // map: every round as a dot colored by how far off you were (a focused duel only changes the map, not the stats)
+  // map: every round as a dot colored by how far off you were (a focused duel only changes the map, not the stats).
+  // 5ks are gold; a picked duel's dots are bigger and carry their round number
   function renderMap() {
     mapRounds = selectedGame ? roundsOf[selectedGame] || [] : view.rounds;
     el('map-empty').hidden = !!mapRounds.length;
-    mapPoints = mapRounds.map((round, i) => point([round.lng, round.lat], { c: roundRgb(round), l: (5000 - round.score) / 5000 }, i));
+    mapPoints = mapRounds.map((round, i) => point([round.lng, round.lat],
+      { c: roundRgb(round), g: round.score >= 5000 ? 1 : 0, ...(selectedGame ? { n: round.number ?? i + 1 } : {}) }, i));
     put('pts', mapPoints); // the map can arrive after the charts; the sources simply fill in once it's there
     drawSelection();
     renderGameChip();
     applyMapView();
   }
-  // dots, or a heatmap of where your rounds are (density) or where you lose points (lost). a picked duel always shows dots, so they stay clickable
+  // heatmap views, drawn as a raster: every round is splatted onto a fixed web-mercator grid (1024 cells for the world, about
+  // 40 km a cell at the equator) with a small gaussian, then each cell gets a stepped color. the grid is tied to the map,
+  // not the screen, so it looks the same at every zoom (just bigger cells). empty cells stay transparent.
+  // density: how many rounds are around there. score: how close you usually are around there (same colors as the dots).
+  // a picked duel always shows dots, so they stay clickable
   const rgbOf = hex => hex.match(/\w\w/g).map(x => parseInt(x, 16));
-  const mix = (a, b, f) => a.map((c, i) => Math.round(c + (b[i] - c) * f));
-  const HEAT_STOPS = [.03, .14, .28, .44, .62, .8], HEAT_ALPHA = [.3, .45, .58, .7, .82, .95];
-  const heatBands = () => HEAT_STOPS.map((stop, i) => {
-    const f = i / (HEAT_STOPS.length - 1);
-    const rgb = mapView === 'lost' ? rampAt(.62 * (1 - f)) : mix(rgbOf(palette.blue), rgbOf(palette.lav), f); // lost: yellow → pink
-    return [stop, `rgba(${rgb.join(',')},${HEAT_ALPHA[i]})`];
-  });
-  const DOTS_LEGEND = '<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span>';
+  const HEAT_SIZE = 1024, HEAT_LAT = 85.0511, SIGMA = 2.5, KERNEL_R = 7, MIN_WEIGHT = .2;
+  const KERNEL = []; for (let dy = -KERNEL_R; dy <= KERNEL_R; dy++) for (let dx = -KERNEL_R; dx <= KERNEL_R; dx++) KERNEL.push([dx, dy, Math.exp(-(dx * dx + dy * dy) / (2 * SIGMA * SIGMA))]);
+  const mercatorY = lat => { const s = Math.sin(Math.max(-HEAT_LAT, Math.min(HEAT_LAT, lat)) * Math.PI / 180); return (.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * HEAT_SIZE; };
+  const DENSITY_ALPHA = [.6, .72, .82, .9, .95, 1];
+  const densityBands = () => [palette.blue, palette.lav, palette.pink, palette.peach, palette.yellow, '#ffffff'].map((hex, i) => [...rgbOf(hex), DENSITY_ALPHA[i]]);
+  const SCORE_BANDS = 8, scoreBands = () => Array.from({ length: SCORE_BANDS }, (_, i) => [...rampAt((i + .5) / SCORE_BANDS), .9]);
+  let heatKey = '';
+  // the grid → square cells on the map: each row's runs of one color become one rectangle, so the map gets a few thousand shapes, not a texture
+  const latOfRow = y => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / HEAT_SIZE))) * 180 / Math.PI;
+  function drawHeat() {
+    const key = mapView + '|' + view.key + '|' + mapRounds.length + '|' + palette.pink;
+    if (key === heatKey) return;
+    heatKey = key;
+    const W = HEAT_SIZE, weight = new Float32Array(W * W), good = new Float32Array(W * W);
+    for (const round of mapRounds) {
+      const x0 = Math.round((round.lng + 180) / 360 * W), y0 = Math.round(mercatorY(round.lat)), g = goodnessOf(round);
+      for (const [dx, dy, w] of KERNEL) {
+        const y = y0 + dy; if (y < 0 || y >= W) continue;
+        const i = y * W + ((x0 + dx) % W + W) % W; // wraps round the antimeridian
+        weight[i] += w; good[i] += w * g;
+      }
+    }
+    let max = MIN_WEIGHT; for (const w of weight) if (w > max) max = w;
+    const bands = mapView === 'score' ? scoreBands() : densityBands(), logMax = Math.log(max / MIN_WEIGHT) || 1;
+    const colors = bands.map(([r, g, b, a]) => `rgba(${r},${g},${b},${a})`), cells = [];
+    const bandAt = i => weight[i] < MIN_WEIGHT ? -1 : mapView === 'score' ? Math.min(SCORE_BANDS - 1, Math.floor(good[i] / weight[i] * SCORE_BANDS))
+      : Math.min(bands.length - 1, Math.floor(Math.log(weight[i] / MIN_WEIGHT) / logMax * bands.length)); // log: one round still shows, a hotspot doesn't drown it
+    for (let y = 0; y < W; y++) {
+      const north = latOfRow(y), south = latOfRow(y + 1);
+      for (let x = 0; x < W;) {
+        const band = bandAt(y * W + x);
+        let end = x + 1;
+        while (end < W && bandAt(y * W + end) === band) end++;
+        if (band >= 0) {
+          const west = x / W * 360 - 180, east = end / W * 360 - 180;
+          cells.push({ type: 'Feature', properties: { c: colors[band] }, geometry: { type: 'Polygon', coordinates: [[[west, north], [east, north], [east, south], [west, south], [west, north]]] } });
+        }
+        x = end;
+      }
+    }
+    put('heat', cells);
+  }
+  const kbd = key => `<span class="pt-kbd">${key}</span>`;
+  const MAP_HINTS = {
+    dots: `click any dot to see that round and where you guessed. then ${kbd('←')} ${kbd('→')} step through rounds and ${kbd('b')} bookmarks.`,
+    density: 'brighter means more rounds there. switch to dots to click a round.',
+    score: 'colored by how far off you usually are around there: mint is close, pink is far. switch to dots to click a round.',
+  };
+  const swatches = bands => `<span class="pt-ramp" style="background:linear-gradient(90deg,${bands.map(([r, g, b, a], i) =>
+    `rgba(${r},${g},${b},${a}) ${i * 100 / bands.length}% ${(i + 1) * 100 / bands.length}%`).join(',')})"></span>`;
   function applyMapView() {
     const heat = mapView !== 'dots' && !selectedGame;
-    const bands = heat && heatBands(), band = 100 / HEAT_STOPS.length;
-    el('legend').title = heat ? (mapView === 'lost' ? 'where you lose the most points' : 'where your rounds are') : 'how far off you were';
-    el('legend').innerHTML = !heat ? DOTS_LEGEND : `<span class="pt-meta">fewer</span><span class="pt-ramp" style="background:linear-gradient(90deg,${bands.map(([, color], i) => `${color} ${i * band}% ${(i + 1) * band}%`).join(',')})"></span><span class="pt-meta">${mapView === 'lost' ? 'more points lost' : 'more rounds'}</span>`;
+    el('dempty').innerHTML = MAP_HINTS[heat ? mapView : 'dots'];
+    el('legend').title = !heat ? 'how far off you were' : mapView === 'score' ? 'how far off you usually are around there' : 'where your rounds are';
+    el('legend').innerHTML = !heat ? `<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold"><i></i>5k</span>`
+      : mapView === 'score' ? `<span class="pt-meta">far</span>${swatches(scoreBands())}<span class="pt-meta">close</span>`
+      : `<span class="pt-meta">fewer</span>${swatches(densityBands())}<span class="pt-meta">more rounds</span>`;
     if (!map?.getLayer('heat')) return;
-    for (const id of ['glow', 'dots']) map.setLayoutProperty(id, 'visibility', heat ? 'none' : 'visible');
+    for (const id of ['glow', 'dots', 'nums']) map.setLayoutProperty(id, 'visibility', heat ? 'none' : 'visible');
     map.setLayoutProperty('heat', 'visibility', heat ? 'visible' : 'none');
-    if (!heat) return;
-    // fewer rounds → each counts for more, so a small history still shows up and a big one doesn't turn into one blob
-    const lostMean = mean(mapRounds.map(round => 1 - round.score / 5000));
-    const scale = Math.min(1, Math.max(.04, 6 / Math.sqrt(mapRounds.length || 1))) / (mapView === 'lost' ? Math.max(.1, lostMean) : 1);
-    map.setPaintProperty('heat', 'heatmap-weight', mapView === 'lost' ? ['get', 'l'] : 1);
-    map.setPaintProperty('heat', 'heatmap-intensity', scale); // flat: the kernel already grows with zoom, so a lone round stays one faint band
-    map.setPaintProperty('heat', 'heatmap-color', ['step', ['heatmap-density'], 'rgba(0,0,0,0)', ...bands.flat()]);
+    if (heat) drawHeat();
   }
   function renderGameChip() {
     el('gchip').hidden = !selectedGame;
@@ -1279,13 +1329,12 @@ function dashboardApp(COLUMNS, showLoadError) {
     all: () => true, win: duel => duel.win, loss: duel => !duel.win,
     any: () => true, higher: duel => opponentGap(duel) > 0, lower: duel => opponentGap(duel) < 0,
   };
-  // search: every word has to match the map, the opponent's country (name or code), the date or win / loss
-  const plainCountry = code => { try { return isCountryCode(code) ? regionNames.of(code.toUpperCase()) : ''; } catch { return ''; } };
-  const searchTextOf = {};
-  const duelText = duel => searchTextOf[duel.gameId] ??= [duel.map, duel.theirCountry, plainCountry(duel.theirCountry), when(duel.time), duel.win ? 'win' : 'loss'].join(' ').toLowerCase();
-  const matchesQuery = duel => !duelQuery || duelQuery.split(/\s+/).every(word => duelText(duel).includes(word));
+  // one day (in your own time zone, like the dates on the rows): every duel in this mode that day, whatever the range at the top
+  const pad2 = n => String(n).padStart(2, '0');
+  const localDay = seconds => { const d = new Date(seconds * 1e3); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
   function renderDuelList() {
-    duelRows = view.duels.filter(duel => DUEL_FILTERS[duelResult](duel) && DUEL_FILTERS[duelOpponent](duel) && matchesQuery(duel)).reverse();
+    const pool = duelDay ? duels.filter(duel => duel.mode === mode && localDay(duel.time) === duelDay) : view.duels;
+    duelRows = pool.filter(duel => DUEL_FILTERS[duelResult](duel) && DUEL_FILTERS[duelOpponent](duel)).reverse();
     renderDuelPage();
   }
   function renderDuelPage() {
@@ -1304,7 +1353,7 @@ function dashboardApp(COLUMNS, showLoadError) {
         <span class="pt-opp">${ratingsVs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
     }).join('') + (duelRows.length > DUEL_PAGE_SIZE ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_PAGE_SIZE - pageRows.length) : '') ||
-      emptyBox(view.duels.length ? (duelQuery ? `no duels match “${escapeHtml(duelQuery)}”.` : 'no duels match these filters.') : ratings.length ? `no ranked ${mode} duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
+      emptyBox(duelDay ? `no ${mode} duels on ${escapeHtml(duelDay)}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${mode} duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
   }
 
   // more: guess time and rating gap, for the filters at the top
@@ -1351,7 +1400,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     const streetView = `https://www.google.com/maps/@?api=1&map_action=pano&pano=${encodeURIComponent(round.pano || '')}&viewpoint=${round.lat},${round.lng}&heading=${round.heading || 0}`;
     panel(`${flag(round.country)}<span>${countryName(round.country)}</span>`,
       `${round.guessCountry ? `<div class="pt-pguess ${missed ? 'pt-miss' : 'pt-hit'}">${missed ? `${flag(round.guessCountry)}you guessed ${countryName(round.guessCountry)}` : 'right country'}</div>` : ''}
-       <span class="pt-label">${when(round.time)} · ${escapeHtml(round.mode)}</span>`,
+       <span class="pt-label">${round.number ? `round ${round.number} · ` : ''}${when(round.time)} · ${escapeHtml(round.mode)}</span>`,
       [stat('score', `<i class="pt-sw" style="background:${roundRgb(round)}"></i>${formatInt(round.score)}`), stat('off by', `${formatInt(round.km)} km`), stat('time', `${round.seconds}s`)],
       `<div class="pt-row pt-pactions">${bookmarkButton(round)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(round.gameId)}/summary" title="this round's duel on geoguessr">geoguessr ↗</a><a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">google maps ↗</a></div>`);
     drawSelection();
@@ -1377,7 +1426,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   function drawSelection() {
     const round = selectedRound, gameRounds = selectedGame ? (roundsOf[selectedGame] || []).filter(r => r.guessLat != null) : [];
     const lone = round && round.guessLat != null && !gameRounds.includes(round) ? [round] : [];
-    put('ring', round ? [point([round.lng, round.lat], { c: roundRgb(round) })] : []);
+    put('ring', round ? [point([round.lng, round.lat], { c: roundRgb(round), r: selectedGame ? 10.5 : 6.5 })] : []);
     put('lines', [...gameRounds.map(r => guessLine(r, r === round ? .85 : .45, r === round ? 2 : 1.25)), ...lone.map(r => guessLine(r, .85, 2))]);
     put('guesses', [...gameRounds.map(r => point(guessPoint(r), { r: r === round ? 4 : 3 })), ...lone.map(r => point(guessPoint(r), { r: 4 }))]);
   }
@@ -1442,8 +1491,9 @@ function dashboardApp(COLUMNS, showLoadError) {
     root.querySelectorAll(`[${attribute}]`).forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
   }
   if (Number.isInteger(prefs.n) && prefs.n > 0) el('n').value = prefs.n;
-  let searchTimer;
-  el('dq').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { duelQuery = el('dq').value.trim().toLowerCase(); duelPage = 0; if (view) renderDuelList(); }, 120); };
+  if (duels.length) { el('dd').min = localDay(duels[0].time); el('dd').max = localDay(Math.max(duels.at(-1).time, Date.now() / 1e3)); }
+  el('dd').onchange = () => { duelDay = el('dd').value; duelPage = 0; el('dd-clear').hidden = !duelDay; if (view) renderDuelList(); };
+  el('dd-clear').onclick = () => { el('dd').value = ''; el('dd').onchange(); };
   root.querySelector(`[data-cb="${data.colorblind ? 1 : 0}"]`).classList.add('pt-on');
   segmented('data-cb', value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forgetCharts(); renderAll(); });
   el('elo-modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) root.querySelector(`[data-mode="${pill.dataset.pickmode}"]`).click(); };
@@ -1634,7 +1684,7 @@ const HTML = `
   <section class="pt-section"><h2>duels</h2>
     <article class="pt-card">
       <header class="pt-ch"><h3>duel history</h3>
-        <div class="pt-row"><input class="pt-input pt-search" id="pt-dq" type="search" placeholder="search map, country, date" aria-label="search duels" autocomplete="off">
+        <div class="pt-row"><span class="pt-datewrap"><input class="pt-input pt-date" id="pt-dd" type="date" aria-label="show the duels from one day" title="show the duels from one day"><button class="pt-dclear" id="pt-dd-clear" type="button" aria-label="clear the day" title="clear the day" hidden>✕</button></span>
         <div class="pt-seg pt-sm"><button data-dres="all" class="pt-on">all</button><button data-dres="win">wins</button><button data-dres="loss">losses</button></div>
         <div class="pt-seg pt-sm"><button data-dopp="any" class="pt-on">any opponent</button><button data-dopp="higher" title="opponents rated above you">higher rated</button><button data-dopp="lower" title="opponents rated below you">lower rated</button></div>
         <div class="pt-row pt-key"><i style="background:var(--p-mint)"></i><span class="pt-meta">you</span><i style="background:var(--p-pink)"></i><span class="pt-meta">them</span></div>
@@ -1649,13 +1699,13 @@ const HTML = `
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
         <div class="pt-float pt-tl pt-row">
-          <div class="pt-seg pt-sm pt-mapseg"><button data-mapview="dots" class="pt-on">dots</button><button data-mapview="density" title="where your rounds are">density</button><button data-mapview="lost" title="where you lose the most points">points lost</button></div>
+          <div class="pt-seg pt-sm pt-mapseg"><button data-mapview="dots" class="pt-on">dots</button><button data-mapview="density" title="where your rounds are">density</button><button data-mapview="score" title="how far off you usually are around there">avg score</button></div>
           <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span></div>
         </div>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
         <div class="pt-pinfo" id="pt-pinfo"></div>
-        <p class="pt-dempty">click any dot to see that round and where you guessed. then <span class="pt-kbd">←</span> <span class="pt-kbd">→</span> step through rounds and <span class="pt-kbd">b</span> bookmarks.</p>
+        <p class="pt-dempty" id="pt-dempty"></p>
       </div>
     </article>
   </section>
@@ -1730,7 +1780,7 @@ const CSS = `
   --bg:rgb(8 8 12/.62);--surface:#141418;--raised:#1e1e24;--hover:#26262d;--wash:rgb(255 255 255/.06);--wash-2:rgb(255 255 255/.1);
   --line:rgb(255 255 255/.09);--line-strong:rgb(255 255 255/.16);--map-land:#232329;--map-water:#141418;--map-border:#3a3a41;
   --fg:#f4f4f6;--muted:#c2c3ca;--subtle:#8e909a;
-  --p-blue:#9db4ff;--p-lav:#c4b2ff;--p-pink:#f7a8c4;--p-peach:#ffc49e;--p-mint:#97e3c2;--p-yellow:#f3dc8a;--miss-country:#f2a66a;
+  --p-blue:#9db4ff;--p-lav:#c4b2ff;--p-pink:#f7a8c4;--p-peach:#ffc49e;--p-mint:#97e3c2;--p-yellow:#f3dc8a;--p-gold:#ffc61a;--miss-country:#f2a66a;
   --accent:#c4b2ff;--accent-hover:#d4c6ff;--accent-fg:#16122a;--pos:#97e3c2;--wrong:#f7a8c4;
   --r-card:12px;--r-inner:8px;--r-ctl:8px;--r-in:6px;--h:36px;--sh:0 1px 2px rgb(0 0 0/.25),0 8px 24px -12px rgb(0 0 0/.6);
   background:var(--bg);backdrop-filter:blur(14px) saturate(140%);color:var(--fg);font:400 14px/1.5 "Geist Variable",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
@@ -1738,8 +1788,8 @@ const CSS = `
 #pt :is(button,input,select,textarea){font-family:inherit;line-height:normal}
 #pt [hidden]{display:none!important}
 #pt.pt-cb{--p-mint:#6cb6ff;--p-pink:#ffa35c;--pos:#6cb6ff;--wrong:#ffa35c;--miss-country:#c4b2ff} /* colorblind: blue/orange instead of mint/pink */
-#pt.pt-away{visibility:hidden;pointer-events:none;backdrop-filter:none}
-#pt.pt-away *{visibility:hidden!important} /* maplibre's attribution sets visibility:visible, which beats an inherited hidden */
+#pt.pt-away{visibility:hidden;pointer-events:none;backdrop-filter:none;opacity:0} /* opacity: nothing inside can show, whatever its own visibility says */
+#pt.pt-away *,#pt.pt-away *::before,#pt.pt-away *::after{visibility:hidden!important} /* maplibre's attribution sets visibility:visible, which beats an inherited hidden */
 #pt .pt-loader{display:none;position:absolute;z-index:30;top:50%;left:50%;transform:translate(-50%,-50%);align-items:center;gap:10px;height:var(--h);padding:0 16px;
   border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);box-shadow:var(--sh);font-size:13px;font-weight:500;color:var(--muted)}
 #pt.pt-failed .pt-loader{display:flex;flex-direction:column;align-items:flex-start;gap:4px;height:auto;max-width:440px;padding:14px 16px;color:var(--fg)}
@@ -1885,7 +1935,10 @@ const CSS = `
 #pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;height:56px;cursor:pointer}
 #pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 96px 72px}
 #pt .pt-crow.pt-xrow{grid-template-columns:minmax(0,1fr) 96px 64px}
-#pt .pt-input.pt-search{height:30px;width:200px;padding:0 12px;font-size:12px;border-radius:var(--r-in);border-color:var(--line)}
+#pt .pt-datewrap{display:inline-flex;align-items:center;gap:2px}
+#pt .pt-input.pt-date{height:30px;width:140px;padding:0 10px;font-size:12px;border-radius:var(--r-in);border-color:var(--line)}
+#pt .pt-dclear{width:24px;height:24px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:11px;cursor:pointer}#pt .pt-dclear:hover{background:var(--wash);color:var(--fg)}
+#pt .pt-gold{display:inline-flex;align-items:center;gap:5px;padding-left:6px;border-left:1px solid var(--line)}#pt .pt-gold i{width:8px;height:8px;border-radius:50%;background:var(--p-gold);box-shadow:0 0 0 1px #fff}
 #pt .pt-mapseg{box-shadow:var(--sh)}
 #pt .pt-kbd{display:inline-block;min-width:18px;padding:0 5px;border-radius:4px;background:var(--wash-2);border:1px solid var(--line);font:500 11px/16px ui-monospace,monospace;color:var(--muted);text-align:center}
 #pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
