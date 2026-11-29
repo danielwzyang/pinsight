@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.6.5
+// @version      1.6.6
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -714,8 +714,10 @@ const watch_saved_tables = () => {
   });
 };
 // refresh who's logged in once per page load (accounts can switch); start watching once we know
-load_account(() => {
-  if (!account) return;
+load_account(problem => {
+  // signed out of geoguessr: nothing to log, nothing to say. anything else (geoguessr down, no connection): say so,
+  // since duels played on this page won't be logged
+  if (!account) return problem && !problem.startsWith('sign in') && toast(`duels on this page won't be logged: ${problem}`);
   watch_saved_tables();
   prebuild_dashboard();
   if (Date.now() - get_saved('synced', 0) > 600e3) sync_soon(3000);
