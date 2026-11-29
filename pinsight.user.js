@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.8.2
+// @version      1.9.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -576,6 +576,8 @@ function buildDashboard(hidden = false) {
   const data = { ...readTables(), bookmarks: getSaved('marks', []), hotkey: hotkey(), loggingOn: loggingOn(), colorblind: colorblind(), nick: account.nick };
   root.innerHTML = `<style>${CSS}</style>${HTML}
     <script type="application/json" id="pt-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
+  root.querySelector('#pt-nick').textContent = account.nick || '';
+  root.querySelector('#pt-log').textContent = loggingOn() ? 'auto import on' : 'auto import off';
   document.body.append(root);
   requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) startDashboardApp(root); })); // paint the loading state before the heavy part
   for (const [id, days] of [['pt-import', 90], ['pt-importall', 365]]) {
@@ -623,7 +625,7 @@ const timeAgo = t => {
   return minutes < 1 ? 'just now' : minutes < 60 ? `${minutes}m ago` : minutes < 1440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1440)}d ago`;
 };
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-function renderSyncPanel(message = '') {
+function renderSyncPanel(message = '', isError = false) {
   const box = document.getElementById('pt-sync'), chip = document.getElementById('pt-syncchip');
   if (!box) return;
   const session = getSession(), lastSync = getSaved('synced', 0), waiting = getSaved('outbox', []).length, error = getSaved('syncerr', '');
@@ -649,14 +651,14 @@ function renderSyncPanel(message = '') {
         <input class="pt-input" type="email" name="email" placeholder="email" autocomplete="email" required>
         <input class="pt-input" type="password" name="password" placeholder="password (8+ characters)" autocomplete="new-password" minlength="8" required>
         <div class="pt-row"><button class="pt-btn pt-sm" type="button" data-create>create account</button><button class="pt-btn pt-sm pt-sec" type="submit">sign in</button></div>
-      </form><p class="pt-note" id="pt-syncmsg">${escapeHtml(message)}</p>`;
+      </form><p class="pt-note${isError ? ' pt-neg' : ''}" id="pt-syncmsg">${escapeHtml(message)}</p>`;
     const form = box.querySelector('#pt-auth');
     const submit = async createAccount => {
       if (!form.reportValidity()) return;
       form.querySelectorAll('button').forEach(button => (button.disabled = true));
       box.querySelector('#pt-syncmsg').textContent = createAccount ? 'creating your account…' : 'signing in…';
       try { renderSyncPanel(await signIn(form.email.value.trim(), form.password.value, createAccount)); }
-      catch (error) { renderSyncPanel(error.message); }
+      catch (error) { renderSyncPanel(error.message, true); }
     };
     form.onsubmit = event => { event.preventDefault(); submit(false); };
     form.querySelector('[data-create]').onclick = () => submit(true);
@@ -664,7 +666,7 @@ function renderSyncPanel(message = '') {
   }
   const status = message || (syncRunning ? 'syncing…' : waiting ? `${waiting} duel${waiting > 1 ? 's' : ''} waiting to upload` : lastSync ? `last synced ${timeAgo(lastSync)}` : error);
   box.innerHTML = `<p class="pt-muted">signed in as <b>${escapeHtml(session.email)}</b>. new duels upload as you play, and your other devices grab them when you open pinsight.</p>
-    <p class="pt-note ${error && !lastSync ? 'pt-neg' : ''}" id="pt-syncmsg">${escapeHtml(status)}</p>
+    <p class="pt-note ${isError || (error && !lastSync && !message) ? 'pt-neg' : ''}" id="pt-syncmsg">${escapeHtml(status)}</p>
     <div class="pt-row pt-foot2"><button class="pt-link pt-danger" type="button" data-wipe>delete my cloud data</button>
       <div class="pt-row"><button class="pt-btn pt-sm pt-sec" type="button" data-out>sign out</button><button class="pt-btn pt-sm" type="button" data-now>sync now</button></div></div>`;
   box.querySelector('[data-now]').onclick = () => {
@@ -675,12 +677,12 @@ function renderSyncPanel(message = '') {
       const downloaded = getSaved('E', []).length - had, duels = n => `${n} duel${n === 1 ? '' : 's'}`;
       if (downloaded) { dashboardStale = true; openDashboard(); }
       renderSyncPanel(!toUpload && !downloaded ? 'all synced up.' : `uploaded ${duels(toUpload)}, downloaded ${duels(downloaded)}.`);
-    }, error => renderSyncPanel(error.message));
+    }, error => renderSyncPanel(error.message, true));
   };
   box.querySelector('[data-out]').onclick = () => { GM_setValue('sb', null); renderSyncPanel('signed out. your duels are still here.'); };
   box.querySelector('[data-wipe]').onclick = async () => {
     if (!confirm('delete your cloud copy? duels in this browser stay.')) return;
-    try { await deleteCloudGames(); renderSyncPanel('deleted your cloud copy. everything in this browser is still here.'); } catch (error) { renderSyncPanel(error.message); }
+    try { await deleteCloudGames(); renderSyncPanel('deleted your cloud copy. everything in this browser is still here.'); } catch (error) { renderSyncPanel(error.message, true); }
   };
 }
 
@@ -995,13 +997,14 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('elo-title').textContent = `${mode} rating`;
     el('elo-now').textContent = last ? formatInt(ratingAfter(last)) : '–';
     el('elo-d').innerHTML = last ? `${arrow(lastChange)} last duel`
-      : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.' : `no ranked ${mode} duels${rangeDays ? ' in this range' : ' yet'}`;
+      : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.'
+      : !ratings.length ? 'no duels yet. hit import duels to grab your recent ones.' : `no ranked ${mode} duels${rangeDays ? ` in the last ${rangeDays} days` : ' yet'}`;
     const midnight = new Date(Date.now()).setHours(0, 0, 0, 0) / 1e3, today = ratings.filter(rating => rating.mode === mode && rating.time >= midnight);
     const ratedToday = today.filter(hasRating), wonToday = today.filter(rating => rating.win).length;
     const todayChange = ratedToday.length ? ratingAfter(ratedToday.at(-1)) - ratingBefore(ratedToday[0]) : null;
     el('elo-today').innerHTML = today.length
       ? `today <b>${count(today.length, 'duel')}</b> · ${wonToday}–${today.length - wonToday}${todayChange == null ? '' : ` · <span class="${tone(todayChange)}">${signed(todayChange)}</span>`}`
-      : 'no duels today';
+      : ratings.length ? 'no duels today' : '';
     el('elo-modes').innerHTML = MODES.map((m, i) =>
       `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${[palette.peach, palette.mint, palette.pink][i]}" title="show ${m}"><span>${m}</span><b class="tabular">${currentModeRatings[m] != null ? formatInt(currentModeRatings[m]) : '–'}</b></button>`).join('');
     const thisWeek = shown.filter(rating => rating.time > Date.now() / 1e3 - 7 * 86400);
@@ -1115,13 +1118,16 @@ function dashboardApp(COLUMNS, showLoadError) {
     const max = maxOf(ranked.map(metric.get), 1);
     // each bar is colored by its own value on the bad → good ramp (linear, like the bar's length), not by which list it's in
     const row = (x, i, fill = metric.bar(metric.get(x), max), color = `rgb(${rampAt(fill)})`) => `<div class="pt-crow"><span class="pt-rank">${i + 1}</span>${flag(x.code)}
-      <span class="pt-cname">${countryName(x.code)}<small>${count(x.n, 'round')}</small></span>
+      <span class="pt-cname"><span class="pt-clip" title="${countryName(x.code)}">${countryName(x.code)}</span><small>${count(x.n, 'round')}</small></span>
       <span class="pt-meter"><span style="width:${100 * Math.min(1, fill)}%;background:${color}"></span></span><b class="tabular">${metric.format(metric.get(x))}</b></div>`;
     const bestCount = Math.min(5, Math.ceil(ranked.length / 2)); // split so a country never shows up in both lists
     const none = emptyBox(view.rounds.length ? 'play a few rounds in a country and it shows up here.' : 'no rounds in these filters.');
     el('best').innerHTML = ranked.slice(0, bestCount).map((x, i) => row(x, i)).join('') || none;
-    el('worst').innerHTML = ranked.slice(bestCount).reverse().slice(0, 5).map((x, i) => row(x, i)).join('') || none;
-    el('minn').textContent = `${metric.sub} · needs ${minRounds}+ rounds`;
+    // worst: only countries that are actually worse than the best list's weakest (one duel can make everything 100%)
+    const bar = ranked[bestCount - 1] && metric.get(ranked[bestCount - 1]), worse = x => metric.higherIsBetter ? metric.get(x) < bar : metric.get(x) > bar;
+    const worst = ranked.slice(bestCount).filter(worse).reverse().slice(0, 5);
+    el('worst').innerHTML = worst.map((x, i) => row(x, i)).join('') || (ranked.length ? emptyBox('nothing stands out yet. play a few more rounds.') : none);
+    el('minn').textContent = ranked.length ? `${metric.sub} · needs ${minRounds}+ rounds` : metric.sub;
   }
 
   // the "every country" table: sortable, paged
@@ -1148,11 +1154,11 @@ function dashboardApp(COLUMNS, showLoadError) {
   function renderTablePage() {
     tablePage = pager('cc-pages', tableRows.length, TABLE_PAGE_SIZE, tablePage, page => { tablePage = page; renderTablePage(); });
     const pageRows = tableRows.slice(tablePage * TABLE_PAGE_SIZE, (tablePage + 1) * TABLE_PAGE_SIZE);
-    el('cc').innerHTML = pageRows.map(x => `<tr><td><span class="pt-cell">${flag(x.code)}${countryName(x.code)}</span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${formatInt(x.lostWrong)} · wrong region ${formatInt(x.lostRight)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / maxLost}%">${x.lostWrong ? `<span class="pt-sw-wrong" style="flex:${x.lostWrong}"></span>` : ''}${x.lostRight ? `<span class="pt-sw-right" style="flex:${x.lostRight}"></span>` : ''}</span></span><span class="pt-w tabular">${formatInt(x.lost)}</span></td>
+    el('cc').innerHTML = pageRows.map(x => `<tr><td><span class="pt-cell">${flag(x.code)}<span class="pt-clip" title="${countryName(x.code)}">${countryName(x.code)}</span></span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${formatInt(x.lostWrong)} · wrong region ${formatInt(x.lostRight)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / maxLost}%">${x.lostWrong ? `<span class="pt-sw-wrong" style="flex:${x.lostWrong}"></span>` : ''}${x.lostRight ? `<span class="pt-sw-right" style="flex:${x.lostRight}"></span>` : ''}</span></span><span class="pt-w tabular">${formatInt(x.lost)}</span></td>
       <td class="pt-num"><span class="pt-bar" style="--v:${x.avg / 50}%"></span><span class="pt-w">${formatInt(x.avg)}</span></td><td class="pt-num">${Math.round(100 * x.good)}%</td>
       <td class="pt-num">${x.roundWin == null ? '<span class="pt-dim">–</span>' : Math.round(100 * x.roundWin) + '%'}</td>
       <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : formatInt(x.region) + ' km'}</td></tr>`).join('') +
-      (tableRows.length ? '' : '<tr class="pt-emptyrow"><td colspan="8">no rounds in these filters.</td></tr>') +
+      (tableRows.length ? '' : `<tr class="pt-emptyrow"><td colspan="8">${emptyBox('no rounds in these filters.')}</td></tr>`) +
       (tableRows.length > TABLE_PAGE_SIZE ? '<tr class="pt-pad"><td colspan="8">&nbsp;</td></tr>'.repeat(TABLE_PAGE_SIZE - pageRows.length) : '');
   }
 
@@ -1163,6 +1169,8 @@ function dashboardApp(COLUMNS, showLoadError) {
     const empty = progressView === 'overall' ? allModes.length < 2 : progressView === 'score' ? shownRounds.length < 2
       : progressView === 'winrate' ? view.ratings.length < 2 : shown.length < 2;
     el('prog-empty').hidden = !empty; el('prog').style.visibility = empty ? 'hidden' : '';
+    const points = progressView === 'score' ? shownRounds.length : progressView === 'overall' ? allModes.length : progressView === 'winrate' ? view.ratings.length : shown.length;
+    el('prog-empty').firstChild.textContent = points === 1 ? 'one more and there\'s a line to draw.' : progressView === 'score' ? 'no rounds in these filters.' : 'no ranked duels in these filters.';
     const key = view.key + '|' + progressView;
     if (progressView === 'winrate') { // rolling win rate over your last 20 duels in this mode
       const windowSize = 20, points = thin(view.ratings.map((rating, i) => ({ rating, i })), 400); // every duel, rated or not
@@ -1202,6 +1210,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (!bookmarked && pool.length && +el('n').value > pool.length) el('n').value = pool.length; // never "50 of 27"
     worst = bookmarked ? pool : pool.slice().sort((a, b) => a.score - b.score).slice(0, +el('n').value || 0);
     el('n').closest('.pt-field').hidden = bookmarked;
+    el('n').disabled = !pool.length;
     el('n-max').textContent = pool.length.toLocaleString();
     el('export').disabled = !worst.length;
     el('practice-note').textContent = bookmarked
@@ -1232,14 +1241,14 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('duels').innerHTML = pageRows.map(duel => {
       const change = ratingChange(ratingOf[duel.gameId]), seconds = length(duel);
       const xs = duel.rounds.map((_, i) => ((i + 1) / duel.rounds.length * WIDTH).toFixed(1));
-      return `<div class="pt-drow${selectedGame === duel.gameId ? ' pt-on' : ''}" data-game="${escapeHtml(duel.gameId)}" title="show this duel on the map">
+      return `<div class="pt-drow${selectedGame === duel.gameId ? ' pt-on' : ''}" data-game="${escapeHtml(duel.gameId)}" tabindex="0" role="button" title="show this duel on the map">
         <span class="pt-cname" title="${escapeHtml(duel.map)}">${when(duel.time)}<small>${count(duel.rounds.length, 'round')}${seconds ? ` · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : ''}</small></span>
         <svg viewBox="0 0 160 32" class="pt-hp" aria-hidden="true">${xs.slice(0, -1).map(x => `<line x1="${x}" y1="0" x2="${x}" y2="31" class="pt-hptick"/>`).join('')}
           <line x1="0" y1="30.5" x2="${xs.at(-1)}" y2="30.5" class="pt-hp0"/><polyline points="${hpLine(duel, 'theirHp', xs)}" stroke="${palette.pink}"/><polyline points="${hpLine(duel, 'myHp', xs)}" stroke="${palette.mint}"/></svg>
         <span class="pt-opp">${ratingsVs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
     }).join('') + (duelRows.length > DUEL_PAGE_SIZE ? '<div class="pt-drow pt-pad"></div>'.repeat(DUEL_PAGE_SIZE - pageRows.length) : '') ||
-      emptyBox(view.duels.length ? 'no duels match these filters.' : 'play a ranked duel and it shows up here.');
+      emptyBox(view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${mode} duels${rangeDays ? ` in the last ${rangeDays} days` : ''}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
   }
 
   // ---------- selection: a round (click a dot) or a whole duel (click a duel) ----------
@@ -1343,6 +1352,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   root.addEventListener('click', event => root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')));
   el('gchip').onclick = () => selectGame(selectedGame);
   el('duels').addEventListener('click', event => { const row = event.target.closest('[data-game]'); if (row) selectGame(row.dataset.game); });
+  el('duels').addEventListener('keydown', event => { const row = event.target.closest('[data-game]'); if (row && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); selectGame(row.dataset.game); } });
   root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { // click again to flip
     sortDir = sortBy === th.dataset.s ? -sortDir : 1; sortBy = th.dataset.s; tablePage = 0;
     renderCountryTable();
@@ -1492,11 +1502,11 @@ const HTML = `
     </div>
     <div class="pt-ov2">
       <article class="pt-card">
-        <header class="pt-ch"><h3>progress</h3><div class="pt-row"><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
+        <header class="pt-ch"><div class="pt-row pt-titled"><h3>progress</h3><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
             <p>each point is one duel, spaced evenly rather than by date.</p>
-            <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details>
-          <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></div></header>
-        <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden>no ranked duels in these filters.</p></div>
+            <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details></div>
+          <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></header>
+        <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span>no ranked duels in these filters.</span></p></div>
       </article>
       <article class="pt-card">
         <header class="pt-ch"><h3>activity</h3><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak">all modes · utc days</span></header>
@@ -1522,7 +1532,7 @@ const HTML = `
     <article class="pt-card pt-mapcard">
       <div id="pt-mapbox">
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
-        <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden>no rounds in these filters.</p>
+        <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
         <div class="pt-float pt-tl pt-row">
           <div class="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">50 km</span></div>
         </div>
@@ -1635,9 +1645,9 @@ const CSS = `
 #pt .pt-syncwrap{position:relative}
 #pt .pt-pop{position:absolute;top:calc(100% + 8px);right:0;width:min(340px,calc(100vw - 32px));display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:var(--r-card);
   background:var(--surface);border:1px solid var(--line-strong);box-shadow:var(--sh)}
-#pt .pt-brand{display:flex;align-items:baseline;gap:8px;font-size:20px;font-weight:600;letter-spacing:-.03em}
+#pt .pt-brand{display:flex;align-items:baseline;gap:8px;min-width:0;font-size:20px;font-weight:600;letter-spacing:-.03em}
 #pt .pt-slash{color:var(--subtle);font-weight:400}
-#pt #pt-nick{color:var(--muted);font-weight:500}
+#pt #pt-nick{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:500}
 #pt .pt-filterbar{position:sticky;top:0;z-index:20;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
   padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
 #pt .pt-filterbar .pt-meta{padding:0 4px}
@@ -1710,7 +1720,7 @@ const CSS = `
 #pt .pt-input:focus,#pt input:focus{border-color:var(--accent)}
 #pt .pt-link{border:0;background:none;padding:0;font-size:12px;font-weight:500;color:var(--subtle);cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 #pt .pt-danger:hover{color:var(--wrong)}
-#pt :is(.pt-btn,.pt-seg button,.pt-chip,.pt-iconbtn,.pt-link,th):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
+#pt :is(.pt-btn,.pt-seg button,.pt-chip,.pt-iconbtn,.pt-link,.pt-pill,.pt-pager button,.pt-pclose,.pt-drow,th,summary):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
 
 /* overview */
 #pt .pt-modes{display:flex;gap:4px}
@@ -1745,6 +1755,12 @@ const CSS = `
 #pt .pt-drow:first-child,#pt .pt-crow:first-child{border-top-color:transparent}
 #pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;height:56px;cursor:pointer}
 #pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 96px 72px}
+#pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#pt .pt-cell .pt-clip{max-width:200px}
+#pt .pt-titled{flex-wrap:nowrap;gap:8px}
+#pt .pt-overlay>span{padding:8px 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);box-shadow:var(--sh)}
+#pt .pt-emptyrow td{padding:12px 0!important}
+#pt input[type=number]:disabled{opacity:.45}
 #pt .pt-drow:hover,#pt .pt-drow.pt-on,#pt .pt-crow:hover{background:var(--wash)}
 #pt .pt-drow b,#pt .pt-crow b{text-align:right;font-weight:600;font-size:14px;white-space:nowrap}
 #pt .pt-cname{display:flex;flex-direction:column;font-size:14px;font-weight:500;line-height:1.25;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1781,7 +1797,7 @@ const CSS = `
 #pt .pt-info{position:relative}
 #pt .pt-info summary{list-style:none;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--subtle);color:var(--surface);font:700 12px/1 system-ui,sans-serif;cursor:pointer;user-select:none}
 #pt .pt-info summary::-webkit-details-marker{display:none}#pt .pt-info summary:hover,#pt .pt-info[open] summary{background:var(--fg)}
-#pt .pt-tip{position:absolute;right:0;top:calc(100% + 8px);z-index:5;width:320px;display:flex;flex-direction:column;gap:8px;padding:14px 16px;border-radius:var(--r-card);
+#pt .pt-tip{position:absolute;left:0;top:calc(100% + 8px);z-index:5;width:320px;display:flex;flex-direction:column;gap:8px;padding:14px 16px;border-radius:var(--r-card);
   background:var(--surface);border:1px solid var(--line-strong);box-shadow:var(--sh);font-size:12px;color:var(--muted);line-height:1.5}#pt .pt-tip b{color:var(--fg);font-weight:600}
 
 /* table */
@@ -1855,6 +1871,6 @@ const CSS = `
   /* a duel row becomes two lines: when + rating change, then hp + ratings */
   #pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";height:auto;min-height:84px;gap:6px 12px}
   #pt .pt-drow>.pt-cname{grid-area:when}#pt .pt-drow>b{grid-area:change}#pt .pt-drow>.pt-hp{grid-area:hp;width:100%;max-width:200px}#pt .pt-drow>.pt-opp{grid-area:ratings}
-  #pt .pt-bw{gap:16px}}
+  #pt .pt-bw{gap:16px}#pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 56px 48px;gap:10px}#pt .pt-cell .pt-clip{max-width:140px}}
 @media (prefers-reduced-motion:reduce){#pt *{transition:none!important;animation:none!important}}
 `;
