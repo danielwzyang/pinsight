@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.14.6
+// @version      1.15.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -39,8 +39,10 @@ const COLUMNS = {
   round: ['time', 'map', 'mode', 'kind', 'lat', 'lng', 'score', 'km', 'seconds', 'country', 'pano', 'heading', 'pitch', 'zoom', 'gameId', 'guessLat', 'guessLng', 'guessCountry'],
   rating: ['time', 'mode', 'ratingBefore', 'ratingAfter', 'modeRatingBefore', 'modeRatingAfter', 'myRating', 'theirRating', 'win', 'map', 'gameId'],
   duel: ['time', 'gameId', 'win', 'mode', 'map', 'startHp', 'rounds', 'seconds', 'theirRating', 'theirCountry', 'myRating'],
-  duelRound: ['myScore', 'theirScore', 'myHp', 'theirHp', 'multiplier', 'theirLat', 'theirLng'], // duel.rounds holds one of these per round (their guess: since 1.14)
+  // duel.rounds holds one of these per round. their guess: since 1.14. first (1 you, 0 them, null neither or a tie): since 1.15
+  duelRound: ['myScore', 'theirScore', 'myHp', 'theirHp', 'multiplier', 'theirLat', 'theirLng', 'first'],
 };
+const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`; // '1 duel', '1,204 duels'
 const columnIndexes = names => Object.fromEntries(names.map((name, i) => [name, i]));
 const ROUND = columnIndexes(COLUMNS.round), RATING = columnIndexes(COLUMNS.rating), DUEL = columnIndexes(COLUMNS.duel);
 const TABLES = ['R', 'E', 'U'];
@@ -113,12 +115,15 @@ function parseDuel(duel) {
     ratingBefore: ranked.ratingBefore ?? null, ratingAfter: ranked.ratingAfter ?? null,
     modeRatingBefore: ranked.gameModeRatingBefore ?? null, modeRatingAfter: ranked.gameModeRatingAfter ?? null,
     myRating: me.rating ?? null, theirRating: them.rating ?? null, win: won, map, gameId: duel.gameId })] : [];
-  const results = team => team.roundResults || [], theirs = results(theirTeam);
+  const theirs = theirTeam.roundResults || [];
+  const guessIn = (player, number) => (player.guesses || []).find(guess => guess.roundNumber === number);
   const duels = [toRow(COLUMNS.duel, { time: start, gameId: duel.gameId, win: won, mode, map, startHp: options.initialHealth || 6000,
-    rounds: results(myTeam).map((mine, i) => {
-      const theirGuess = (them.guesses || []).find(guess => guess.roundNumber === (mine.roundNumber ?? i + 1));
+    rounds: (myTeam.roundResults || []).map((mine, i) => {
+      const number = mine.roundNumber ?? i + 1, myGuess = guessIn(me, number), theirGuess = guessIn(them, number);
+      const myAt = myGuess && Date.parse(myGuess.created), theirAt = theirGuess && Date.parse(theirGuess.created);
+      const first = myGuess && theirGuess ? (myAt < theirAt ? 1 : theirAt < myAt ? 0 : null) : myGuess ? 1 : theirGuess ? 0 : null;
       return toRow(COLUMNS.duelRound, { myScore: mine.score, theirScore: theirs[i]?.score ?? 0, myHp: mine.healthAfter, theirHp: theirs[i]?.healthAfter ?? 0,
-        multiplier: mine.multiplier ?? 1, theirLat: theirGuess ? round5(theirGuess.lat) : undefined, theirLng: theirGuess ? round5(theirGuess.lng) : undefined });
+        multiplier: mine.multiplier ?? 1, theirLat: theirGuess ? round5(theirGuess.lat) : null, theirLng: theirGuess ? round5(theirGuess.lng) : null, first });
     }),
     seconds: lastEnd ? lastEnd - start : null, theirRating: them.rating ?? null,
     theirCountry: (them.countryCode || '').toLowerCase() || null, myRating: me.rating ?? null })];
@@ -331,7 +336,7 @@ let importing = false;
 // feed page with nothing new instead of walking back the whole range. onlyIds: skip the feed, fetch just these duels.
 // duels that fail to load (geoguessr errors, times out, or sends something unreadable) are kept in 'broken' for a retry.
 // resolves to { added, failed }: new duels, and how many failed in this run.
-async function importRecent(maxDuels = Infinity, onProgress = () => {}, quick = false, days = 90, onlyIds = null) {
+async function importRecent({ maxDuels = Infinity, onProgress = () => {}, quick = false, days = 90, onlyIds = null } = {}) {
   if (importing || !account) return null;
   importing = true;
   try {
@@ -400,58 +405,97 @@ async function importRecent(maxDuels = Infinity, onProgress = () => {}, quick = 
 // first run: imports the last 100 ranked duels. after that: at most once an hour, silently; says something only when it found duels
 async function catchUp() {
   if (importing || !account || !loggingOn() || inGame()) return;
-  if (!getSaved('imported500', 0)) return runImport(null, 90, 100);
+  if (!getSaved('imported500', 0)) return runImport(null, { maxDuels: 100 });
   if (!getSaved('E', []).length || Date.now() - getSaved('caught', 0) < 3600e3) return;
   setSaved('caught', Date.now());
-  const added = (await importRecent(500, () => {}, true).catch(() => null))?.added;
-  if (added) { toast(`found ${added} duel${added > 1 ? 's' : ''} pinsight missed`); dashboardStale = true; refreshDashboard(); }
+  const added = (await importRecent({ maxDuels: 500, quick: true }).catch(() => null))?.added;
+  if (added) { toast(`found ${plural(added, 'duel')} pinsight missed`); dashboardStale = true; refreshDashboard(); }
 }
-let importProgress = null; // { found, max, page, checked } while an import runs
+let importProgress = null; // { title, found, max, page, checked } while an import runs
 function showImportProgress() { // one notice that updates in place
   if (!importProgress) return hideNote('imp');
-  const { found, max, page, checked } = importProgress;
+  const { title, exact, found, max, page, checked } = importProgress;
   const percent = !max ? 0 : max === Infinity ? Math.min(95, Math.round(100 * found / (found + 200))) : Math.round(100 * found / max); // 'everything' has no known end
-  const text = !max ? 'finding your duels…' : max === Infinity ? `${found} found` : `${found} of up to ${max}`;
-  showNote('importing ranked duels', text + (page ? ` · activity page ${page}` : '') + (checked ? ` · ${checked.toLocaleString()} duels checked` : ''), { id: 'imp', ms: 0, bar: percent });
+  const text = !max ? 'finding your duels…' : max === Infinity ? `${found} found` : `${found} of ${exact ? '' : 'up to '}${max}`;
+  showNote(title, text + (page ? ` · activity page ${page}` : '') + (checked ? ` · ${checked.toLocaleString()} duels checked` : ''), { id: 'imp', ms: 0, bar: percent });
 }
+const IMPORT_BUTTONS = '#pt-import,#pt-importall,#pt-retrybroken,#pt-backfill';
 const setImportButtonsDisabled = disabled => {
-  document.querySelectorAll('#pt-import,#pt-importall,#pt-retrybroken').forEach(button => (button.disabled = disabled));
-  if (!disabled) renderBrokenRow();
+  document.querySelectorAll(IMPORT_BUTTONS).forEach(button => (button.disabled = disabled));
+  if (!disabled) renderImportRows();
 };
-// the options row for duels that failed to load
-function renderBrokenRow() {
-  const note = document.getElementById('pt-broken-note'), button = document.getElementById('pt-retrybroken');
-  if (!note) return;
-  const n = getSaved('broken', []).length;
-  note.textContent = n ? `${n} duel${n > 1 ? 's' : ''} didn't load last time. retry tries just those.` : 'none. everything loaded fine.';
-  button.disabled = !n || importing;
+// the options rows that depend on what's stored: duels that failed to load, duels saved before who-guessed-first was
+function renderImportRows() {
+  const brokenNote = document.getElementById('pt-broken-note');
+  if (!brokenNote) return;
+  const broken = getSaved('broken', []).length, old = duelsToBackfill().length;
+  brokenNote.textContent = broken ? `${plural(broken, 'duel')} didn't load last time. retry tries just those.` : 'none. everything loaded fine.';
+  document.getElementById('pt-retrybroken').disabled = !broken || importing;
+  document.getElementById('pt-backfill-note').textContent = old
+    ? `${plural(old, 'duel')} saved before pinsight kept who guessed first. this loads them again, about one a second.` : 'all your duels have it.';
+  document.getElementById('pt-backfill').disabled = !old || importing;
 }
-// the top-bar button: the last 3 months. options: the last year (as far back as the feed goes), or just the duels that
-// failed to load before (onlyIds). first run: the last 100.
-function runImport(button, days = 90, maxDuels = Infinity, onlyIds = null) {
+// shared by every button that imports: disables them all, shows progress, says how it went, refreshes the dashboard
+function runWithProgress(button, { title, exact = false }, task, summarize) {
   if (importing) return;
   const label = button?.textContent;
   setImportButtonsDisabled(true);
-  importProgress = { found: 0, max: 0 }; showImportProgress();
+  importProgress = { title, exact, found: 0, max: 0 }; showImportProgress();
   const onProgress = (found, max, page, checked) => {
-    importProgress = { found, max, page: page ?? importProgress?.page, checked: checked ?? importProgress?.checked };
+    importProgress = { ...importProgress, found, max, page: page ?? importProgress?.page, checked: checked ?? importProgress?.checked };
     showImportProgress();
-    if (button) button.textContent = `importing ${found}…`;
+    if (button) button.textContent = `${found}…`;
   };
-  importRecent(maxDuels, onProgress, false, days, onlyIds)
-    .then(result => {
-      if (result) {
-        const { added, failed } = result, duels = n => `${n} ranked duel${n > 1 ? 's' : ''}`;
-        const summary = onlyIds ? (added ? `imported ${duels(added)}` : 'nothing new imported') : added ? `imported ${duels(added)}` : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`;
-        toast(summary + (failed ? ` · ${failed} ${onlyIds ? 'still ' : ''}didn't load${onlyIds ? '' : ' (retry in options)'}` : ''));
-      }
-      dashboardStale = true; refreshDashboard();
-    }, error => toast(`import stopped: ${error.message}`))
+  task(onProgress)
+    .then(result => { if (result) toast(summarize(result)); dashboardStale = true; refreshDashboard(); }, error => toast(`import stopped: ${error.message}`))
     .finally(() => {
       importProgress = null; showImportProgress();
       setImportButtonsDisabled(false);
       if (button?.isConnected) button.textContent = label;
     });
+}
+// the top-bar button: the last 3 months. options: the last year (as far back as the feed goes), or just the duels that
+// failed to load before (onlyIds). first run: the last 100.
+function runImport(button, { days = 90, maxDuels = Infinity, onlyIds = null } = {}) {
+  runWithProgress(button, { title: 'importing ranked duels' }, onProgress => importRecent({ maxDuels, onProgress, days, onlyIds }), ({ added, failed }) => {
+    const summary = added ? `imported ${plural(added, 'ranked duel')}` : onlyIds ? 'nothing new imported' : `no new ranked duels in the last ${days > 90 ? 'year' : '3 months'}`;
+    return summary + (failed ? ` · ${failed} ${onlyIds ? 'still ' : ''}didn't load${onlyIds ? '' : ' (retry in options)'}` : '');
+  });
+}
+
+// ---------- filling in older duels ----------
+// a duel row saved by an older version is missing newer round columns (their guess, who guessed first)
+const duelsToBackfill = () => getSaved('U', []).filter(row => row[DUEL.rounds].some(r => r.length < COLUMNS.duelRound.length)).map(row => row[DUEL.gameId]);
+// fetches these duels again and replaces their rounds. resolves to { rounds: { id: rounds }, failed }
+async function refreshDuelRounds(ids, onProgress = () => {}) {
+  const rounds = {};
+  let failed = 0, unsaved = [];
+  const flush = () => { // one write per 20 duels, so a closed tab keeps what's done
+    if (!unsaved.length) return;
+    const rows = getSaved('U', []);
+    for (const row of rows) if (unsaved.includes(row[DUEL.gameId])) row[DUEL.rounds] = rounds[row[DUEL.gameId]];
+    quietUntil = Date.now() + 1500; // the open dashboard gets these by message (or a rebuild at the end)
+    setSaved('U', rows);
+    if (getSession()) { unsaved.forEach(queueUpload); syncSoon(); }
+    unsaved = [];
+  };
+  for (const [i, id] of ids.entries()) {
+    try {
+      const fresh = parseDuel(await geoguessrGet(duelApiUrl(id)))?.U[0];
+      if (fresh) { rounds[id] = fresh[DUEL.rounds]; unsaved.push(id); }
+    } catch { failed++; }
+    onProgress(i + 1, ids.length);
+    if (unsaved.length >= 20) flush();
+  }
+  flush();
+  return { rounds, failed };
+}
+function runBackfill(button) {
+  runWithProgress(button, { title: 'filling in older duels', exact: true }, async onProgress => {
+    importing = true; // shares the import lock: one batch of geoguessr requests at a time
+    try { const ids = duelsToBackfill(); return { ...(await refreshDuelRounds(ids, onProgress)), total: ids.length }; }
+    finally { importing = false; }
+  }, ({ total, failed }) => `filled in ${plural(total - failed, 'duel')}${failed ? ` · ${failed} didn't load` : ''}`);
 }
 
 // ---------- logging duels as you play ----------
@@ -573,17 +617,14 @@ function buildDashboard(hidden = false) {
   root.innerHTML = `<style>${CSS}</style>${HTML}
     <script type="application/json" id="pt-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
   root.querySelector('#pt-nick').textContent = account.nick || '';
-  root.querySelector('#pt-log').textContent = loggingOn() ? 'auto import on' : 'auto import off';
   document.body.append(root);
   requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) startDashboardApp(root); })); // paint the loading state before the heavy part
-  for (const [id, days] of [['pt-import', 90], ['pt-importall', 365]]) {
-    const button = document.getElementById(id);
-    button.onclick = () => runImport(button, days);
-    button.disabled = importing;
-  }
-  const retry = document.getElementById('pt-retrybroken');
-  retry.onclick = () => runImport(retry, 36500, Infinity, getSaved('broken', [])); // any age: they were in range when they failed
-  renderBrokenRow();
+  const onClick = (id, action) => { const button = document.getElementById(id); button.onclick = () => action(button); button.disabled = importing; };
+  onClick('pt-import', button => runImport(button));
+  onClick('pt-importall', button => runImport(button, { days: 365 }));
+  onClick('pt-retrybroken', button => runImport(button, { days: 36500, onlyIds: getSaved('broken', []) })); // any age: they were in range when they failed
+  onClick('pt-backfill', runBackfill);
+  renderImportRows();
   renderSyncPanel();
 }
 function startDashboardApp(root) {
@@ -660,7 +701,7 @@ function renderSyncPanel(message = '', isError = false) {
     form.querySelector('[data-create]').onclick = () => submit(true);
     return;
   }
-  const status = message || (syncRunning ? 'syncing…' : waiting ? `${waiting} duel${waiting > 1 ? 's' : ''} waiting to upload` : lastSync ? `last synced ${timeAgo(lastSync)}` : error);
+  const status = message || (syncRunning ? 'syncing…' : waiting ? `${plural(waiting, 'duel')} waiting to upload` : lastSync ? `last synced ${timeAgo(lastSync)}` : error);
   box.innerHTML = `<p class="pt-muted">signed in as <b>${escapeHtml(session.email)}</b>. new duels upload as you play, and your other devices grab them when you open pinsight.</p>
     <p class="pt-note ${isError || (error && !lastSync && !message) ? 'pt-neg' : ''}" id="pt-syncmsg">${escapeHtml(status)}</p>
     <div class="pt-row pt-foot2"><button class="pt-link pt-danger" type="button" data-wipe>delete my cloud data</button>
@@ -670,9 +711,9 @@ function renderSyncPanel(message = '', isError = false) {
     setSaved('cursor', null); // start from the first cloud row, so anything missing here comes back
     renderSyncPanel('syncing…');
     sync().then(() => {
-      const downloaded = getSaved('E', []).length - had, duels = n => `${n} duel${n === 1 ? '' : 's'}`;
+      const downloaded = getSaved('E', []).length - had;
       if (downloaded) { dashboardStale = true; openDashboard(); }
-      renderSyncPanel(!toUpload && !downloaded ? 'all synced up.' : `uploaded ${duels(toUpload)}, downloaded ${duels(downloaded)}.`);
+      renderSyncPanel(!toUpload && !downloaded ? 'all synced up.' : `uploaded ${plural(toUpload, 'duel')}, downloaded ${plural(downloaded, 'duel')}.`);
     }, error => renderSyncPanel(error.message, true));
   };
   box.querySelector('[data-out]').onclick = () => { GM_setValue('sb', null); renderSyncPanel('signed out. your duels are still here.'); };
@@ -700,17 +741,10 @@ window.addEventListener('message', event => {
       break;
     }
     case 'backedUp': setSaved('sincebk', 0); break;
-    case 'theirGuesses': { // a duel saved before opponents' guesses were: fetch it once, fill them in, send them back
+    case 'duelRounds': { // a duel saved by an older version, picked on the map: fetch it once, fill in its rounds, send them back
       const id = message.gameId;
       if (typeof id !== 'string' || !account) break;
-      const reply = rounds => window.postMessage({ pt: 'theirGuessesFor', gameId: id, rounds }, location.origin);
-      geoguessrGet(duelApiUrl(id)).then(duel => {
-        const fresh = parseDuel(duel)?.U[0];
-        if (!fresh) return reply(null);
-        const rows = getSaved('U', []), row = rows.find(r => r[DUEL.gameId] === id);
-        if (row) { row[DUEL.rounds] = fresh[DUEL.rounds]; quietUntil = Date.now() + 1500; setSaved('U', rows); if (getSession()) { queueUpload(id); syncSoon(); } }
-        reply(fresh[DUEL.rounds]);
-      }, () => reply(null));
+      refreshDuelRounds([id]).then(({ rounds }) => window.postMessage({ pt: 'duelRoundsFor', gameId: id, rounds: rounds[id] || null }, location.origin));
       break;
     }
     case 'prefs': // filters and views; the app checks every value when it reads them back
@@ -749,7 +783,7 @@ addEventListener('keydown', event => {
 });
 // an open dashboard refreshes itself when a game is saved (in this tab or another)
 let refreshTimer; // one save writes several keys: refresh once
-let quietUntil = 0; // a save that the open dashboard already knows about (their guesses filled in): no rebuild
+let quietUntil = 0; // a save that the open dashboard already knows about (a duel's rounds filled in): no rebuild
 const watchSavedTables = () => {
   for (const table of TABLES) GM_addValueChangeListener(`${account.id}:${table}`, () => {
     dashboardStale = true;
@@ -828,7 +862,6 @@ function dashboardApp(COLUMNS, showLoadError) {
   const ratingOf = Object.fromEntries(ratings.map(rating => [rating.gameId, rating]));
   const duelOf = Object.fromEntries(duels.map(duel => [duel.gameId, duel]));
   const roundsOf = {}; for (const round of rounds) (roundsOf[round.gameId] ??= []).push(round); // in time order
-  if (data.nick) el('nick').textContent = data.nick;
 
   // ---------- formatting ----------
   // formatters are built once: toLocaleString / toLocaleDateString build a new one per call, which is slow over thousands of rows
@@ -858,8 +891,10 @@ function dashboardApp(COLUMNS, showLoadError) {
   const stat = (label, value, cls = '') => `<div><div class="pt-label">${label}</div><div class="pt-md tabular ${cls}">${value}</div></div>`;
   const flag = code => isCountryCode(code) ? `<img class="pt-flag" src="https://flagcdn.com/w40/${code.toLowerCase()}.png" alt="" loading="lazy" onerror="this.style.visibility='hidden'">` : '<span class="pt-flag"></span>';
   const token = name => getComputedStyle(root).getPropertyValue('--' + name).trim(); // a css variable: colors follow the theme
+  // both players' ratings going into a duel: the duel row has them, older saves only the rating change
+  const ratingsOf = duel => { const rating = ratingOf[duel.gameId]; return { mine: duel.myRating ?? rating?.ratingBefore, theirs: duel.theirRating ?? rating?.theirRating }; };
   const ratingsVs = duel => {
-    const rating = ratingOf[duel.gameId], mine = duel.myRating ?? rating?.ratingBefore, theirs = duel.theirRating ?? rating?.theirRating;
+    const { mine, theirs } = ratingsOf(duel);
     return `${mine ? formatInt(mine) : '–'}<span class="pt-dim">vs</span>${flag(duel.theirCountry)}${theirs ? formatInt(theirs) : '–'}`;
   };
   const ratingChange = rating => rating && rating.ratingAfter != null && rating.ratingBefore != null ? rating.ratingAfter - rating.ratingBefore : null; // null: unrated
@@ -930,7 +965,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   const CHART_OPTIONS = { maintainAspectRatio: false, animation: false, layout: { padding: { left: 4, right: 4 } }, interaction: { mode: 'index', intersect: false },
     plugins: {
       legend: { display: false },
-      tooltip: { backgroundColor: '#1e1e24', borderColor: 'rgba(255,255,255,.16)', borderWidth: 1, padding: 10, cornerRadius: 8, boxPadding: 4, titleFont: { weight: 500 } } },
+      tooltip: { backgroundColor: token('raised'), borderColor: token('line-strong'), borderWidth: 1, padding: 10, cornerRadius: 8, boxPadding: 4, titleFont: { weight: 500 } } },
     scales: { x: { ticks: { maxTicksLimit: 6 }, grid: { display: false }, border: { display: false } },
       y: { grid: { display: false }, border: { display: false }, ticks: { maxTicksLimit: 4 } } } };
   const line = (label, values, color, fill) => ({ label, data: values, borderColor: color, backgroundColor: fill || color, fill: !!fill,
@@ -942,11 +977,11 @@ function dashboardApp(COLUMNS, showLoadError) {
   const closeApp = () => {
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
-    ['pts', 'lines', 'guesses', 'ring', 'tguesses'].forEach(source => put(source, [])); // nothing left drawing while closed
+    ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
     if (window.__pinsightMap?.app === appId) window.__pinsightMap.pick = null;
     closed = true;
-    window.removeEventListener('message', onTheirGuesses);
-    document.removeEventListener('keydown', onEscape, true);
+    window.removeEventListener('message', onDuelRounds);
+    document.removeEventListener('keydown', onKey, true);
   };
   root.addEventListener('pt-close', closeApp);
 
@@ -957,11 +992,10 @@ function dashboardApp(COLUMNS, showLoadError) {
   // lines take the short way round: a guess across the pacific shouldn't draw across the whole map
   const near = (lng, guessLng) => guessLng - lng > 180 ? guessLng - 360 : lng - guessLng > 180 ? guessLng + 360 : guessLng;
   const guessPoint = round => [near(round.lng, round.guessLng), round.guessLat];
-  const guessLine = (round, opacity, width) => ({ type: 'Feature', properties: { o: opacity, w: width }, geometry: { type: 'LineString', coordinates: [[round.lng, round.lat], guessPoint(round)] } });
   // basemap: openfreemap vector tiles (free, no key), drawn with just what we need: land, water, borders, country names
   const mapStyle = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
-      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring', 'tguesses'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
+      ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
     layers: [
       { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
@@ -974,13 +1008,10 @@ function dashboardApp(COLUMNS, showLoadError) {
         paint: { 'text-color': token('subtle'), 'text-halo-color': token('map-land'), 'text-halo-width': 1 } },
       // our data, bottom to top: glow, lines to guesses, guess pins, the selected ring, then the dots (on top, so all stay clickable)
       { id: 'glow', type: 'circle', source: 'pts', paint: { 'circle-radius': 6, 'circle-color': ['get', 'c'], 'circle-opacity': .16 } },
-      // guess lines, yours and theirs (white): solid when that player won the round, dashed when they lost
-      { id: 'lines', type: 'line', source: 'lines', filter: ['!=', ['get', 'dash'], 1], paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
-      { id: 'dlines', type: 'line', source: 'lines', filter: ['==', ['get', 'dash'], 1], paint: { 'line-color': '#fff', 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'], 'line-dasharray': [2, 2] } },
-      // guess pins: yours white, theirs red
-      { id: 'tguesses', type: 'circle', source: 'tguesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': token('p-red') } },
-      { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': '#fff' } },
-      { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } },
+      // guess lines and pins, in each player's color (c)
+      { id: 'lines', type: 'line', source: 'lines', layout: { 'line-cap': 'round' }, paint: { 'line-color': ['get', 'c'], 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
+      { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': token('surface'), 'circle-stroke-width': 1.5 } },
+      { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': token('accent'), 'circle-stroke-width': 2 } },
       // dots; a picked duel's dots (n = round number) are big enough to hold their number. a 5k (g) is a gold star (the 'stars'
       // layer) over an invisible dot of its own, so it stays clickable like the rest
       { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['get', 'g'] }, paint: {
@@ -1003,6 +1034,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   let palette = {}, ramp = [];
   const readPalette = () => {
     palette = Object.fromEntries(['blue', 'lav', 'pink', 'peach', 'mint', 'yellow', 'gold'].map(name => [name, token('p-' + name)]));
+    palette.fg = token('fg');
     ramp = [palette.pink, palette.peach, palette.yellow, palette.mint].map(hex => hex.match(/\w\w/g).map(x => parseInt(x, 16)));
   };
   // on a log scale of how far off you were: score falls exponentially with distance, so a linear score ramp spends most
@@ -1018,6 +1050,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     if (round.score >= 5000) return palette.gold;
     let rgb = colorCache.get(round.km); if (!rgb) colorCache.set(round.km, rgb = `rgb(${rampAt(goodnessOf(round))})`); return rgb;
   };
+  const dotColor = round => selectedGame && round.score < 5000 ? palette.fg : roundRgb(round); // a picked duel: plain numbered dots
   let mapRounds = [], mapPoints = []; // what the map shows now (point i = mapRounds[i])
 
   // ---------- rendering ----------
@@ -1042,6 +1075,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderPractice();
     renderDuelList();
     renderMore();
+    renderFirst();
     root.classList.remove('pt-loading');
   }
 
@@ -1057,7 +1091,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('elo-now').textContent = last ? formatInt(ratingAfter(last)) : '–';
     el('elo-d').innerHTML = last ? `${arrow(lastChange)} last duel`
       : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.'
-      : !ratings.length ? 'no duels yet. hit import duels to grab your recent ones.' : `no ranked ${modeWord()}duels${range === 'all' ? ' yet' : RANGE_TEXT[range]}`;
+      : !ratings.length ? 'no duels yet. hit import duels (top right) to grab your recent ones.' : `no ranked ${modeWord()}duels${range === 'all' ? ' yet' : RANGE_TEXT[range]}.`;
     const midnight = utcDayStart(), today = ratings.filter(rating => inMode(rating) && rating.time >= midnight);
     const ratedToday = today.filter(hasRating), wonToday = today.filter(rating => rating.win).length;
     const todayChange = ratedToday.length ? ratingAfter(ratedToday.at(-1)) - ratingBefore(ratedToday[0]) : null;
@@ -1084,7 +1118,7 @@ function dashboardApp(COLUMNS, showLoadError) {
       kpi('win rate', percent(wins, shownDuels.length), shownDuels.length ? `${wins}–${shownDuels.length - wins}` : ''),
       kpi('avg score', shown.length ? formatInt(average) : '–', scores.length > 75 ? `${arrow(recentChange)} last 50` : ''),
       kpi('rounds won', percent(duelRounds.filter(r => r.myScore > r.theirScore).length, duelRounds.length), duelRounds.length ? `of ${duelRounds.length.toLocaleString()}` : ''),
-      kpi('4,500+', percent(scores.filter(x => x >= 4500).length, shown.length), (perfect => perfect ? count(perfect, 'perfect 5k') : '')(shown.filter(round => round.km < 1).length)),
+      kpi('4,500+', percent(scores.filter(x => x >= 4500).length, shown.length), (fives => fives ? count(fives, '5k') : '')(scores.filter(x => x >= 5000).length)),
       kpi('vs opponent', duelRounds.length ? signed(Math.round(mean(duelRounds.map(r => r.myScore - r.theirScore)))) : '–', duelRounds.length ? 'avg points per round' : ''),
       kpi('right country', percent(tagged.filter(round => round.guessCountry === round.country).length, tagged.length), ''),
     ].join('');
@@ -1129,15 +1163,10 @@ function dashboardApp(COLUMNS, showLoadError) {
     mapRounds = selectedGame ? roundsOf[selectedGame] || [] : view.rounds;
     el('map-empty').hidden = !!mapRounds.length;
     mapPoints = mapRounds.map((round, i) => point([round.lng, round.lat],
-      { c: roundRgb(round), g: round.score >= 5000 ? 1 : 0, ...(selectedGame ? { n: round.number ?? i + 1 } : {}) }, i));
+      { c: dotColor(round), g: round.score >= 5000 ? 1 : 0, ...(selectedGame ? { n: round.number ?? i + 1 } : {}) }, i));
     put('pts', mapPoints); // the map can arrive after the charts; the sources simply fill in once it's there
     drawSelection();
     renderGameChip();
-    applyMapView();
-  }
-  const kbd = key => `<span class="pt-kbd">${key}</span>`;
-  function applyMapView() { // the hint under the map
-    el('dempty').innerHTML = `click any dot to see that round and where you guessed. then ${kbd('←')} ${kbd('→')} step through rounds and ${kbd('b')} bookmarks.`;
   }
   function renderGameChip() {
     el('gchip').hidden = !selectedGame;
@@ -1238,11 +1267,10 @@ function dashboardApp(COLUMNS, showLoadError) {
     root.querySelectorAll('[data-prog]').forEach(button => button.classList.toggle('pt-on', button.dataset.prog === progressView));
     const { since, rounds: shownRounds, scores } = view, shown = view.ratings.filter(hasRating); // rating lines: rated duels only
     const allModes = ratings.filter(rating => rating.time >= since && rating.ratingAfter != null && rating.ratingBefore != null); // overall rating: every mode
-    const empty = progressView === 'overall' ? allModes.length < 2 : progressView === 'score' ? shownRounds.length < 2
-      : progressView === 'winrate' ? view.ratings.length < 2 : shown.length < 2;
+    const pointCount = { score: shownRounds.length, overall: allModes.length, winrate: view.ratings.length }[progressView] ?? shown.length;
+    const empty = pointCount < 2;
     el('prog-empty').hidden = !empty; el('prog').style.visibility = empty ? 'hidden' : '';
-    const points = progressView === 'score' ? shownRounds.length : progressView === 'overall' ? allModes.length : progressView === 'winrate' ? view.ratings.length : shown.length;
-    el('prog-empty').firstChild.textContent = points === 1 ? 'one more and there\'s a line to draw.' : progressView === 'score' ? 'no rounds in these filters.' : 'no ranked duels in these filters.';
+    el('prog-empty').firstChild.textContent = pointCount === 1 ? 'one more and there\'s a line to draw.' : progressView === 'score' ? 'no rounds in these filters.' : 'no ranked duels in these filters.';
     const key = view.key + '|' + progressView;
     if (allView && progressView === 'rating') {
       // one point per rated duel (grouped into ≤ 400 buckets). a mode's line has points only at its own duels, and breaks where
@@ -1322,10 +1350,7 @@ function dashboardApp(COLUMNS, showLoadError) {
 
   // duel history: hp by round. every duel fills the full width, one equal step per round (the duration is in the text);
   // hp drops where each round ends, and a faint tick marks every round boundary
-  const opponentGap = duel => { // their rating minus yours, when both are known
-    const rating = ratingOf[duel.gameId], mine = duel.myRating ?? rating?.ratingBefore, theirs = duel.theirRating ?? rating?.theirRating;
-    return mine != null && theirs != null ? theirs - mine : null;
-  };
+  const opponentGap = duel => { const { mine, theirs } = ratingsOf(duel); return mine != null && theirs != null ? theirs - mine : null; }; // theirs minus yours
   const DUEL_FILTERS = {
     all: () => true, win: duel => duel.win, loss: duel => !duel.win,
     any: () => true, higher: duel => opponentGap(duel) > 0, lower: duel => opponentGap(duel) < 0,
@@ -1379,11 +1404,30 @@ function dashboardApp(COLUMNS, showLoadError) {
     }).join('') : emptyBox('no rated duels in these filters.');
   }
 
+  // guessing first: the first guess starts the countdown. how often you're first, and how rounds go either way
+  const firstKnown = duelRounds => duelRounds.filter(r => r.first === 0 || r.first === 1);
+  const firstShare = duelRounds => (known => known.length ? Math.round(100 * known.filter(r => r.first).length / known.length) + '%' : '–')(firstKnown(duelRounds));
+  function renderFirst() {
+    const known = firstKnown(view.duels.flatMap(duel => duel.rounds)), old = view.duels.filter(duel => duel.rounds.some(r => r.first === undefined)).length;
+    el('first-meta').textContent = known.length ? `you're first in ${firstShare(known)} of rounds` : '';
+    el('first').innerHTML = (known.length ? [[1, 'you guessed first'], [0, 'they guessed first']].map(([who, label]) => {
+      const list = known.filter(r => r.first === who), won = list.filter(r => r.myScore > r.theirScore).length, rate = list.length ? won / list.length : null;
+      return xrow(label, list.length ? `${count(list.length, 'round')} · avg ${formatInt(mean(list.map(r => r.myScore)))} vs ${formatInt(mean(list.map(r => r.theirScore)))}` : 'no rounds',
+        rate, rate == null ? '–' : Math.round(100 * rate) + '%');
+    }).join('') : emptyBox(view.duels.length ? 'none of these duels know who guessed first yet.' : 'no duels in these filters.'))
+      + (old ? `<p class="pt-meta pt-cardnote">${count(old, 'older duel')} left out. fill them in under options → import.</p>` : '');
+  }
+
   // ---------- selection: a round (click a dot) or a whole duel (click a duel) ----------
-  const panel = (title, sub, stats, link) => {
-    el('detail').classList.remove('pt-idle'); el('pinfo').classList.remove('pt-round');
-    el('pinfo').innerHTML = `<div class="pt-pmain"><div class="pt-ptitle">${title}</div>${sub}</div><div class="pt-pstats">${stats.join('')}</div>
-      ${link}<button class="pt-pclose" data-unpick aria-label="close" title="close (esc)">✕</button>`;
+  // one color per player everywhere a duel is drawn: you mint, them pink (the hp lines in duel history, the guess pins
+  // and lines on the map, the dots in the round panel)
+  const playerDot = who => `<i class="pt-pin pt-pin-${who}"></i>`;
+  const closeButton = '<button class="pt-pclose" data-unpick aria-label="close" title="close (esc)">✕</button>';
+  const gameLink = (gameId, label = 'geoguessr ↗') => `<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(gameId)}/summary" title="this duel on geoguessr">${label}</a>`;
+  const showPanel = (kind, html) => {
+    el('detail').classList.remove('pt-idle');
+    el('pinfo').className = `pt-pinfo pt-${kind}`;
+    el('pinfo').innerHTML = html + closeButton;
   };
   const bookmarkButton = round => bookmarks.has(roundKey(round))
     ? '<button class="pt-btn pt-sm pt-sec pt-marked" type="button" data-bookmark title="remove bookmark">★ bookmarked</button>'
@@ -1395,53 +1439,62 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('pinfo').querySelector('[data-bookmark]').outerHTML = bookmarkButton(round);
     renderPractice();
   }
-  // a round: country and when on top with the actions, then you vs them as two cards with the damage between them.
-  // the round's winner gets a green edge (the green ring on the map). rounds saved without their duel: just your card
   const kmBetween = (lat1, lng1, lat2, lng2) => { // haversine
     const rad = Math.PI / 180, a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lng2 - lng1) * rad / 2) ** 2;
     return 12742 * Math.asin(Math.sqrt(a));
   };
   const clip = (html, title) => `<span class="pt-clip" title="${title}">${html}</span>`;
+  const multiplierOf = duelRound => +(duelRound.multiplier || 1).toFixed(1);
+  // what a round did to the duel, from your side: 'dealt 750' / 'took 300' / 'tie'
+  const damageText = duelRound => {
+    const gap = duelRound.myScore - duelRound.theirScore, damage = formatInt(Math.abs(gap) * multiplierOf(duelRound));
+    return gap > 0 ? `<span class="pt-pos">dealt ${damage}</span>` : gap < 0 ? `<span class="pt-neg">took ${damage}</span>` : '<span class="pt-dim">tie</span>';
+  };
+  // a round: where and when, then one card per player (score, how far off, hp), then what it did to the duel
   function showRound(round) {
     selectedRound = round;
-    const duelRound = duelRoundOf(round), gap = duelRound ? duelRound.myScore - duelRound.theirScore : 0;
+    const duel = duelOf[round.gameId], duelRound = duelRoundOf(round), index = (round.number || 1) - 1;
     const streetView = `https://www.google.com/maps/@?api=1&map_action=pano&pano=${encodeURIComponent(round.pano || '')}&viewpoint=${round.lat},${round.lng}&heading=${round.heading || 0}`;
-    const side = (who, pin, won, score, lines, lost = false) => `<div class="pt-side${won ? ' pt-won' : ''}">
-      <div class="pt-sidehead"><i class="pt-pin ${pin}"></i><i class="pt-lnk${lost ? ' pt-dash' : ''}" title="${lost ? 'dashed line: lost the round' : 'solid line'}"></i>${who}${won ? '<span class="pt-wonchip">won the round</span>' : ''}</div>
-      <div class="pt-md tabular pt-sidescore">${score}</div>${lines.filter(Boolean).map(line => `<div class="pt-meta pt-sideline">${line}</div>`).join('')}</div>`;
-    // hp before → after this round, for one side, with the round's multiplier
-    const duel = duelOf[round.gameId], index = (round.number || 1) - 1;
-    const hpLine = key => {
+    const hp = key => {
       if (!duelRound || duelRound[key] == null) return '';
       const before = index ? duel.rounds[index - 1][key] : duel.startHp, after = Math.max(0, duelRound[key]);
-      return `<span class="pt-hpline">hp <b>${formatInt(before)}</b> → <b class="${after < before ? 'pt-neg' : ''}">${formatInt(after)}</b> · ${+(duelRound.multiplier || 1).toFixed(1)}×</span>`;
+      return `hp ${formatInt(before)} → <b class="${after < before ? 'pt-neg' : ''}">${formatInt(after)}</b>`;
     };
-    const you = side('you', 'pt-pin-me', gap > 0,
-      `${round.score >= 5000 ? '<i class="pt-star" title="5k">★</i>' : ''}${formatInt(round.score)}`,
-      [hpLine('myHp'), `${formatInt(round.km)} km off · ${round.seconds}s`], gap < 0);
-    let versus = you;
+    const side = (who, score, km, first, won) => `<div class="pt-side${won ? ' pt-won' : ''}">
+      <div class="pt-sidehead">${playerDot(who)}${who === 'me' ? 'you' : 'them'}<span class="pt-chips">${first ? '<span class="pt-minichip" title="guessed first, which starts the countdown">first</span>' : ''}${won ? '<span class="pt-minichip pt-wonchip">won</span>' : ''}</span></div>
+      <div class="pt-md tabular">${score}</div><div class="pt-meta tabular pt-sideline">${[km, hp(who === 'me' ? 'myHp' : 'theirHp')].filter(Boolean).join(' · ')}</div></div>`;
+    const gap = duelRound ? duelRound.myScore - duelRound.theirScore : 0;
+    let body = side('me', `${round.score >= 5000 ? '<i class="pt-star" title="5k">★</i>' : ''}${formatInt(round.score)}`, `${formatInt(round.km)} km off · ${round.seconds}s`, duelRound?.first === 1, gap > 0);
     if (duelRound) {
-      const multiplier = +(duelRound.multiplier || 1).toFixed(1), damage = Math.abs(gap) * multiplier;
-      const theirKm = duelRound.theirLat != null ? kmBetween(round.lat, round.lng, duelRound.theirLat, duelRound.theirLng) : null;
-      const them = side('them', 'pt-pin-them', gap < 0, formatInt(duelRound.theirScore), [hpLine('theirHp'), theirKm != null ? `${formatInt(theirKm)} km off` : 'loading their guess…'], gap > 0);
-      const hit = `<div class="pt-dmg ${gap > 0 ? 'pt-pos' : gap < 0 ? 'pt-neg' : 'pt-dim'}"><span class="pt-label">${gap > 0 ? 'dealt' : gap < 0 ? 'took' : 'tie'}</span>
-        <b class="tabular">${gap < 0 ? '−' : ''}${gap ? formatInt(damage) : '0'}</b><small class="pt-mult">${multiplier}× multiplier</small><span class="pt-arrow" aria-hidden="true">${gap > 0 ? '→' : gap < 0 ? '←' : ''}</span></div>`;
-      versus = you + hit + them;
+      const theirKm = duelRound.theirLat != null ? `${formatInt(kmBetween(round.lat, round.lng, duelRound.theirLat, duelRound.theirLng))} km off` : duelRound.first === undefined ? 'loading their guess…' : 'no guess';
+      body += side('them', formatInt(duelRound.theirScore), theirKm, duelRound.first === 0, gap < 0)
+        + `<p class="pt-meta pt-dmgline">${damageText(duelRound)}${gap && multiplierOf(duelRound) > 1 ? ` · ${formatInt(Math.abs(gap))} points × ${multiplierOf(duelRound)}` : ''}</p>`;
     }
-    el('detail').classList.remove('pt-idle'); el('pinfo').classList.add('pt-round');
-    el('pinfo').innerHTML = `<div class="pt-rphead"><div class="pt-ptitle">${flag(round.country)}${clip(countryName(round.country), countryName(round.country))}</div>
+    showPanel('round', `<div class="pt-phead"><div class="pt-ptitle">${flag(round.country)}${clip(countryName(round.country), countryName(round.country))}</div>
         <span class="pt-label">${round.number ? `round ${round.number} · ` : ''}${when(round.time)} · ${escapeHtml(round.mode)}</span></div>
-      <div class="pt-row pt-pactions">${bookmarkButton(round)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(round.gameId)}/summary" title="this round's duel on geoguessr">geoguessr ↗</a><a class="pt-btn pt-sm" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">google maps ↗</a></div>
-      <div class="pt-vs${duelRound ? '' : ' pt-solo'}">${versus}</div>
-      <button class="pt-pclose" data-unpick aria-label="close" title="close (esc)">✕</button>`;
+      <div class="pt-row pt-pactions">${bookmarkButton(round)}${gameLink(round.gameId)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">street view ↗</a></div>
+      <div class="pt-vs${duelRound ? '' : ' pt-solo'}">${body}</div>`);
     drawSelection();
   }
+  // a whole duel: its numbers, then every round as a row (click one to pick it), like geoguessr's own summary
   function showGame() {
     const duel = duelOf[selectedGame], change = ratingChange(ratingOf[selectedGame]);
     if (!duel) return;
-    panel(`<span>${when(duel.time)}</span>`, `<span class="pt-label">${escapeHtml(duel.mode)} · ${count(duel.rounds.length, 'round')} · click a dot for that round</span>`,
-      [stat('avg score', formatInt(mean((roundsOf[selectedGame] || []).map(round => round.score)))), stat('you vs them', ratingsVs(duel), 'pt-opp'), stat('rating', signed(change), tone(change))],
-      `<a class="pt-btn pt-sm" target="_blank" rel="noopener" href="https://www.geoguessr.com/duels/${encodeURIComponent(duel.gameId)}/summary">duel summary ↗</a>`);
+    const roundAt = Object.fromEntries((roundsOf[selectedGame] || []).map(round => [round.number, round]));
+    const rows = duel.rounds.map((d, i) => {
+      const round = roundAt[i + 1], better = d.myScore > d.theirScore ? 'me' : d.myScore < d.theirScore ? 'them' : '';
+      return `<tr${round ? ` data-round="${i + 1}" title="show this round"` : ''}><td class="pt-dim">${i + 1}</td>
+        <td><span class="pt-cell">${round ? flag(round.country) + clip(countryName(round.country), countryName(round.country)) : '<span class="pt-dim">no guess</span>'}</span></td>
+        <td class="pt-num${better === 'me' ? ' pt-best' : ''}">${formatInt(d.myScore)}</td><td class="pt-num${better === 'them' ? ' pt-best' : ''}">${formatInt(d.theirScore)}</td>
+        <td class="pt-num">${d.first === 1 ? playerDot('me') : d.first === 0 ? playerDot('them') : '<span class="pt-dim">–</span>'}</td>
+        <td class="pt-num">${damageText(d)}${multiplierOf(d) > 1 ? `<span class="pt-dim"> · ${multiplierOf(d)}×</span>` : ''}</td></tr>`;
+    }).join('');
+    showPanel('game', `<div class="pt-phead"><div class="pt-ptitle">${duel.win ? '<span class="pt-pos">win</span>' : '<span class="pt-neg">loss</span>'}<span class="pt-dim">·</span>${when(duel.time)}</div>
+        <span class="pt-label">${escapeHtml(duel.mode)} · ${count(duel.rounds.length, 'round')} · ${escapeHtml(duel.map)}</span></div>
+      <div class="pt-row pt-pactions">${gameLink(duel.gameId)}</div>
+      <div class="pt-pstats">${[stat('you vs them', ratingsVs(duel), 'pt-opp'), stat('avg score', formatInt(mean((roundsOf[selectedGame] || []).map(round => round.score)))),
+        stat('guessed first', firstShare(duel.rounds)), stat('rating', signed(change), tone(change))].join('')}</div>
+      <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>#</th><th>location</th><th class="pt-num">${playerDot('me')}you</th><th class="pt-num">${playerDot('them')}them</th><th class="pt-num">first</th><th class="pt-num">damage</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   }
   const renderGameSelection = () => { renderMap(); renderDuelPage(); };
   function selectGame(id) { // the same duel again: back to all rounds
@@ -1449,38 +1502,55 @@ function dashboardApp(COLUMNS, showLoadError) {
     renderGameSelection();
     if (!selectedGame) return deselect();
     showGame();
-    root.querySelector('.pt-mapcard').scrollIntoView({ behavior: 'smooth', block: 'start' });
-    fit((roundsOf[selectedGame] || []).flatMap(round => round.guessLat != null ? [[round.lng, round.lat], [round.guessLng, round.guessLat]] : [[round.lng, round.lat]]), 5);
+    root.querySelector('.pt-mapcard').scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    fit((roundsOf[selectedGame] || []).flatMap(round => [[round.lng, round.lat], ...guessesOf(round).map(([lngLat]) => lngLat)]), 5);
   }
-  // the selected round: its dot drawn bigger with a white edge, plus a small white dot for the guess and the line
-  // (drawn under the dots, so every other dot stays clickable). a selected duel shows every round's guess
+  // both guesses of a round, as [lngLat, color]: each drawn on the short way round from the location
+  const guessesOf = round => {
+    const d = duelRoundOf(round);
+    return [round.guessLat != null && [guessPoint(round), palette.mint], d?.theirLat != null && [[near(round.lng, d.theirLng), d.theirLat], palette.pink]].filter(Boolean);
+  };
+  // the selected round gets a ring; its guesses (or, for a picked duel, every round's) get a pin and a line in that
+  // player's color, drawn under the dots so every dot stays clickable
   function drawSelection() {
-    const round = selectedRound, gameRounds = selectedGame ? (roundsOf[selectedGame] || []).filter(r => r.guessLat != null) : [];
-    const lone = round && round.guessLat != null && !gameRounds.includes(round) ? [round] : [];
-    put('ring', round ? [point([round.lng, round.lat], { c: roundRgb(round), r: selectedGame ? 10.5 : 6.5 })] : []);
-    const winner = r => { const d = duelRoundOf(r); return !d ? 0 : d.myScore > d.theirScore ? 1 : d.myScore < d.theirScore ? -1 : 0; }; // 1 you, -1 them
-    const line = (r, to, lost, focus) => ({ type: 'Feature', properties: { o: focus ? .85 : .4, w: focus ? 2 : 1.25, dash: +lost }, geometry: { type: 'LineString', coordinates: [[r.lng, r.lat], to] } });
-    // their guesses: the picked round's, or every round of a picked duel
-    const theirs = (selectedGame ? roundsOf[selectedGame] || [] : round ? [round] : []).map(r => [r, duelRoundOf(r)]).filter(([, d]) => d?.theirLat != null);
-    const theirPoint = (r, d) => [near(r.lng, d.theirLng), d.theirLat], focus = r => !selectedGame || r === round;
-    put('lines', [...[...gameRounds, ...lone].map(r => line(r, guessPoint(r), winner(r) === -1, focus(r))), ...theirs.map(([r, d]) => line(r, theirPoint(r, d), winner(r) === 1, focus(r)))]);
-    put('guesses', [...gameRounds.map(r => point(guessPoint(r), { r: r === round ? 4 : 3 })), ...lone.map(r => point(guessPoint(r), { r: 4 }))]);
-    put('tguesses', theirs.map(([r, d]) => point(theirPoint(r, d), { r: r === round ? 4 : 3 })));
+    const round = selectedRound, shown = selectedGame ? roundsOf[selectedGame] || [] : round ? [round] : [];
+    put('ring', round ? [point([round.lng, round.lat], { c: dotColor(round), r: selectedGame ? 10.5 : 6.5 })] : []);
+    const lines = [], pins = [];
+    for (const r of shown) {
+      const focus = !selectedGame || !round || r === round;
+      for (const [lngLat, c] of guessesOf(r)) {
+        lines.push({ type: 'Feature', properties: { c, o: focus ? .9 : .35, w: focus ? 2 : 1.25 }, geometry: { type: 'LineString', coordinates: [[r.lng, r.lat], lngLat] } });
+        pins.push(point(lngLat, { c, r: focus ? 4.5 : 3.5 }));
+      }
+    }
+    put('lines', lines); put('guesses', pins);
+    renderLegend();
+    // a duel saved by an older version (no opponent guesses, or no guessed first): fill it in
     const gameId = selectedGame || round?.gameId;
-    if (gameId && (selectedGame ? roundsOf[selectedGame] || [] : [round]).some(r => duelRoundOf(r) && duelRoundOf(r).theirLat == null)) askTheirGuesses(gameId);
+    if (gameId && duelOf[gameId]?.rounds.some(d => d.first === undefined)) askDuelRounds(gameId);
+  }
+  // the legend follows what's drawn: the distance ramp for every round, a key for the players once a round or duel is picked
+  function renderLegend() {
+    const picked = selectedGame || selectedRound;
+    el('legend').title = picked ? '' : 'how far off you were';
+    el('legend').innerHTML = picked
+      ? `<span class="pt-meta">${playerDot('me')}your guess</span><span class="pt-meta">${playerDot('them')}their guess</span><span class="pt-meta"><i class="pt-pin pt-pin-loc"></i>location</span>`
+      : '<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold"><i>★</i>5k</span>';
   }
   // the duel row's entry for a round (scores, hp, multiplier, their guess)
   const duelRoundOf = round => round.number ? duelOf[round.gameId]?.rounds[round.number - 1] : null;
   const asked = new Set();
-  const askTheirGuesses = gameId => { if (!asked.has(gameId)) { asked.add(gameId); send({ pt: 'theirGuesses', gameId }); } };
-  const onTheirGuesses = event => {
-    if (event.origin !== location.origin || event.data?.pt !== 'theirGuessesFor' || !Array.isArray(event.data.rounds)) return;
+  const askDuelRounds = gameId => { if (!asked.has(gameId)) { asked.add(gameId); send({ pt: 'duelRounds', gameId }); } };
+  const onDuelRounds = event => {
+    if (event.origin !== location.origin || event.data?.pt !== 'duelRoundsFor' || !Array.isArray(event.data.rounds)) return;
     const duel = duelOf[event.data.gameId];
     if (!duel) return;
     event.data.rounds.forEach((row, i) => { if (duel.rounds[i] && Array.isArray(row)) Object.assign(duel.rounds[i], toObject(COLUMNS.duelRound, row)); });
-    if (selectedGame === duel.gameId || selectedRound?.gameId === duel.gameId) { drawSelection(); if (selectedRound) showRound(selectedRound); }
+    if (selectedGame !== duel.gameId && selectedRound?.gameId !== duel.gameId) return;
+    selectedRound ? showRound(selectedRound) : showGame(); // showRound redraws the map too
+    if (!selectedRound) drawSelection();
   };
-  window.addEventListener('message', onTheirGuesses);
+  window.addEventListener('message', onDuelRounds);
   function deselect() { // one step back: round in a duel → the duel → nothing
     if (selectedRound && selectedGame) { selectedRound = null; drawSelection(); return showGame(); }
     el('detail').classList.add('pt-idle');
@@ -1491,6 +1561,8 @@ function dashboardApp(COLUMNS, showLoadError) {
   el('pinfo').addEventListener('click', event => {
     if (event.target.closest('[data-unpick]')) deselect();
     if (event.target.closest('[data-bookmark]') && selectedRound) toggleBookmark(selectedRound);
+    const row = event.target.closest('[data-round]'), round = row && (roundsOf[selectedGame] || []).find(r => r.number === +row.dataset.round);
+    if (round) { showRound(round); keepInView(round); }
   });
   // with a round or duel picked: ← → step through the rounds on the map (in time order), b bookmarks, esc steps back
   // stepping with the keys: pan (never zoom) to a round whose location is off screen
@@ -1510,7 +1582,6 @@ function dashboardApp(COLUMNS, showLoadError) {
       : event.key.toLowerCase() === 'b' && selectedRound && data.hotkey.toLowerCase() !== 'b' ? (toggleBookmark(selectedRound), true) : false;
     if (handled) { event.preventDefault(); event.stopPropagation(); }
   };
-  const onEscape = onKey; // closeApp removes it under this name
   document.addEventListener('keydown', onKey, true);
 
   // ---------- controls ----------
@@ -1524,24 +1595,19 @@ function dashboardApp(COLUMNS, showLoadError) {
   showLogging();
   el('close').onclick = () => send({ pt: 'close' });
   el('log').onclick = () => { send({ pt: 'toggleLogging' }); data.loggingOn = !data.loggingOn; showLogging(); };
-  // a segmented control: one button per value, the picked one highlighted
-  const segmented = (attribute, onPick) => root.querySelectorAll(`[${attribute}]`).forEach(button => button.onclick = () => {
-    root.querySelectorAll(`[${attribute}]`).forEach(other => other.classList.toggle('pt-on', other === button));
-    onPick(button.getAttribute(attribute));
-  });
-  segmented('data-mode', value => { mode = value; window.__pinsightMode = { mode: value, last: latestId }; renderAll(); });
-  root.querySelector(`[data-mode="${mode}"]`).classList.add('pt-on');
-  segmented('data-range', value => { range = value; renderAll(); savePrefs(); });
-  segmented('data-prog', value => { progressViewPicked = value; renderProgress(); savePrefs(); });
-  segmented('data-dres', value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
-  segmented('data-dopp', value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
-  segmented('data-practice', value => { practiceSource = value; renderPractice(); savePrefs(); });
-  segmented('data-ccm', value => { countryMetric = value; renderBestWorst(); savePrefs(); });
-  // the saved picks, highlighted
-  for (const [attribute, value] of [['data-range', range], ['data-prog', progressViewPicked], ['data-dres', duelResult], ['data-dopp', duelOpponent],
-    ['data-practice', practiceSource], ['data-ccm', countryMetric]]) {
-    root.querySelectorAll(`[${attribute}]`).forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
-  }
+  // a segmented control: one button per value, the picked one highlighted (starting with the current value)
+  const segmented = (attribute, current, onPick) => {
+    const buttons = root.querySelectorAll(`[${attribute}]`), highlight = value => buttons.forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
+    highlight(String(current));
+    buttons.forEach(button => button.onclick = () => { highlight(button.getAttribute(attribute)); onPick(button.getAttribute(attribute)); });
+  };
+  segmented('data-mode', mode, value => { mode = value; window.__pinsightMode = { mode: value, last: latestId }; renderAll(); });
+  segmented('data-range', range, value => { range = value; renderAll(); savePrefs(); });
+  segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
+  segmented('data-dres', duelResult, value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
+  segmented('data-dopp', duelOpponent, value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
+  segmented('data-practice', practiceSource, value => { practiceSource = value; renderPractice(); savePrefs(); });
+  segmented('data-ccm', countryMetric, value => { countryMetric = value; renderBestWorst(); savePrefs(); });
   if (Number.isInteger(prefs.n) && prefs.n > 0) el('n').value = prefs.n;
   // the day picker: a month calendar in a popover. days you played (in this mode) are shaded by how many duels; the rest can't be picked
   const DAY_LABEL = dateFormat({ month: 'short', day: 'numeric' }), MONTH_LABEL = dateFormat({ month: 'long', year: 'numeric' });
@@ -1590,8 +1656,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   // a click outside closes it (a month arrow re-renders the calendar, so its button is gone from the page by now: not outside)
   root.addEventListener('click', event => { if (!el('ddpop').hidden && event.target.isConnected && !event.target.closest('.pt-datewrap')) setCalendarOpen(false); });
   el('ddpop').addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); setCalendarOpen(false); el('dd').focus(); } });
-  root.querySelector(`[data-cb="${data.colorblind ? 1 : 0}"]`).classList.add('pt-on');
-  segmented('data-cb', value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forgetCharts(); renderAll(); });
+  segmented('data-cb', +data.colorblind, value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forgetCharts(); renderAll(); });
   el('elo-modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) root.querySelector(`[data-mode="${pill.dataset.pickmode}"]`).click(); };
   // the chart's info button: a <details>, closed again by any click outside it
   root.addEventListener('click', event => root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')));
@@ -1613,8 +1678,8 @@ function dashboardApp(COLUMNS, showLoadError) {
   const toCsv = (header, rows) => [header, ...rows].map(row => row.map(csvCell).join(',')).join('\n') + '\n';
   const isoTime = seconds => new Date(seconds * 1e3).toISOString().replace('.000', '');
   el('csv-rounds').onclick = () => downloadText(`pinsight-rounds-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(
-    ['time_utc', 'mode', 'map', 'country', 'guess_country', 'score', 'km', 'seconds', 'vs_opponent', 'duel_won', 'lat', 'lng', 'guess_lat', 'guess_lng', 'pano', 'game_id'],
-    rounds.map(round => [isoTime(round.time), round.mode, round.map, round.country, round.guessCountry, round.score, round.km, round.seconds, round.vs,
+    ['time_utc', 'mode', 'map', 'country', 'guess_country', 'score', 'km', 'seconds', 'vs_opponent', 'guessed_first', 'duel_won', 'lat', 'lng', 'guess_lat', 'guess_lng', 'pano', 'game_id'],
+    rounds.map(round => [isoTime(round.time), round.mode, round.map, round.country, round.guessCountry, round.score, round.km, round.seconds, round.vs, duelRoundOf(round)?.first,
       duelOf[round.gameId] ? +!!duelOf[round.gameId].win : null, round.lat, round.lng, round.guessLat, round.guessLng, round.pano, round.gameId])), 'text/csv');
   el('csv-duels').onclick = () => downloadText(`pinsight-duels-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(
     ['time_utc', 'mode', 'map', 'won', 'rounds', 'seconds', 'avg_score', 'my_rating', 'their_rating', 'their_country', 'mode_rating_before', 'mode_rating_after', 'overall_before', 'overall_after', 'game_id'],
@@ -1732,7 +1797,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : showRound(mapRounds[i])); // the same dot again: deselect
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
-    if (!closed) { put('pts', mapPoints); drawSelection(); if (palette.blue) applyMapView(); } // whatever renderAll already worked out
+    if (!closed) { put('pts', mapPoints); drawSelection(); } // whatever renderAll already worked out
   }, () => {
     mapNote = "the map didn't load. you might be offline, or something blocked it.";
     el('stat').textContent = mapNote;
@@ -1783,7 +1848,7 @@ const HTML = `
         <header class="pt-ch"><div class="pt-row pt-titled"><h3>progress</h3><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
             <p>each point is one duel, spaced evenly rather than by date.</p>
             <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details></div>
-          <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></header>
+          <div class="pt-seg pt-sm"><button data-prog="rating">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></header>
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span>no ranked duels in these filters.</span></p></div>
       </article>
       <article class="pt-card">
@@ -1800,8 +1865,8 @@ const HTML = `
       <header class="pt-ch"><h3>duel history</h3>
         <div class="pt-row"><span class="pt-datewrap"><button class="pt-datebtn" id="pt-dd" type="button" aria-haspopup="dialog" aria-expanded="false" title="show the duels from one day">any day</button><button class="pt-dclear" id="pt-dd-clear" type="button" aria-label="clear the day" title="clear the day" hidden>✕</button>
           <div class="pt-pop pt-calpop" id="pt-ddpop" role="dialog" aria-label="pick a day" hidden></div></span>
-        <div class="pt-seg pt-sm"><button data-dres="all" class="pt-on">all</button><button data-dres="win">wins</button><button data-dres="loss">losses</button></div>
-        <div class="pt-seg pt-sm"><button data-dopp="any" class="pt-on">any opponent</button><button data-dopp="higher" title="opponents rated above you">higher rated</button><button data-dopp="lower" title="opponents rated below you">lower rated</button></div>
+        <div class="pt-seg pt-sm"><button data-dres="all">all</button><button data-dres="win">wins</button><button data-dres="loss">losses</button></div>
+        <div class="pt-seg pt-sm"><button data-dopp="any">any opponent</button><button data-dopp="higher" title="opponents rated above you">higher rated</button><button data-dopp="lower" title="opponents rated below you">lower rated</button></div>
         <div class="pt-row pt-key"><i style="background:var(--p-mint)"></i><span class="pt-meta">you</span><i style="background:var(--p-pink)"></i><span class="pt-meta">them</span></div>
         <div class="pt-pager" id="pt-duel-pages" hidden></div></div></header>
       <div id="pt-duels"></div>
@@ -1819,14 +1884,14 @@ const HTML = `
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
         <div class="pt-pinfo" id="pt-pinfo"></div>
-        <p class="pt-dempty" id="pt-dempty"></p>
+        <p class="pt-dempty">click any dot to see that round and where you guessed. then <span class="pt-kbd">←</span> <span class="pt-kbd">→</span> step through rounds and <span class="pt-kbd">b</span> bookmarks.</p>
       </div>
     </article>
   </section>
 
   <section class="pt-section"><h2>countries</h2>
     <article class="pt-card">
-      <header class="pt-ch"><h3>best and worst countries by</h3><div class="pt-seg pt-sm"><button data-ccm="hit" class="pt-on">right country</button><button data-ccm="region">region</button><button data-ccm="s">avg score</button><button data-ccm="good">4,500+</button><button data-ccm="won">rounds won</button><button data-ccm="vs">vs opponent</button></div>
+      <header class="pt-ch"><h3>best and worst countries by</h3><div class="pt-seg pt-sm"><button data-ccm="hit">right country</button><button data-ccm="region">region</button><button data-ccm="s">avg score</button><button data-ccm="good">4,500+</button><button data-ccm="won">rounds won</button><button data-ccm="vs">vs opponent</button></div>
 </header>
       <p class="pt-meta" id="pt-minn"></p>
       <div class="pt-bw"><div><div class="pt-label pt-bwh">best</div><div id="pt-best"></div></div><div><div class="pt-label pt-bwh">worst</div><div id="pt-worst"></div></div></div>
@@ -1840,9 +1905,10 @@ const HTML = `
   </section>
 
   <section class="pt-section"><h2>more</h2>
-    <div class="pt-grid">
+    <div class="pt-grid pt-three">
       <article class="pt-card"><header class="pt-ch"><h3>avg score by guess time</h3><span class="pt-meta" id="pt-gt-meta"></span></header><div id="pt-gt"></div></article>
       <article class="pt-card"><header class="pt-ch"><h3>win rate by rating gap</h3><span class="pt-meta">their rating vs yours</span></header><div id="pt-gap"></div></article>
+      <article class="pt-card"><header class="pt-ch"><h3>rounds won by who guessed first</h3><span class="pt-meta" id="pt-first-meta"></span></header><div id="pt-first"></div></article>
     </div>
   </section>
 
@@ -1857,7 +1923,7 @@ const HTML = `
           <div class="pt-set"><div><h3>delete data in this browser</h3><p class="pt-note">clears this browser. your cloud copy stays, and sync now brings it back.</p></div>
             <button class="pt-btn pt-sm pt-danger-btn" type="button" id="pt-wipe">delete</button></div>
         </article>
-        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>practice</h3><div class="pt-seg pt-sm"><button data-practice="worst" class="pt-on">worst rounds</button><button data-practice="bookmarked">bookmarked</button></div></header>
+        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>practice</h3><div class="pt-seg pt-sm"><button data-practice="worst">worst rounds</button><button data-practice="bookmarked">bookmarked</button></div></header>
           <div class="pt-set"><div><h3>practice map</h3><p class="pt-note" id="pt-practice-note"></p></div>
             <div class="pt-row"><label class="pt-field"><input id="pt-n" type="number" value="50" min="1"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-export">export</button></div></div>
@@ -1869,12 +1935,14 @@ const HTML = `
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-importall">import year</button></div>
           <div class="pt-set"><div><h3>duels that couldn't be read</h3><p class="pt-note" id="pt-broken-note"></p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-retrybroken">retry</button></div>
+          <div class="pt-set"><div><h3>fill in older duels</h3><p class="pt-note" id="pt-backfill-note"></p></div>
+            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-backfill">fill in</button></div>
           <div class="pt-set"><div><h3>recheck skipped duels</h3><p class="pt-note">the next import looks again at duels it skipped, like ones that hadn't finished yet.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-forget">recheck</button></div>
         </article>
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>preferences</h3></header>
           <div class="pt-set"><div><h3>keyboard shortcut</h3><p class="pt-note">opens and closes pinsight. click it, then press a key.</p></div>
-            <button class="pt-btn pt-sm pt-sec pt-key" type="button" id="pt-hotkey">\`</button></div>
+            <button class="pt-btn pt-sm pt-sec pt-mono" type="button" id="pt-hotkey">\`</button></div>
           <div class="pt-set"><div><h3>colors</h3><p class="pt-note">colorblind swaps green and pink for blue and orange.</p></div>
             <div class="pt-seg pt-sm"><button data-cb="0">default</button><button data-cb="1">colorblind</button></div></div>
         </article>
@@ -1894,7 +1962,7 @@ const CSS = `
   --bg:rgb(8 8 12/.62);--surface:#141418;--raised:#1e1e24;--hover:#26262d;--wash:rgb(255 255 255/.06);--wash-2:rgb(255 255 255/.1);
   --line:rgb(255 255 255/.09);--line-strong:rgb(255 255 255/.16);--map-land:#232329;--map-water:#141418;--map-border:#3a3a41;
   --fg:#f4f4f6;--muted:#c2c3ca;--subtle:#8e909a;
-  --p-blue:#9db4ff;--p-lav:#c4b2ff;--p-pink:#f7a8c4;--p-peach:#ffc49e;--p-mint:#97e3c2;--p-yellow:#f3dc8a;--p-gold:#ffc61a;--p-red:#ff5f57;--miss-country:#f2a66a;
+  --p-blue:#9db4ff;--p-lav:#c4b2ff;--p-pink:#f7a8c4;--p-peach:#ffc49e;--p-mint:#97e3c2;--p-yellow:#f3dc8a;--p-gold:#ffc61a;--miss-country:#f2a66a;
   --accent:#c4b2ff;--accent-hover:#d4c6ff;--accent-fg:#16122a;--pos:#97e3c2;--wrong:#f7a8c4;
   --r-card:12px;--r-inner:8px;--r-ctl:8px;--r-in:6px;--h:36px;--sh:0 1px 2px rgb(0 0 0/.25),0 8px 24px -12px rgb(0 0 0/.6);
   background:var(--bg);backdrop-filter:blur(14px) saturate(140%);color:var(--fg);font:400 14px/1.5 "Geist Variable",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
@@ -1928,6 +1996,8 @@ const CSS = `
 #pt .pt-section>h2{font-size:12px;font-weight:600;letter-spacing:.06em;color:var(--subtle);padding-left:4px}
 #pt .pt-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 #pt .pt-wide{grid-column:1/-1}
+#pt .pt-grid.pt-three{grid-template-columns:repeat(3,minmax(0,1fr))}#pt .pt-three .pt-ch{flex-direction:column;align-items:flex-start;gap:2px}#pt .pt-three .pt-xrow{grid-template-columns:minmax(0,1fr) 64px 44px;gap:10px}
+#pt .pt-cardnote{margin-top:auto}
 #pt .pt-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 #pt .pt-base{align-items:baseline;gap:12px}
 #pt .pt-foot2{justify-content:space-between;margin-top:auto}
@@ -1962,8 +2032,7 @@ const CSS = `
 #pt .pt-bw{display:grid;grid-template-columns:1fr 1fr;gap:32px}
 #pt .pt-bwh{margin-bottom:4px}
 #pt #pt-minn{margin-top:-8px}
-#pt .pt-btn.pt-key{font-family:ui-monospace,monospace;min-width:64px}
-#pt .pt-ch .pt-pager{height:30px}
+#pt .pt-btn.pt-mono{font-family:ui-monospace,monospace;min-width:64px}
 #pt .pt-foot{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--subtle);text-align:center}#pt .pt-foot a{color:var(--muted)}
 #pt .pt-settings{gap:0;padding:4px 20px}
 #pt .pt-set{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:16px 0;border-top:1px solid var(--line)}
@@ -1974,10 +2043,10 @@ const CSS = `
 #pt .pt-emptybox{display:grid;place-items:center;min-height:72px;padding:16px;border:1px solid var(--line);border-radius:var(--r-inner);background:var(--wash);font-size:13px;color:var(--subtle);text-align:center}
 #pt .pt-set h3{font-size:14px;font-weight:500;color:var(--fg);margin-bottom:2px}
 #pt .pt-set>div:first-child{flex:1;min-width:0}#pt .pt-set>.pt-row{flex:none;flex-wrap:nowrap}
-#pt .pt-set .pt-btn{flex:none;min-width:88px;height:30px;padding:0 12px;font-size:12px;border-radius:var(--r-in)}
+#pt .pt-set .pt-btn{flex:none;min-width:88px}
 #pt .pt-set input[type=number]{height:30px;width:64px;border-radius:var(--r-in)}
 #pt .pt-btn.pt-danger-btn{background:transparent;color:var(--wrong);border:1px solid color-mix(in srgb,var(--wrong) 35%,transparent)}
-#pt .pt-btn.pt-danger-btn:hover,#pt .pt-btn.pt-danger-btn.pt-arm{background:var(--wrong);color:#141418}
+#pt .pt-btn.pt-danger-btn:hover,#pt .pt-btn.pt-danger-btn.pt-arm{background:var(--wrong);color:var(--surface)}
 #pt .pt-muted{font-size:14px;color:var(--muted)}
 #pt .pt-note{font-size:12px;color:var(--subtle)}
 #pt .pt-muted b{color:var(--fg);font-weight:500}
@@ -1990,6 +2059,7 @@ const CSS = `
   transition:transform .15s cubic-bezier(.2,0,0,1),background .15s}
 #pt .pt-btn:hover{background:var(--accent-hover)}
 #pt .pt-btn:disabled{opacity:.45;cursor:not-allowed}
+#pt .pt-btn.pt-sm{height:30px;padding:0 12px;font-size:12px;border-radius:var(--r-in)}
 #pt .pt-btn.pt-sec{background:var(--raised);color:var(--fg);border:1px solid var(--line)}
 #pt .pt-btn.pt-sec:hover{background:var(--hover)}
 #pt .pt-btn:active,#pt .pt-chip:active,#pt .pt-iconbtn:active{transform:scale(.97)}
@@ -2075,7 +2145,6 @@ const CSS = `
 #pt .pt-cell .pt-clip{max-width:200px}
 #pt .pt-titled{flex-wrap:nowrap;gap:8px}
 #pt .pt-overlay>span{padding:8px 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);box-shadow:var(--sh)}
-#pt .pt-emptyrow td{padding:12px 0!important}
 #pt input[type=number]:disabled{opacity:.45}
 #pt .pt-drow:hover,#pt .pt-drow.pt-on,#pt .pt-crow:hover{background:var(--wash)}
 #pt .pt-drow b,#pt .pt-crow b{text-align:right;font-weight:600;font-size:14px;white-space:nowrap}
@@ -2083,7 +2152,7 @@ const CSS = `
 #pt .pt-cname small{font-size:12px;font-weight:400;color:var(--subtle)}
 #pt .pt-drow .pt-cname small{overflow:hidden;text-overflow:ellipsis}
 #pt .pt-pad{pointer-events:none}#pt .pt-pad td{border-top-color:transparent}#pt div.pt-pad{border-top-color:transparent}
-#pt .pt-pager{display:flex;align-items:center;gap:2px;height:28px;padding:0 2px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
+#pt .pt-pager{display:flex;align-items:center;gap:2px;height:30px;padding:0 2px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-pager button{width:24px;height:24px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:15px;line-height:1;cursor:pointer}
 #pt .pt-pager button:hover:not(:disabled){background:var(--wash-2);color:var(--fg)}
 #pt .pt-pager button:disabled{opacity:.3;cursor:default}
@@ -2098,7 +2167,7 @@ const CSS = `
 #pt .pt-opp{display:inline-flex;align-items:center;gap:8px;justify-content:flex-end}
 #pt .pt-opp .pt-dim{font-size:12px;font-weight:500}
 #pt .pt-opp .pt-flag{width:20px;height:14px}
-#pt .pt-key{gap:6px}#pt .pt-ch .pt-key+.pt-pager{margin-left:16px} /* room between a legend and the page arrows (none when there's one page) */#pt .pt-key i{width:8px;height:8px;border-radius:3px}
+#pt .pt-key{gap:6px}#pt .pt-ch .pt-key+.pt-pager{margin-left:16px} /* room between a legend and the page arrows (none when there's one page) */#pt .pt-key i{width:8px;height:8px;border-radius:2px}
 #pt .pt-flag{width:28px;height:20px;object-fit:contain;object-position:center;display:inline-block;flex:none} /* contain: nepal etc. keep their shape */
 #pt .pt-cell{display:flex;align-items:center;gap:10px}
 #pt .pt-cell .pt-flag{width:22px;height:16px}
@@ -2109,7 +2178,6 @@ const CSS = `
 #pt .pt-losttd{width:1%;padding-left:24px!important;padding-right:24px!important}#pt .pt-lostth{padding-left:24px!important}
 #pt .pt-lost{display:inline-flex;width:160px;height:8px;margin-right:12px;border-radius:2px;background:var(--wash);vertical-align:middle}
 #pt .pt-losttd .pt-w{min-width:64px;text-align:right}
-#pt .pt-key i.pt-sw-wrong,#pt .pt-key i.pt-sw-right{width:8px;height:8px;border-radius:2px}
 #pt .pt-info{position:relative}
 #pt .pt-info summary{list-style:none;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--subtle);color:var(--surface);font:700 12px/1 system-ui,sans-serif;cursor:pointer;user-select:none}
 #pt .pt-info summary::-webkit-details-marker{display:none}#pt .pt-info summary:hover,#pt .pt-info[open] summary{background:var(--fg)}
@@ -2157,54 +2225,49 @@ const CSS = `
 #pt .pt-dempty{display:none;padding:20px 24px;font-size:13px;color:var(--subtle);text-align:center}
 #pt .pt-idle .pt-pinfo{display:none}
 #pt .pt-idle .pt-dempty{display:block}
-#pt .pt-pinfo{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:24px;padding:18px 60px 18px 20px}
-#pt .pt-pinfo>.pt-btn,#pt .pt-pactions{align-self:center}#pt .pt-pactions{flex-wrap:nowrap}
+/* selection panel (a round or a whole duel): head + actions, then full-width rows */
+#pt .pt-pinfo{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:16px 24px;padding:18px 20px}
+#pt .pt-phead{display:flex;flex-direction:column;gap:4px;min-width:0}
+#pt .pt-pactions{flex-wrap:nowrap;margin-right:40px} /* clear of the close button */
+#pt .pt-ptitle{display:flex;align-items:center;gap:10px;min-width:0;font-size:18px;font-weight:600;letter-spacing:-.02em}
+#pt :is(.pt-vs,.pt-pstats,.pt-rtable){grid-column:1/-1}
+#pt .pt-pstats{display:flex;flex-wrap:wrap;gap:12px 32px}
+#pt .pt-pstats .pt-md{display:flex;align-items:center;gap:8px}
+#pt .pt-pstats .pt-opp{justify-content:flex-start}
 #pt .pt-btn.pt-marked{color:var(--p-yellow)}
 #pt .pt-todayline{margin-top:-6px}#pt .pt-todayline b{color:var(--muted);font-weight:500}
-#pt .pt-pmain{display:flex;flex-direction:column;gap:6px;min-width:0}
-#pt .pt-ptitle{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:600;letter-spacing:-.02em}
-#pt .pt-pstats{display:grid;grid-auto-flow:column;grid-auto-columns:max-content;gap:24px;padding:0 24px;border-left:1px solid var(--line);border-right:1px solid var(--line)}
-#pt .pt-pstats .pt-md{display:flex;align-items:center;gap:8px}
-#pt .pt-pstats .pt-opp{display:flex;justify-content:flex-start}
-#pt .pt-mult{font-size:11px;font-weight:500;color:var(--subtle);letter-spacing:0;white-space:nowrap}
-/* round panel: head + actions, then you | damage | them */
-#pt .pt-pinfo.pt-round{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"head acts" "vs vs";gap:14px 24px;padding:18px 20px}
-#pt .pt-round .pt-rphead{grid-area:head;display:flex;flex-direction:column;gap:4px;min-width:0;padding-right:36px}
-#pt .pt-round .pt-pactions{grid-area:acts;align-self:start;margin-right:40px}
-#pt .pt-round .pt-pclose{top:16px;margin-top:0}
-#pt .pt-round .pt-ptitle{min-width:0}
-#pt .pt-vs{grid-area:vs;display:grid;grid-template-columns:minmax(0,1fr) 132px minmax(0,1fr);align-items:stretch;gap:12px}
+/* a round: one card per player, what it did to the duel underneath */
+#pt .pt-vs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 #pt .pt-vs.pt-solo{grid-template-columns:minmax(0,420px)}
 #pt .pt-side{display:flex;flex-direction:column;gap:4px;min-width:0;padding:12px 14px;border-radius:var(--r-inner);background:var(--wash);border:1px solid var(--line)}
-#pt .pt-side.pt-won{border-color:color-mix(in srgb,var(--pos) 70%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--pos) 35%,transparent)}
+#pt .pt-side:not(.pt-won) .pt-md{color:var(--muted)}
+#pt .pt-side.pt-won{background:var(--wash-2);border-color:var(--line-strong)}
 #pt .pt-sidehead{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:500;color:var(--muted)}
-#pt .pt-pin{width:9px;height:9px;border-radius:50%;flex:none}
-#pt .pt-lnk{width:16px;height:0;margin:0 2px 0 -6px;border-top:2px solid var(--muted);flex:none}#pt .pt-lnk.pt-dash{border-top-style:dashed}
-#pt .pt-pin-me{background:#fff}#pt .pt-pin-them{background:var(--p-red)}
-#pt .pt-wonchip{margin-left:auto;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;color:var(--pos);background:color-mix(in srgb,var(--pos) 14%,transparent);white-space:nowrap}
-#pt .pt-sidescore{display:flex;align-items:center;gap:8px}
-#pt .pt-hpline b{font-weight:600;color:var(--muted)}#pt .pt-hpline b.pt-neg{color:var(--wrong)}
-#pt .pt-sideline{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#pt .pt-dmg{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;text-align:center}
-#pt .pt-dmg b{font-size:20px;font-weight:600;letter-spacing:-.02em;line-height:1.1}
-#pt .pt-arrow{font-size:18px;line-height:1}
+#pt .pt-sideline{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#pt .pt-sideline b{font-weight:600;color:var(--muted)}#pt .pt-sideline b.pt-neg{color:var(--wrong)}
+#pt .pt-dmgline{grid-column:1/-1;font-size:13px}#pt .pt-dmgline>span:first-child{font-weight:600}
+#pt .pt-chips{display:flex;gap:4px;margin-left:auto}
+#pt .pt-minichip{padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;color:var(--muted);background:var(--wash-2);white-space:nowrap}
+#pt .pt-wonchip{color:var(--fg);background:var(--line-strong)}
+/* players: you mint, them pink, the location white with the selection ring */
+#pt .pt-pin{display:inline-block;width:9px;height:9px;border-radius:50%;flex:none;vertical-align:middle}
+#pt :is(th,.pt-legend) .pt-pin{margin-right:6px}
+#pt .pt-pin-me{background:var(--p-mint)}#pt .pt-pin-them{background:var(--p-pink)}#pt .pt-pin-loc{background:var(--fg);box-shadow:0 0 0 2px var(--accent)}
+#pt .pt-legend .pt-meta{display:inline-flex;align-items:center}
+/* a duel: its rounds */
+#pt .pt-rtable td{padding:8px 12px;color:var(--muted)}#pt .pt-rtable td.pt-best{color:var(--fg);font-weight:600}
+#pt .pt-rtable tr[data-round]{cursor:pointer}
 #pt .pt-star{font-style:normal;font-size:15px;line-height:1;color:var(--p-gold);text-shadow:0 0 1px #fff,0 0 1px #fff}
-#pt .pt-sw{width:10px;height:10px;border-radius:50%;flex:none}
-#pt .pt-pguess{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500}
-#pt .pt-pguess .pt-flag{width:22px;height:16px}
-#pt .pt-miss{color:var(--wrong)}#pt .pt-hit{color:var(--pos)}
-#pt .pt-pclose{position:absolute;top:50%;right:16px;width:30px;height:30px;margin-top:-15px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
+#pt .pt-pclose{position:absolute;top:16px;right:16px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
 #pt .pt-pclose:hover{background:var(--wash);color:var(--fg)}
 
 /* data */
 #pt .pt-syncbox{display:flex;flex-direction:column;gap:12px;flex:1}
 #pt .pt-form{display:flex;flex-direction:column;gap:8px}
 
-@media (max-width:1000px){#pt .pt-ov{grid-template-columns:1fr}}
-@media (max-width:920px){#pt .pt-ov2{grid-template-columns:1fr}#pt .pt-pinfo{grid-template-columns:1fr}#pt .pt-pstats{border:0;padding:0}
-  #pt .pt-pinfo.pt-round{grid-template-columns:1fr;grid-template-areas:"head" "vs" "acts"}#pt .pt-round .pt-pactions{margin-right:0;flex-wrap:wrap}}
-@media (max-width:560px){#pt .pt-vs{grid-template-columns:1fr}#pt .pt-arrow{transform:rotate(90deg)}}
-@media (max-width:760px){#pt .pt-grid,#pt .pt-ov2,#pt .pt-bw{grid-template-columns:1fr}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}
+@media (max-width:1000px){#pt .pt-ov{grid-template-columns:1fr}#pt .pt-grid.pt-three{grid-template-columns:repeat(2,minmax(0,1fr))}#pt .pt-three>:last-child{grid-column:1/-1}}
+@media (max-width:920px){#pt .pt-ov2,#pt .pt-pinfo{grid-template-columns:1fr}#pt .pt-phead{padding-right:40px}#pt .pt-pactions{margin-right:0;flex-wrap:wrap}}
+@media (max-width:560px){#pt .pt-vs{grid-template-columns:1fr}}
+@media (max-width:760px){#pt .pt-grid,#pt .pt-grid.pt-three,#pt .pt-ov2,#pt .pt-bw{grid-template-columns:1fr}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}
   #pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
   #pt .pt-kpis{grid-template-columns:1fr 1fr}
   #pt .pt-wrap{padding:16px 12px 48px;gap:24px}#pt .pt-card:not(.pt-kpis,.pt-mapcard,.pt-settings){padding:16px}#pt .pt-settings{padding:4px 16px}
