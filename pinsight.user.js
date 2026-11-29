@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.6.1
+// @version      1.6.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -897,11 +897,11 @@ function dashboard_app(COLUMNS) {
   // of its colors on far misses. here every 10× in distance moves the color the same amount:
   // ≤ 50 km mint, ~180 km yellow, ~700 km peach, ≥ 2,500 km pink
   const NEAR_KM = 50, FAR_KM = 2500, color_cache = new Map();
-  const round_color = round => {
-    const closeness = Math.min(1, Math.max(0, Math.log(FAR_KM / Math.max(round.km, 1)) / Math.log(FAR_KM / NEAR_KM)));
-    const t = closeness * 3, i = Math.min(2, t | 0), f = t - i;
+  const ramp_at = goodness => { // 0 = bad (pink) … 1 = good (mint), as [r, g, b]
+    const t = Math.min(1, Math.max(0, goodness)) * 3, i = Math.min(2, t | 0), f = t - i;
     return ramp[i].map((c, j) => Math.round(c + (ramp[i + 1][j] - c) * f));
   };
+  const round_color = round => ramp_at(Math.log(FAR_KM / Math.max(round.km, 1)) / Math.log(FAR_KM / NEAR_KM));
   const round_rgb = round => { let rgb = color_cache.get(round.km); if (!rgb) color_cache.set(round.km, rgb = `rgb(${round_color(round)})`); return rgb; };
   let map_rounds = [], map_points = []; // what the map shows now (point i = map_rounds[i])
 
@@ -1054,13 +1054,14 @@ function dashboard_app(COLUMNS) {
     const ranked = countries.filter(x => x.n >= min_rounds && x.code && metric.get(x) != null)
       .sort((a, b) => (metric.higher_is_better ? 1 : -1) * (metric.get(b) - metric.get(a)) || b.n - a.n);
     const max = max_of(ranked.map(metric.get), 1);
-    const row = (x, i, color) => `<div class="pt-crow"><span class="pt-rank">${i + 1}</span>${flag(x.code)}
+    // each bar is colored by its own value on the bad → good ramp (linear, like the bar's length), not by which list it's in
+    const row = (x, i, fill = metric.bar(metric.get(x), max), color = `rgb(${ramp_at(fill)})`) => `<div class="pt-crow"><span class="pt-rank">${i + 1}</span>${flag(x.code)}
       <span class="pt-cname">${country_name(x.code)}<small>${count(x.n, 'round')}</small></span>
-      <span class="pt-meter"><span style="width:${100 * Math.min(1, metric.bar(metric.get(x), max))}%;background:${color}"></span></span><b class="tabular">${metric.format(metric.get(x))}</b></div>`;
+      <span class="pt-meter"><span style="width:${100 * Math.min(1, fill)}%;background:${color}"></span></span><b class="tabular">${metric.format(metric.get(x))}</b></div>`;
     const best_count = Math.min(5, Math.ceil(ranked.length / 2)); // split so a country never shows up in both lists
     const none = empty_box(view.rounds.length ? 'a country shows up here after a few rounds in it.' : 'no rounds in these filters.');
-    el('best').innerHTML = ranked.slice(0, best_count).map((x, i) => row(x, i, palette.mint)).join('') || none;
-    el('worst').innerHTML = ranked.slice(best_count).reverse().slice(0, 5).map((x, i) => row(x, i, palette.pink)).join('') || none;
+    el('best').innerHTML = ranked.slice(0, best_count).map((x, i) => row(x, i)).join('') || none;
+    el('worst').innerHTML = ranked.slice(best_count).reverse().slice(0, 5).map((x, i) => row(x, i)).join('') || none;
     el('minn').textContent = `${metric.sub} · min ${count(min_rounds, 'round')}`;
   }
 
@@ -1532,14 +1533,14 @@ const CSS = `
   --bg:rgb(8 8 12/.62);--surface:#141418;--raised:#1e1e24;--hover:#26262d;--wash:rgb(255 255 255/.06);--wash-2:rgb(255 255 255/.1);
   --line:rgb(255 255 255/.09);--line-strong:rgb(255 255 255/.16);--map-land:#232329;--map-water:#141418;--map-border:#3a3a41;
   --fg:#f4f4f6;--muted:#c2c3ca;--subtle:#8e909a;
-  --p-blue:#9db4ff;--p-lav:#c4b2ff;--p-pink:#f7a8c4;--p-peach:#ffc49e;--p-mint:#97e3c2;--p-yellow:#f3dc8a;
+  --p-blue:#9db4ff;--p-lav:#c4b2ff;--p-pink:#f7a8c4;--p-peach:#ffc49e;--p-mint:#97e3c2;--p-yellow:#f3dc8a;--miss-country:#f2a66a;
   --accent:#c4b2ff;--accent-hover:#d4c6ff;--accent-fg:#16122a;--pos:#97e3c2;--wrong:#f7a8c4;
   --r-card:12px;--r-inner:8px;--r-ctl:8px;--r-in:6px;--h:36px;--sh:0 1px 2px rgb(0 0 0/.25),0 8px 24px -12px rgb(0 0 0/.6);
   background:var(--bg);backdrop-filter:blur(14px) saturate(140%);color:var(--fg);font:400 14px/1.5 "Geist Variable",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
 #pt *{box-sizing:border-box}
 #pt :is(button,input,select,textarea){font-family:inherit;line-height:normal}
 #pt [hidden]{display:none!important}
-#pt.pt-cb{--p-mint:#6cb6ff;--p-pink:#ffa35c;--pos:#6cb6ff;--wrong:#ffa35c} /* colorblind: blue/orange instead of mint/pink */
+#pt.pt-cb{--p-mint:#6cb6ff;--p-pink:#ffa35c;--pos:#6cb6ff;--wrong:#ffa35c;--miss-country:#c4b2ff} /* colorblind: blue/orange instead of mint/pink */
 #pt.pt-away{visibility:hidden;pointer-events:none;backdrop-filter:none}
 #pt.pt-away *{visibility:hidden!important} /* maplibre's attribution sets visibility:visible, which beats an inherited hidden */
 #pt .pt-loader{display:none;position:absolute;z-index:30;top:50%;left:50%;transform:translate(-50%,-50%);align-items:center;gap:10px;height:var(--h);padding:0 16px;
@@ -1704,9 +1705,9 @@ const CSS = `
 #pt .pt-cell{display:flex;align-items:center;gap:10px}
 #pt .pt-cell .pt-flag{width:22px;height:16px}
 
-/* points lost: wrong country in pink, wrong region in yellow (bad → okay, like the score ramp); they differ in lightness too, not just hue */
+/* points lost: wrong country in soft orange, wrong region in yellow; they differ in lightness too, not just hue. orange is its own token, not the pink that means "bad" */
 #pt .pt-split{display:inline-flex;gap:2px;height:8px;vertical-align:middle}#pt .pt-split span{border-radius:2px;min-width:2px}
-#pt .pt-sw-wrong{background:var(--wrong)}#pt .pt-sw-right{background:var(--p-yellow)}
+#pt .pt-sw-wrong{background:var(--miss-country)}#pt .pt-sw-right{background:var(--p-yellow)}
 #pt .pt-losttd{width:1%;padding-left:24px!important;padding-right:24px!important}#pt .pt-lostth{padding-left:24px!important}
 #pt .pt-lost{display:inline-flex;width:160px;height:8px;margin-right:12px;border-radius:2px;background:var(--wash);vertical-align:middle}
 #pt .pt-losttd .pt-w{min-width:64px;text-align:right}
