@@ -853,23 +853,23 @@ function app() {
 
     // ---------- progress: one chart, rating or score ----------
     const os = E.filter(e => e[0] >= t0); // overall: every mode
-    const progEmpty = prog === 'rating' ? es.length < 2 && os.length < 2 : rs.length < 2;
+    const progEmpty = prog === 'rating' ? es.length < 2 : prog === 'overall' ? os.length < 2 : rs.length < 2;
     $('prog-empty').hidden = !progEmpty; $('prog').style.visibility = progEmpty ? 'hidden' : '';
-    if (prog === 'rating') {
+    if (prog !== 'score') {
       // every duel stores the rating before and after it. when a duel's "before" isn't the previous logged duel's "after",
       // the rating moved between them (decay, or a duel pinsight didn't log): that stretch is drawn dotted, ending at the
       // "before" point just ahead of the duel, and is never counted as a duel's result
       const series = (src, A, B) => { const pts = [];
         src.forEach((e, i) => { const g = i ? B(e) - A(src[i - 1]) : 0; if (g) pts.push({ x: e[0] - 1, y: B(e), g }); pts.push({ x: e[0], y: A(e) }); });
         return thin(pts, 400); };
-      const S = [series(es, after, before), series(os, e => e[3], e => e[2])], color = { moving: P.peach, nm: P.mint, nmpz: P.pink }[modeSel];
-      const xs = S.flat().map(p => p.x);
+      const ov = prog === 'overall', S = [ov ? series(os, e => e[3], e => e[2]) : series(es, after, before)];
+      const color = ov ? P.lav : { moving: P.peach, nm: P.mint, nmpz: P.pink }[modeSel], xs = S[0].map(p => p.x);
       const ds = (label, data, c, fill) => ({ ...line(label, data, c, fill), cubicInterpolationMode: 'monotone', segment: { borderDash: k => data[k.p1DataIndex]?.g ? [3, 4] : undefined } });
       const tip = { ...OPTS.plugins.tooltip, callbacks: { title: ([c]) => c ? day(c.parsed.x) : '',
         footer: ([c]) => { const p = c && S[c.datasetIndex][c.dataIndex]; return p?.g ? `${signed(p.g)} before this duel (between logged duels)` : ''; } } };
       chart('prog', { type: 'line', options: { ...OPTS, interaction: { mode: 'nearest', axis: 'x', intersect: false }, plugins: { ...OPTS.plugins, tooltip: tip },
           scales: { ...OPTS.scales, x: { ...OPTS.scales.x, type: 'linear', min: xs.length ? Math.min(...xs) : undefined, max: xs.length ? Math.max(...xs) : undefined, ticks: { ...OPTS.scales.x.ticks, callback: v => isFinite(v) ? day(v) : '' } } } },
-        data: { datasets: [ds(`${modeSel} rating`, S[0], color, color + '1c'), ds('overall rating', S[1], P.lav)] } });
+        data: { datasets: [ds(ov ? 'overall rating' : `${modeSel} rating`, S[0], color, color + '1c')] } });
     } else {
       const W = Math.min(50, Math.max(5, rs.length >> 2));
       chart('prog', { type: 'line', options: { ...OPTS, scales: { ...OPTS.scales, y: { ...OPTS.scales.y, min: 0, max: 5000 } } },
@@ -1185,9 +1185,9 @@ const HTML = `
     <div class="pt-ov2">
       <article class="pt-card">
         <header class="pt-ch"><h3>progress</h3><div class="pt-row"><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
-            <p><b>solid</b>: your rating after each logged duel. the selected mode's rating and your overall rating share the time axis.</p>
+            <p><b>solid</b>: your rating after each logged duel, over time.</p>
             <p><b>dotted</b>: your rating changed between two logged duels. every duel stores your rating before and after it; when a duel's "before" doesn't match the previous duel's "after", the difference happened in between: decay, or a duel pinsight didn't log. it's never counted as a duel's result.</p></div></details>
-          <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">rating</button><button data-prog="score">avg score</button></div></div></header>
+          <div class="pt-seg pt-sm"><button data-prog="rating" class="pt-on">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button></div></div></header>
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden>no ranked duels in these filters.</p></div>
       </article>
       <article class="pt-card">
@@ -1469,8 +1469,8 @@ const CSS = `
 #pt .pt-share{display:inline-block;min-width:36px;color:var(--subtle)}
 #pt .pt-key i.pt-sw-wrong,#pt .pt-key i.pt-sw-right{width:8px;height:8px;border-radius:2px}
 #pt .pt-info{position:relative}
-#pt .pt-info summary{list-style:none;display:grid;place-items:center;width:30px;height:30px;border-radius:var(--r-in);border:1px solid var(--line);background:var(--raised);color:var(--muted);font:italic 600 13px Georgia,serif;cursor:pointer}
-#pt .pt-info summary::-webkit-details-marker{display:none}#pt .pt-info summary:hover,#pt .pt-info[open] summary{background:var(--hover);color:var(--fg)}
+#pt .pt-info summary{list-style:none;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--subtle);color:var(--surface);font:700 12px/1 system-ui,sans-serif;cursor:pointer;user-select:none}
+#pt .pt-info summary::-webkit-details-marker{display:none}#pt .pt-info summary:hover,#pt .pt-info[open] summary{background:var(--fg)}
 #pt .pt-tip{position:absolute;right:0;top:calc(100% + 8px);z-index:5;width:320px;display:flex;flex-direction:column;gap:8px;padding:14px 16px;border-radius:var(--r-card);
   background:var(--surface);border:1px solid var(--line-strong);box-shadow:var(--sh);font-size:12px;color:var(--muted);line-height:1.5}#pt .pt-tip b{color:var(--fg);font-weight:600}
 
