@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.14.5
+// @version      1.14.6
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1409,7 +1409,6 @@ function dashboardApp(COLUMNS, showLoadError) {
     const side = (who, pin, won, score, lines, lost = false) => `<div class="pt-side${won ? ' pt-won' : ''}">
       <div class="pt-sidehead"><i class="pt-pin ${pin}"></i><i class="pt-lnk${lost ? ' pt-dash' : ''}" title="${lost ? 'dashed line: lost the round' : 'solid line'}"></i>${who}${won ? '<span class="pt-wonchip">won the round</span>' : ''}</div>
       <div class="pt-md tabular pt-sidescore">${score}</div>${lines.filter(Boolean).map(line => `<div class="pt-meta pt-sideline">${line}</div>`).join('')}</div>`;
-    const missed = round.guessCountry && round.guessCountry !== round.country;
     // hp before → after this round, for one side, with the round's multiplier
     const duel = duelOf[round.gameId], index = (round.number || 1) - 1;
     const hpLine = key => {
@@ -1419,8 +1418,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     };
     const you = side('you', 'pt-pin-me', gap > 0,
       `${round.score >= 5000 ? '<i class="pt-star" title="5k">★</i>' : ''}${formatInt(round.score)}`,
-      [hpLine('myHp'), `${formatInt(round.km)} km off · ${round.seconds}s`,
-        round.guessCountry ? (missed ? `<span class="pt-neg pt-cline">${flag(round.guessCountry)}${clip(`guessed ${countryName(round.guessCountry)}`, `guessed ${countryName(round.guessCountry)}`)}</span>` : '<span class="pt-pos">right country</span>') : ''], gap < 0);
+      [hpLine('myHp'), `${formatInt(round.km)} km off · ${round.seconds}s`], gap < 0);
     let versus = you;
     if (duelRound) {
       const multiplier = +(duelRound.multiplier || 1).toFixed(1), damage = Math.abs(gap) * multiplier;
@@ -2187,7 +2185,6 @@ const CSS = `
 #pt .pt-sidescore{display:flex;align-items:center;gap:8px}
 #pt .pt-hpline b{font-weight:600;color:var(--muted)}#pt .pt-hpline b.pt-neg{color:var(--wrong)}
 #pt .pt-sideline{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#pt .pt-cline{display:flex;align-items:center;gap:6px;min-width:0}#pt .pt-cline .pt-flag{width:18px;height:13px}
 #pt .pt-dmg{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;text-align:center}
 #pt .pt-dmg b{font-size:20px;font-weight:600;letter-spacing:-.02em;line-height:1.1}
 #pt .pt-arrow{font-size:18px;line-height:1}
