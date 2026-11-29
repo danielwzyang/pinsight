@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.17.0
+// @version      1.18.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1463,6 +1463,10 @@ function dashboardApp(COLUMNS, showLoadError) {
   const clip = (html, title) => `<span class="pt-clip" title="${title}">${html}</span>`;
   const multiplierOf = duelRound => +(duelRound.multiplier || 1).toFixed(1);
   // what a round did to the duel, from your side: 'dealt 750' / 'took 300' / 'tie'
+  const damageCell = duelRound => { // '+479', '−1,064 ×2'
+    const gap = duelRound.myScore - duelRound.theirScore, multiplier = multiplierOf(duelRound);
+    return `<span class="${tone(gap)}">${gap ? (gap > 0 ? '+' : '−') + formatInt(Math.abs(gap) * multiplier) : '0'}</span>${multiplier > 1 ? `<span class="pt-dim pt-mult"> ×${multiplier}</span>` : ''}`;
+  };
   const damageText = duelRound => {
     const gap = duelRound.myScore - duelRound.theirScore, damage = formatInt(Math.abs(gap) * multiplierOf(duelRound));
     return gap > 0 ? `<span class="pt-pos">dealt ${damage}</span>` : gap < 0 ? `<span class="pt-neg">took ${damage}</span>` : '<span class="pt-dim">tie</span>';
@@ -1479,7 +1483,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     };
     const side = (who, score, km, first, won) => `<div class="pt-side${won ? ' pt-won' : ''}">
       <div class="pt-sidehead">${playerDot(who)}${who === 'me' ? 'you' : 'them'}<span class="pt-chips">${first ? '<span class="pt-minichip" title="guessed first, which starts the countdown">first</span>' : ''}${won ? '<span class="pt-minichip pt-wonchip">won</span>' : ''}</span></div>
-      <div class="pt-md tabular">${score}</div><div class="pt-meta tabular pt-sideline">${[km, hp(who === 'me' ? 'myHp' : 'theirHp')].filter(Boolean).join(' · ')}</div></div>`;
+      <div class="pt-md tabular">${score}</div>${[km, hp(who === 'me' ? 'myHp' : 'theirHp')].filter(Boolean).map(line => `<div class="pt-meta tabular pt-sideline">${line}</div>`).join('')}</div>`;
     const gap = duelRound ? duelRound.myScore - duelRound.theirScore : 0;
     let body = side('me', `${round.score >= 5000 ? '<i class="pt-star" title="5k">★</i>' : ''}${formatInt(round.score)}`, `${formatInt(round.km)} km off · ${round.seconds}s`, duelRound?.first === 1, gap > 0);
     if (duelRound) {
@@ -1501,17 +1505,17 @@ function dashboardApp(COLUMNS, showLoadError) {
     const rows = duel.rounds.map((d, i) => {
       const round = roundAt[i + 1], better = d.myScore > d.theirScore ? 'me' : d.myScore < d.theirScore ? 'them' : '';
       return `<tr${round ? ` data-round="${i + 1}" title="show this round"` : ''}><td class="pt-dim">${i + 1}</td>
-        <td><span class="pt-cell">${round ? flag(round.country) + clip(countryName(round.country), countryName(round.country)) : '<span class="pt-dim">no guess</span>'}</span></td>
+        <td>${round ? `<span class="pt-cell" title="${countryName(round.country)}">${flag(round.country)}</span>` : '<span class="pt-dim" title="you didn\'t guess">–</span>'}</td>
         <td class="pt-num${better === 'me' ? ' pt-best' : ''}">${d.first === 1 ? firstBadge('me') : ''}${formatInt(d.myScore)}</td>
         <td class="pt-num${better === 'them' ? ' pt-best' : ''}">${d.first === 0 ? firstBadge('them') : ''}${formatInt(d.theirScore)}</td>
-        <td class="pt-num">${damageText(d)}${multiplierOf(d) > 1 ? `<span class="pt-dim"> · ${multiplierOf(d)}×</span>` : ''}</td></tr>`;
+        <td class="pt-num">${damageCell(d)}</td></tr>`;
     }).join('');
     showPanel('game', `<div class="pt-phead"><div class="pt-ptitle">${when(duel.time)}</div>
         <span class="pt-label">${escapeHtml(duel.mode)} · ${count(duel.rounds.length, 'round')} · ${escapeHtml(duel.map)}</span></div>
       <div class="pt-row pt-pactions">${gameLink(duel.gameId)}</div>
       <div class="pt-pstats">${[stat('you vs them', ratingsVs(duel), 'pt-opp'), stat('avg score', formatInt(mean((roundsOf[selectedGame] || []).map(round => round.score)))),
         stat('guessed first', firstShare(duel.rounds)), stat('rating', signed(change), tone(change))].join('')}</div>
-      <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>#</th><th>location</th><th class="pt-num">${playerDot('me')}you</th><th class="pt-num">${playerDot('them')}them</th><th class="pt-num">damage</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+      <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>#</th><th></th><th class="pt-num">${playerDot('me')}you</th><th class="pt-num">${playerDot('them')}them</th><th class="pt-num" title="damage, + dealt and − taken">dmg</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   }
   const renderGameSelection = () => { renderMap(); renderDuelPage(); };
   function selectGame(id) { // the same duel again: back to all rounds
@@ -1911,7 +1915,7 @@ const HTML = `
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
         <div class="pt-pinfo" id="pt-pinfo"></div>
-        <p class="pt-dempty">click any dot to see that round and where you guessed. then <span class="pt-kbd">←</span> <span class="pt-kbd">→</span> step through rounds and <span class="pt-kbd">b</span> bookmarks.</p>
+        <p class="pt-dempty">click any dot for that round, or a duel below for all its rounds.<br><span class="pt-kbd">←</span> <span class="pt-kbd">→</span> step through rounds, <span class="pt-kbd">b</span> bookmarks.</p>
       </div>
     </article>
   </section>
@@ -2245,9 +2249,9 @@ const CSS = `
 #pt .pt-mapnote{top:60px;bottom:auto;height:calc(100% - 60px)}
 
 /* map */
-#pt .pt-mapcard{padding:0;gap:0;overflow:hidden;background:var(--map-water);scroll-margin-top:72px} /* clears the sticky filter bar */
+#pt .pt-mapcard{--map-h:clamp(420px,62vh,680px);display:grid;grid-template-columns:minmax(0,1fr) 380px;padding:0;gap:0;overflow:hidden;background:var(--map-water);scroll-margin-top:72px} /* clears the sticky filter bar */
 #pt #pt-mapbox{position:relative}
-#pt #pt-gmap{position:relative;height:clamp(380px,56vh,640px);background:var(--map-water)}
+#pt #pt-gmap{position:relative;height:var(--map-h);background:var(--map-water)}
 #pt .maplibregl-ctrl-attrib{background:rgb(20 20 24/.75)!important;color:var(--subtle);font-size:10px}
 #pt .maplibregl-ctrl-attrib a{color:var(--subtle)}
 #pt .maplibregl-ctrl-attrib-button{filter:invert(1);opacity:.6}
@@ -2257,24 +2261,24 @@ const CSS = `
 #pt .pt-legend{box-shadow:var(--sh);display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
-#pt .pt-detail{border-top:1px solid var(--line);background:var(--surface)}
-#pt .pt-dempty{display:none;padding:20px 24px;font-size:13px;color:var(--subtle);text-align:center}
+#pt .pt-detail{height:var(--map-h);overflow-y:auto;border-left:1px solid var(--line);background:var(--surface)} /* the summary sits beside the map, scrolling on its own */
+#pt .pt-dempty{display:none;height:100%;place-content:center;padding:24px;font-size:13px;line-height:2;color:var(--subtle);text-align:center}
 #pt .pt-idle .pt-pinfo{display:none}
-#pt .pt-idle .pt-dempty{display:block}
+#pt .pt-idle .pt-dempty{display:grid}
 /* selection panel (a round or a whole duel): head + actions, then full-width rows */
-#pt .pt-pinfo{position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:16px 24px;padding:18px 20px}
-#pt .pt-phead{display:flex;flex-direction:column;gap:4px;min-width:0}
-#pt .pt-pactions{flex-wrap:nowrap;margin-right:40px} /* clear of the close button */
+#pt .pt-pinfo{position:relative;display:flex;flex-direction:column;gap:16px;padding:18px 20px}
+#pt .pt-phead{display:flex;flex-direction:column;gap:4px;min-width:0;padding-right:36px} /* clear of the close button */
+#pt .pt-pactions{flex-wrap:wrap;gap:6px}
 #pt .pt-ptitle{display:flex;align-items:center;gap:10px;min-width:0;font-size:18px;font-weight:600;letter-spacing:-.02em}
 #pt :is(.pt-vs,.pt-pstats,.pt-rtable){grid-column:1/-1}
-#pt .pt-pstats{display:flex;flex-wrap:wrap;gap:12px 32px}
+#pt .pt-pstats{display:grid;grid-template-columns:1fr 1fr;gap:12px 16px}
 #pt .pt-pstats .pt-md{display:flex;align-items:center;gap:8px}
 #pt .pt-pstats .pt-opp{justify-content:flex-start}
 #pt .pt-btn.pt-marked{color:var(--p-yellow)}
 #pt .pt-todayline{margin-top:-6px}#pt .pt-todayline b{color:var(--muted);font-weight:500}
 /* a round: one card per player, what it did to the duel underneath */
-#pt .pt-vs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-#pt .pt-vs.pt-solo{grid-template-columns:minmax(0,420px)}
+#pt .pt-vs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+#pt .pt-vs.pt-solo{grid-template-columns:1fr}
 #pt .pt-side{display:flex;flex-direction:column;gap:4px;min-width:0;padding:12px 14px;border-radius:var(--r-inner);background:var(--wash);border:1px solid var(--line)}
 #pt .pt-side:not(.pt-won) .pt-md{color:var(--muted)}
 #pt .pt-side.pt-won{background:var(--wash-2);border-color:var(--line-strong)}
@@ -2290,21 +2294,23 @@ const CSS = `
 #pt .pt-pin-me{background:var(--p-mint)}#pt .pt-pin-them{background:var(--p-pink)}#pt .pt-pin-loc{background:var(--fg);box-shadow:0 0 0 2px var(--accent)}
 #pt .pt-legend .pt-meta{display:inline-flex;align-items:center}
 /* a duel: its rounds */
-#pt :is(.pt-rtable,.pt-ftable) td{padding:8px 12px;color:var(--muted)}#pt :is(.pt-rtable,.pt-ftable) td.pt-best{color:var(--fg);font-weight:600}
+#pt .pt-ftable td{padding:8px 12px;color:var(--muted)}
+#pt .pt-rtable{margin:0}#pt .pt-rtable :is(td,th){padding:7px 6px;color:var(--muted)}#pt .pt-rtable :is(td,th):first-child{padding-left:0;width:18px}#pt .pt-rtable :is(td,th):last-child{padding-right:0}
+#pt .pt-rtable .pt-mult{font-size:11px}#pt :is(.pt-rtable,.pt-ftable) td.pt-best{color:var(--fg);font-weight:600}
 #pt .pt-ftable tbody tr:hover td{background:none}
 #pt .pt-rtable tr[data-round]{cursor:pointer}
 #pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{font-style:normal;font-size:15px;line-height:1;color:var(--p-gold);text-shadow:0 0 1px #fff,0 0 1px #fff}
-#pt .pt-pclose{position:absolute;top:16px;right:16px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
+#pt .pt-pclose{position:absolute;top:14px;right:14px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
 #pt .pt-pclose:hover{background:var(--wash);color:var(--fg)}
 
 /* data */
 #pt .pt-syncbox{display:flex;flex-direction:column;gap:12px;flex:1}
 #pt .pt-form{display:flex;flex-direction:column;gap:8px}
 
-@media (max-width:1000px){#pt .pt-ov{grid-template-columns:1fr}#pt .pt-grid.pt-three{grid-template-columns:repeat(2,minmax(0,1fr))}#pt .pt-three>:last-child{grid-column:1/-1}}
-@media (max-width:920px){#pt .pt-actgrid,#pt .pt-pinfo{grid-template-columns:1fr}#pt .pt-dayside{padding:16px 0 0;border-left:0;border-top:1px solid var(--line)}#pt .pt-phead{padding-right:40px}#pt .pt-pactions{margin-right:0;flex-wrap:wrap}}
+@media (max-width:1000px){#pt .pt-mapcard{grid-template-columns:1fr}#pt .pt-detail{height:auto;max-height:none;border-left:0;border-top:1px solid var(--line)}#pt .pt-idle .pt-dempty{height:auto}#pt .pt-ov{grid-template-columns:1fr}#pt .pt-grid.pt-three{grid-template-columns:repeat(2,minmax(0,1fr))}#pt .pt-three>:last-child{grid-column:1/-1}}
+@media (max-width:920px){#pt .pt-actgrid{grid-template-columns:1fr}#pt .pt-dayside{padding:16px 0 0;border-left:0;border-top:1px solid var(--line)}}
 @media (max-width:560px){#pt .pt-vs{grid-template-columns:1fr}}
 @media (max-width:760px){#pt .pt-grid,#pt .pt-grid.pt-three,#pt .pt-bw{grid-template-columns:1fr}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}
   #pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
