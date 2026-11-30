@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.20.0
+// @version      1.21.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -16,14 +16,14 @@
 // @grant        GM_getResourceText
 // @grant        GM_openInTab
 // @grant        unsafeWindow
-// @require      https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js
-// @resource     chartjs https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js
-// @resource     maplibre https://cdn.jsdelivr.net/npm/maplibre-gl@5/dist/maplibre-gl.js
-// @resource     maplibrecss https://cdn.jsdelivr.net/npm/maplibre-gl@5/dist/maplibre-gl.css
-// @resource     borders https://cdn.jsdelivr.net/npm/world-atlas@2/countries-50m.json
-// @resource     isocodes https://cdn.jsdelivr.net/npm/i18n-iso-countries@7/codes.json
+// @require      https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js
+// @resource     chartjs https://cdn.jsdelivr.net/npm/chart.js@4.6.2/dist/chart.umd.min.js
+// @resource     maplibre https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.js
+// @resource     maplibrecss https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.css
+// @resource     borders https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-50m.json
+// @resource     isocodes https://cdn.jsdelivr.net/npm/i18n-iso-countries@7.14.0/codes.json
 // @connect      geoguessr.com
-// @connect      supabase.co
+// @connect      kjngjwlofptfhitlnmlk.supabase.co
 // ==/UserScript==
 
 // two halves:
@@ -196,19 +196,25 @@ function saveRows(incoming) {
   return newGames;
 }
 
-// every 20 new games, overwrite Downloads/pinsight/pinsight-autobackup.json
+// who a backup belongs to. restoring refuses a file from another geoguessr account (see 'restore'); format 1 is this layout
+const BACKUP_FORMAT = 1;
+const backupHeader = () => ({ app: 'pinsight', format: BACKUP_FORMAT, accountId: account?.id ?? null, nick: account?.nick ?? null });
+// every 20 new games, write Downloads/pinsight/pinsight-autobackup-1.json, then -2, then -3, then over -1 again,
+// so one bad import can't replace the only good copy
+const AUTOBACKUP_FILES = 3;
 function autoBackup(newGames) {
   const sinceBackup = getSaved('sincebk', 0) + newGames;
   if (sinceBackup < 20) return setSaved('sincebk', sinceBackup);
-  const url = URL.createObjectURL(new Blob([JSON.stringify(readTables())], { type: 'application/json' }));
-  GM_download({ url, name: 'pinsight/pinsight-autobackup.json', conflictAction: 'overwrite',
-    onload: () => { URL.revokeObjectURL(url); setSaved('sincebk', 0); },
+  const slot = getSaved('bkslot', 0) % AUTOBACKUP_FILES;
+  const url = URL.createObjectURL(new Blob([JSON.stringify({ ...backupHeader(), exportedAt: Date.now(), ...readTables() })], { type: 'application/json' }));
+  GM_download({ url, name: `pinsight/pinsight-autobackup-${slot + 1}.json`, conflictAction: 'overwrite',
+    onload: () => { URL.revokeObjectURL(url); setSaved('sincebk', 0); setSaved('bkslot', (slot + 1) % AUTOBACKUP_FILES); },
     onerror: () => { URL.revokeObjectURL(url); setSaved('sincebk', sinceBackup); toast("auto-backup failed. check tampermonkey's download settings."); } });
 }
 
 // ---------- cloud sync (optional) ----------
 // the supabase project's url + publishable key. the publishable key is public by design;
-// row-level security makes every account see only its own games.
+// row-level security makes every account see only its own games (and every read and delete here also names the owner, so it doesn't rest on that alone).
 const SUPABASE_URL = 'https://kjngjwlofptfhitlnmlk.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_VwstwmvqeXc0ZeTCH-8_6g__dWwF4YD';
 
@@ -276,7 +282,7 @@ function sync() {
     for (;;) {
       const cursor = getSaved('cursor', null), q = encodeURIComponent;
       const after = cursor ? `&or=(created_at.gt.${q(cursor[0])},and(created_at.eq.${q(cursor[0])},id.gt.${q(cursor[1])}))` : '';
-      const page = await supabase('GET', `/rest/v1/games?select=id,data,created_at&player=eq.${q(account.id)}${after}&order=created_at.asc,id.asc&limit=500`, null, session.access);
+      const page = await supabase('GET', `/rest/v1/games?select=id,data,created_at&owner=eq.${q(session.uid)}&player=eq.${q(account.id)}${after}&order=created_at.asc,id.asc&limit=500`, null, session.access);
       const rows = { R: [], E: [], U: [] }; // one storage write per page, not per game
       for (const game of page) for (const table of TABLES) if (Array.isArray(game.data?.[table])) rows[table].push(...game.data[table]);
       saveRows(rows);
@@ -290,7 +296,7 @@ let syncTimer;
 const syncSoon = (delayMs = 2000) => { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync().catch(() => {}), delayMs); };
 async function deleteCloudGames() {
   const session = await freshSession();
-  if (session) await supabase('DELETE', `/rest/v1/games?player=eq.${encodeURIComponent(account.id)}`, null, session.access);
+  if (session) await supabase('DELETE', `/rest/v1/games?owner=eq.${encodeURIComponent(session.uid)}&player=eq.${encodeURIComponent(account.id)}`, null, session.access);
   setSaved('cursor', null);
 }
 
@@ -330,15 +336,15 @@ function collectDuelIds(entry, ids) {
   };
   visit(payload);
 }
-let importing = false;
+let importing = false, stopImport = false; // stopImport: the 'stop' button was pressed; the import saves what it has and ends
 // walks the feed newest → oldest until it has maxDuels ranked duels or reaches `days` back.
 // quick: a catch-up after missed duels (played on another device, or while pinsight was off): it stops at the first
 // feed page with nothing new instead of walking back the whole range. onlyIds: skip the feed, fetch just these duels.
 // duels that fail to load (geoguessr errors, times out, or sends something unreadable) are kept in 'broken' for a retry.
-// resolves to { added, failed }: new duels, and how many failed in this run.
+// resolves to { added, failed, stopped }: new duels, how many failed in this run, and whether 'stop' ended it early.
 async function importRecent({ maxDuels = Infinity, onProgress = () => {}, quick = false, days = 90, onlyIds = null } = {}) {
   if (importing || !account) return null;
-  importing = true;
+  importing = true; stopImport = false;
   try {
     const cutoff = Date.now() - days * 864e5; // the feed only goes back a year anyway
     const logged = new Set(getSaved('E', []).map(row => row[RATING.gameId])), checked = getSaved('done', {}), seen = new Set();
@@ -351,7 +357,7 @@ async function importRecent({ maxDuels = Infinity, onProgress = () => {}, quick 
       const rows = { R: [], E: [], U: [] }, finished = [];
       let next = 0;
       const worker = async () => { // geoguessrGet paces every request to ≤ 1 per second
-        while (next < ids.length && found < maxDuels) {
+        while (next < ids.length && found < maxDuels && !stopImport) {
           const id = ids[next++];
           try {
             const duel = await geoguessrGet(duelApiUrl(id));
@@ -375,7 +381,7 @@ async function importRecent({ maxDuels = Infinity, onProgress = () => {}, quick 
       if (getSession()) new Set(rows.R.map(row => row[ROUND.gameId])).forEach(queueUpload);
     };
     if (onlyIds) await fetchDuels(onlyIds.filter(id => !logged.has(id)));
-    for (let page = 0; !onlyIds && page < (quick ? 10 : 1000) && !pastCutoff && found < maxDuels; page++) {
+    for (let page = 0; !onlyIds && page < (quick ? 10 : 1000) && !pastCutoff && found < maxDuels && !stopImport; page++) {
       const feed = await geoguessrGet(`https://www.geoguessr.com/api/v4/feed/private${pageToken ? `?paginationToken=${encodeURIComponent(pageToken)}` : ''}`);
       const ids = new Set();
       for (const entry of feed.entries || []) {
@@ -396,11 +402,11 @@ async function importRecent({ maxDuels = Infinity, onProgress = () => {}, quick 
       if (!feed.entries?.length || !feed.paginationToken || feed.paginationToken === pageToken) break;
       pageToken = feed.paginationToken;
     }
-    if (!onlyIds) await fetchDuels([...missingRating].filter(id => !seen.has(id))); // half-saved duels older than the feed reaches
-    if (!quick && !onlyIds) setSaved('imported500', Date.now());
+    if (!onlyIds && !stopImport) await fetchDuels([...missingRating].filter(id => !seen.has(id))); // half-saved duels older than the feed reaches
+    if (!quick && !onlyIds) setSaved('imported500', Date.now()); // also after 'stop': it was the person's call, don't restart the first run by itself
     if (added && getSession()) syncSoon(0);
-    return { added, failed };
-  } finally { importing = false; }
+    return { added, failed, stopped: stopImport };
+  } finally { importing = false; stopImport = false; }
 }
 // first run: imports the last 100 ranked duels. after that: at most once an hour, silently; says something only when it found duels
 async function catchUp() {
@@ -417,7 +423,8 @@ function showImportProgress() { // one notice that updates in place
   const { title, found, max, page, checked } = importProgress;
   const percent = !max ? 0 : max === Infinity ? Math.min(95, Math.round(100 * found / (found + 200))) : Math.round(100 * found / max); // 'everything' has no known end
   const text = !max ? 'finding your duels…' : max === Infinity ? `${found} found` : `${found} of up to ${max}`;
-  showNote(title, text + (page ? ` · activity page ${page}` : '') + (checked ? ` · ${checked.toLocaleString()} duels checked` : ''), { id: 'imp', ms: 0, bar: percent });
+  showNote(`<span>${title}</span><button type="button" class="x" data-stop>${stopImport ? 'stopping…' : 'stop'}</button>`,
+    text + (page ? ` · activity page ${page}` : '') + (checked ? ` · ${checked.toLocaleString()} duels checked` : ''), { id: 'imp', ms: 0, bar: percent });
 }
 const IMPORT_BUTTONS = '#pt-import,#pt-importall,#pt-retrybroken';
 const setImportButtonsDisabled = disabled => {
@@ -445,7 +452,7 @@ function runWithProgress(button, title, task, summarize) {
     if (button) button.textContent = `${found}…`;
   };
   task(onProgress)
-    .then(result => { if (result) toast(summarize(result)); dashboardStale = true; refreshDashboard(); }, error => toast(`import stopped: ${error.message}`))
+    .then(result => { if (result) toast(!result.stopped ? summarize(result) : result.added ? `stopped · ${summarize(result)}` : 'stopped'); dashboardStale = true; refreshDashboard(); }, error => toast(`import stopped: ${error.message}`))
     .finally(() => {
       importProgress = null; showImportProgress();
       setImportButtonsDisabled(false);
@@ -529,12 +536,18 @@ const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-i
 #pt-notes .t{margin-top:10px;height:2px;border-radius:1px;background:rgb(255 255 255/.1);overflow:hidden}#pt-notes .t i{display:block;height:100%;background:#b49bff}
 #pt-notes .r{display:flex;justify-content:space-between;gap:12px}#pt-notes .dim{color:#8e909a;font-weight:400}
 #pt-notes .k{display:inline-block;min-width:20px;padding:0 6px;margin:0 2px;border-radius:5px;background:rgb(255 255 255/.1);border:1px solid rgb(255 255 255/.16);font-family:ui-monospace,monospace;text-align:center}
+#pt-notes .x{pointer-events:auto;padding:0 8px;border-radius:6px;border:1px solid rgb(255 255 255/.16);background:rgb(255 255 255/.06);color:inherit;font:inherit;font-size:12px;cursor:pointer}
+#pt-notes .x:hover{background:rgb(255 255 255/.12)}#pt-notes .x:disabled{opacity:.5;cursor:default}
 #pt-notes .pos{color:#5fe8b0}#pt-notes .neg{color:#ff8ab4}#pt-notes.cb .pos{color:#3fa9ff}#pt-notes.cb .neg{color:#ff9330}#pt-notes .tab{font-variant-numeric:tabular-nums}`;
 function showNote(head, meta = '', options = {}) { // head and meta are html: escape anything that isn't ours
   let stack = document.getElementById('pt-notes');
   if (!stack) {
     document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-notes-css', textContent: NOTE_CSS }));
     document.documentElement.append(stack = Object.assign(document.createElement('div'), { id: 'pt-notes' }));
+    stack.addEventListener('click', event => { // the stop button of the import notice (the notice is redrawn on every update, so listen on the stack)
+      if (!event.target.closest('[data-stop]') || !importing) return;
+      stopImport = true; showImportProgress();
+    });
   }
   stack.classList.toggle('cb', colorblind());
   let card = options.id && stack.querySelector(`[data-id="${options.id}"]`);
@@ -556,16 +569,24 @@ function destroyDashboard() { // tells the page-side app to free its charts and 
   dashboard()?.dispatchEvent(new CustomEvent('pt-close'));
   dashboard()?.remove();
 }
+// while it's open, the page behind is out of the tab order and hidden from screen readers
+const setPageInert = inert => { for (const child of document.body.children) if (child !== dashboard()) child.toggleAttribute('inert', inert); };
+let returnFocus = null; // what had focus before it opened
 function closeDashboard() {
   setSyncOpen(false); // drops the sign-in form (see renderSyncPanel)
   const root = dashboard();
   if (root?.contains(document.activeElement)) document.activeElement.blur(); // a hidden button must not keep the keyboard
   root?.classList.add('pt-away');
+  setPageInert(false);
+  if (returnFocus?.isConnected) returnFocus.focus({ preventScroll: true });
+  returnFocus = null;
 }
 function openDashboard() {
   if (!account) return loadAccount(problem => account ? openDashboard() : toast(problem || 'sign in to geoguessr first.'));
+  if (!dashboardOpen()) returnFocus = document.activeElement;
   if (dashboardStale || !dashboard()) buildDashboard();
   dashboard().classList.remove('pt-away');
+  setPageInert(true);
   dashboard().querySelector('.pt-scroller').focus({ preventScroll: true }); // so the keyboard (space, page down, arrows) scrolls the dashboard, not the page under it
   GM_setValue('opened', true); // no more hotkey hints
   if (getSession()) sync().catch(() => {}).finally(renderSyncPanel); // started first, so the chip already says 'syncing…'
@@ -581,8 +602,9 @@ function buildDashboard(hidden = false) {
   dashboardStale = false;
   const root = document.createElement('div');
   root.id = 'pt';
+  root.setAttribute('role', 'dialog'); root.setAttribute('aria-modal', 'true'); root.setAttribute('aria-label', 'pinsight');
   root.className = (hidden ? 'pt-away pt-loading' : 'pt-loading') + (colorblind() ? ' pt-cb' : '');
-  const data = { ...readTables(), bookmarks: getSaved('marks', []), prefs: getSaved('prefs', {}), hotkey: hotkey(), loggingOn: loggingOn(), colorblind: colorblind(), nick: account.nick };
+  const data = { ...readTables(), bookmarks: getSaved('marks', []), prefs: getSaved('prefs', {}), hotkey: hotkey(), loggingOn: loggingOn(), colorblind: colorblind(), nick: account.nick, backup: backupHeader() };
   root.innerHTML = `<style>${CSS}</style>${HTML}
     <script type="application/json" id="pt-data">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`;
   root.querySelector('#pt-nick').textContent = account.nick || '';
@@ -599,6 +621,7 @@ function buildDashboard(hidden = false) {
   else requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) startDashboardApp(root); })); // paint the loading state before the heavy part
   if (!hidden) root.querySelector('.pt-scroller').focus({ preventScroll: true });
 }
+let dashboardToken = null; // proves a message comes from the dashboard this script injected, not from another script on the page
 function startDashboardApp(root) {
   // chart.js + maplibre go into the page once, straight from tampermonkey's cache (the app falls back to the cdn)
   for (const [id, tag, resource] of [['pt-lib-chart', 'script', 'chartjs'], ['pt-lib-map', 'script', 'maplibre'], ['pt-lib-mapcss', 'style', 'maplibrecss']]) {
@@ -606,9 +629,11 @@ function startDashboardApp(root) {
     const text = (() => { try { return GM_getResourceText(resource); } catch { return null; } })();
     if (text) document.head.append(Object.assign(document.createElement(tag), { id, textContent: text }));
   }
+  dashboardToken = crypto.randomUUID();
   const script = document.createElement('script'); // page context: maps and charts need the real window
-  script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}); } catch (error) { (${showLoadError})(error); }`;
-  root.append(script);
+  script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}, ${JSON.stringify(dashboardToken)}); } catch (error) { (${showLoadError})(error); }`;
+  root.append(script); // runs as it is added,
+  script.remove(); // so the token is left only in the app's closure, not in the page's markup
 }
 // the dashboard broke while loading: say so (and that the data is safe) instead of spinning forever.
 // runs in the page, like the dashboard app
@@ -709,7 +734,7 @@ function renderSyncPanel(message = '', isError = false) {
 
 // ---------- messages from the dashboard app ----------
 window.addEventListener('message', event => {
-  if (event.origin !== location.origin || !event.data?.pt) return;
+  if (event.origin !== location.origin || !event.data?.pt || !dashboardToken || event.data.token !== dashboardToken) return;
   const message = JSON.parse(JSON.stringify(event.data)); // unwraps firefox's xray wrapper before storing
   switch (message.pt) {
     case 'toggleLogging': GM_setValue('on', !loggingOn()); break;
@@ -717,6 +742,11 @@ window.addEventListener('message', event => {
     case 'close': closeDashboard(); break;
     case 'hotkey': if (typeof message.key === 'string' && message.key.length === 1) GM_setValue('hotkey', message.key); break;
     case 'restore': {
+      // files from before the header existed have neither field, and load as before
+      if (message.format > BACKUP_FORMAT) { toast('that backup is from a newer pinsight. update the script first.'); break; }
+      if (message.accountId != null && String(message.accountId) !== String(account.id)) {
+        toast(`that backup is from another geoguessr account${message.nick ? ` (${String(message.nick).slice(0, 40)})` : ''}. it wasn't loaded.`); break;
+      }
       const gameIds = [...new Set((Array.isArray(message.R) ? message.R : []).map(row => row?.[ROUND.gameId]).filter(id => typeof id === 'string'))];
       const added = saveRows(message);
       if (Array.isArray(message.bookmarks)) setSaved('marks', [...new Set([...getSaved('marks', []), ...message.bookmarks.filter(key => typeof key === 'string')])]);
@@ -741,7 +771,7 @@ window.addEventListener('message', event => {
       // the sync cursor stays, so the cloud copy isn't pulled straight back ('lastbk' is from older versions)
       for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged', 'marks', 'broken']) deleteSaved(name);
       setSaved('imported500', Date.now()); // don't refill it straight away; import is a button away
-      dashboardStale = true; refreshDashboard(); toast('deleted everything in this browser.');
+      dashboardStale = true; refreshDashboard(); toast(getSession() ? 'deleted everything in this browser. your cloud copy is untouched.' : 'deleted everything in this browser.');
       break;
   }
 });
@@ -804,11 +834,11 @@ setInterval(() => {
 // ---------- the dashboard app (runs in the page) ----------
 // gets the stored tables as json (#pt-data) and the column names. it never writes storage itself: everything that
 // should stick is sent to the userscript with postMessage.
-function dashboardApp(COLUMNS, showLoadError) {
+function dashboardApp(COLUMNS, showLoadError, messageToken) {
   const data = JSON.parse(document.getElementById('pt-data').textContent);
   const root = document.getElementById('pt'), scroller = root.querySelector('.pt-scroller');
   const el = id => document.getElementById('pt-' + id);
-  const send = message => window.postMessage(message, location.origin);
+  const send = message => window.postMessage({ ...message, token: messageToken }, location.origin);
 
   // ---------- data: rows → objects, once ----------
   const toObject = (names, row) => { const object = {}; for (let i = 0; i < names.length; i++) object[names[i]] = row[i]; return object; };
@@ -1785,7 +1815,7 @@ function dashboardApp(COLUMNS, showLoadError) {
 
   el('export').onclick = () => download(`pinsight-${mode}-${practiceSource}-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · ${practiceSource === 'bookmarked' ? 'bookmarked' : 'worst'} · ${mode}`,
     customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
-  el('backup').onclick = () => { download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] }); send({ pt: 'backedUp' }); };
+  el('backup').onclick = () => { download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] }); send({ pt: 'backedUp' }); };
   el('backup').disabled = !rounds.length;
   // csv: every round, or every duel, for spreadsheets (the json download is the one that loads back in)
   const csvCell = value => value == null ? '' : /[",\n]/.test(String(value)) ? `"${String(value).replace(/"/g, '""')}"` : String(value);
@@ -1841,7 +1871,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     let backup = null;
     try { backup = JSON.parse(await file.text()); } catch {}
     if (!Array.isArray(backup?.R)) return send({ pt: 'toast', text: "that doesn't look like a pinsight backup. load the .json from your data → json." });
-    send({ pt: 'restore', R: backup.R, E: backup.E, U: backup.U, bookmarks: backup.bookmarks }); // the userscript says how many it added
+    send({ pt: 'restore', format: backup.format, accountId: backup.accountId, nick: backup.nick, R: backup.R, E: backup.E, U: backup.U, bookmarks: backup.bookmarks }); // the userscript checks whose it is, and says how many it added
   };
   el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${count(rounds.length, 'round')}`;
   function download(name, object) { downloadText(name, JSON.stringify(object), 'application/json'); }
@@ -1857,15 +1887,15 @@ function dashboardApp(COLUMNS, showLoadError) {
   // chart.js + maplibre normally arrive pre-injected from tampermonkey's cache; the cdn is only a fallback
   if (!document.getElementById('pt-font')) {
     const font = document.createElement('link'); font.id = 'pt-font'; font.rel = 'stylesheet';
-    font.href = 'https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5/index.css'; document.head.append(font);
+    font.href = 'https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5.3.0/index.css'; document.head.append(font);
   }
-  const CDN = 'https://cdn.jsdelivr.net/npm/';
-  const chartJs = window.Chart ? Promise.resolve() : loadScript(CDN + 'chart.js@4/dist/chart.umd.min.js');
+  const CDN = 'https://cdn.jsdelivr.net/npm/'; // versions pinned, and kept in step with the @require / @resource lines in the header
+  const chartJs = window.Chart ? Promise.resolve() : loadScript(CDN + 'chart.js@4.6.2/dist/chart.umd.min.js');
   if (!document.getElementById('pt-mapcss') && !document.getElementById('pt-lib-mapcss')) {
     const css = document.createElement('link'); css.id = 'pt-mapcss'; css.rel = 'stylesheet';
-    css.href = CDN + 'maplibre-gl@5/dist/maplibre-gl.css'; document.head.append(css);
+    css.href = CDN + 'maplibre-gl@5.24.1/dist/maplibre-gl.css'; document.head.append(css);
   }
-  const maplibreJs = window.maplibregl ? Promise.resolve() : loadScript(CDN + 'maplibre-gl@5/dist/maplibre-gl.js');
+  const maplibreJs = window.maplibregl ? Promise.resolve() : loadScript(CDN + 'maplibre-gl@5.24.1/dist/maplibre-gl.js');
   const applyTheme = () => {
     Chart.defaults.color = token('muted');
     Chart.defaults.borderColor = 'transparent';
@@ -1954,7 +1984,7 @@ const HTML = `
       <button class="pt-chip pt-ccchip" id="pt-gchip" hidden title="clear duel"></button>
     </div>
     <div class="pt-row">
-      <span class="pt-meta tabular" id="pt-stat">loading…</span>
+      <span class="pt-meta tabular" id="pt-stat" role="status">loading…</span>
       <div class="pt-seg"><button data-range="today" title="since 00:00 utc">today</button><button data-range="week" title="since monday 00:00 utc">week</button><button data-range="season" title="since the 1st of the month, utc. geoguessr's ranked seasons are monthly">season</button><button data-range="90">90d</button><button data-range="all">all</button></div>
     </div>
   </div>
