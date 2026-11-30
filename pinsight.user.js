@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.21.1
+// @version      1.21.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -607,6 +607,8 @@ function buildDashboard(hidden = false) {
   else requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) startDashboardApp(root); })); // paint the loading state before the heavy part
   if (!hidden) root.querySelector('.pt-scroller').focus({ preventScroll: true });
 }
+// the 5k star (score rows, legend); an svg, so it stays crisp at any size and takes its size from the text around it
+const STAR = '<svg class="pt-star" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.2l2.9 6.2 6.8.8-5 4.7 1.3 6.7-6-3.3-6 3.3 1.3-6.7-5-4.7 6.8-.8z"/></svg>';
 function startDashboardApp(root) {
   // chart.js + maplibre go into the page once, straight from tampermonkey's cache (the app falls back to the cdn)
   for (const [id, tag, resource] of [['pt-lib-chart', 'script', 'chartjs'], ['pt-lib-map', 'script', 'maplibre'], ['pt-lib-mapcss', 'style', 'maplibrecss']]) {
@@ -615,7 +617,7 @@ function startDashboardApp(root) {
     if (text) document.head.append(Object.assign(document.createElement(tag), { id, textContent: text }));
   }
   const script = document.createElement('script'); // page context: maps and charts need the real window
-  script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}); } catch (error) { (${showLoadError})(error); }`;
+  script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}, ${JSON.stringify(STAR)}); } catch (error) { (${showLoadError})(error); }`;
   root.append(script);
 }
 // the dashboard broke while loading: say so (and that the data is safe) instead of spinning forever.
@@ -816,7 +818,7 @@ setInterval(() => {
 // ---------- the dashboard app (runs in the page) ----------
 // gets the stored tables as json (#pt-data) and the column names. it never writes storage itself: everything that
 // should stick is sent to the userscript with postMessage.
-function dashboardApp(COLUMNS, showLoadError) {
+function dashboardApp(COLUMNS, showLoadError, STAR) {
   const data = JSON.parse(document.getElementById('pt-data').textContent);
   const root = document.getElementById('pt'), scroller = root.querySelector('.pt-scroller');
   const el = id => document.getElementById('pt-' + id);
@@ -1012,7 +1014,7 @@ function dashboardApp(COLUMNS, showLoadError) {
       // guess lines and pins, in each player's color (c)
       { id: 'lines', type: 'line', source: 'lines', layout: { 'line-cap': 'round' }, paint: { 'line-color': ['get', 'c'], 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
       { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': token('surface'), 'circle-stroke-width': 1.5 } },
-      { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': token('accent'), 'circle-stroke-width': 2 } },
+      { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': ['get', 'k'], 'circle-stroke-width': 2 } },
       // dots; a picked duel's dots (n = round number) are big enough to hold their number. a 5k (g) is a gold star (the 'stars'
       // layer) over an invisible dot of its own, so it stays clickable like the rest
       { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['get', 'g'] }, paint: {
@@ -1554,7 +1556,7 @@ function dashboardApp(COLUMNS, showLoadError) {
       <div class="pt-sidehead">${playerDot(who)}${who === 'me' ? 'you' : 'them'}<span class="pt-chips">${first ? '<span class="pt-minichip" title="guessed first, which starts the countdown">first</span>' : ''}${won ? '<span class="pt-minichip pt-wonchip">won</span>' : ''}</span></div>
       <div class="pt-md tabular">${score}</div>${[km, hp(who === 'me' ? 'myHp' : 'theirHp')].filter(Boolean).map(line => `<div class="pt-meta tabular pt-sideline">${line}</div>`).join('')}</div>`;
     const gap = duelRound ? duelRound.myScore - duelRound.theirScore : 0;
-    let body = side('me', `${round.score >= 5000 ? '<i class="pt-star" title="5k">★</i>' : ''}${formatInt(round.score)}`, `${formatInt(round.km)} km off · ${round.seconds}s`, duelRound?.first === 1, gap > 0);
+    let body = side('me', `${round.score >= 5000 ? STAR : ''}${formatInt(round.score)}`, `${formatInt(round.km)} km off · ${round.seconds}s`, duelRound?.first === 1, gap > 0);
     if (duelRound) {
       const theirKm = duelRound.theirLat != null ? `${formatInt(kmBetween(round.lat, round.lng, duelRound.theirLat, duelRound.theirLng))} km off` : 'no guess';
       body += side('them', formatInt(duelRound.theirScore), theirKm, duelRound.first === 0, gap < 0)
@@ -1611,7 +1613,7 @@ function dashboardApp(COLUMNS, showLoadError) {
   // player's color, drawn under the dots so every dot stays clickable
   function drawSelection() {
     const round = selectedRound, shown = selectedGame ? roundsOf[selectedGame] || [] : round ? [round] : [];
-    put('ring', round ? [point([round.lng, round.lat], { c: dotColor(round), r: selectedGame ? 10.5 : 6.5 })] : []);
+    put('ring', round ? [point([round.lng, round.lat], { c: round.score >= 5000 ? 'transparent' : dotColor(round), r: round.score >= 5000 ? (selectedGame ? 13 : 7.5) : selectedGame ? 10.5 : 6.5, k: round.score >= 5000 ? token('fg') : token('accent') })] : []);
     const lines = [], pins = [];
     for (const r of shown) {
       const focus = !selectedGame || !round || r === round;
@@ -1629,7 +1631,7 @@ function dashboardApp(COLUMNS, showLoadError) {
     el('legend').title = picked ? '' : 'how far off you were';
     el('legend').innerHTML = picked
       ? `<span class="pt-meta">${playerDot('me')}your guess</span><span class="pt-meta">${playerDot('them')}their guess</span><span class="pt-meta"><i class="pt-pin pt-pin-loc"></i>location</span>`
-      : '<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold"><i>★</i>5k</span>';
+      : `<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span>`;
   }
   // the duel row's entry for a round (scores, hp, multiplier, their guess)
   const duelRoundOf = round => round.number ? duelOf[round.gameId]?.rounds[round.number - 1] : null;
@@ -2022,7 +2024,7 @@ const HTML = `
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
         <div class="pt-float pt-tl pt-row">
-          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold"><i>★</i>5k</span></div>
+          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span></div>
         </div>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail">
@@ -2298,7 +2300,7 @@ const CSS = `
 #pt .pt-calgrid .pt-today{box-shadow:inset 0 0 0 1px var(--subtle)}
 #pt .pt-calgrid .pt-on{background:var(--accent);color:var(--accent-fg);opacity:1}
 #pt .pt-dclear{width:24px;height:24px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:11px;cursor:pointer}#pt .pt-dclear:hover{background:var(--wash);color:var(--fg)}
-#pt .pt-gold{display:inline-flex;align-items:center;gap:4px;padding-left:6px;border-left:1px solid var(--line)}#pt .pt-gold i{font-style:normal;font-size:13px;line-height:1;color:var(--p-gold);text-shadow:0 0 1px #fff,0 0 1px #fff}
+#pt .pt-gold{display:inline-flex;align-items:center;gap:4px;padding-left:6px;border-left:1px solid var(--line)}#pt .pt-gold .pt-star{width:13px;height:13px;margin:0}
 #pt .pt-kbd{display:inline-block;min-width:18px;padding:0 5px;border-radius:4px;background:var(--wash-2);border:1px solid var(--line);font:500 11px/16px ui-monospace,monospace;color:var(--muted);text-align:center}
 #pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cell .pt-clip{max-width:200px}
@@ -2425,7 +2427,7 @@ const CSS = `
 #pt .pt-rtable tr[data-round]{cursor:pointer}
 #pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
-#pt .pt-star{font-style:normal;font-size:15px;line-height:1;color:var(--p-gold);text-shadow:0 0 1px #fff,0 0 1px #fff}
+#pt .pt-star{width:.8em;height:.8em;margin-right:.3em;vertical-align:-.04em;fill:var(--p-gold);stroke:var(--p-gold);stroke-width:1.6;stroke-linejoin:round}
 #pt .pt-pclose{position:absolute;top:14px;right:14px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
 #pt .pt-pclose:hover{background:var(--wash);color:var(--fg)}
 
