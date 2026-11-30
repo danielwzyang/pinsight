@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.21.2
+// @version      1.21.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1014,7 +1014,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
       // guess lines and pins, in each player's color (c)
       { id: 'lines', type: 'line', source: 'lines', layout: { 'line-cap': 'round' }, paint: { 'line-color': ['get', 'c'], 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
       { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': token('surface'), 'circle-stroke-width': 1.5 } },
-      { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': ['get', 'k'], 'circle-stroke-width': 2 } },
+      { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } },
       // dots; a picked duel's dots (n = round number) are big enough to hold their number. a 5k (g) is a gold star (the 'stars'
       // layer) over an invisible dot of its own, so it stays clickable like the rest
       { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['get', 'g'] }, paint: {
@@ -1613,7 +1613,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   // player's color, drawn under the dots so every dot stays clickable
   function drawSelection() {
     const round = selectedRound, shown = selectedGame ? roundsOf[selectedGame] || [] : round ? [round] : [];
-    put('ring', round ? [point([round.lng, round.lat], { c: round.score >= 5000 ? 'transparent' : dotColor(round), r: round.score >= 5000 ? (selectedGame ? 13 : 7.5) : selectedGame ? 10.5 : 6.5, k: round.score >= 5000 ? token('fg') : token('accent') })] : []);
+    put('ring', round ? [point([round.lng, round.lat], { c: round.score >= 5000 ? 'transparent' : dotColor(round), r: round.score >= 5000 ? (selectedGame ? 13 : 7.5) : selectedGame ? 10.5 : 6.5 })] : []);
     const lines = [], pins = [];
     for (const r of shown) {
       const focus = !selectedGame || !round || r === round;
