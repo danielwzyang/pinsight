@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.21.0
+// @version      1.21.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -12,7 +12,6 @@
 // @grant        GM_deleteValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_addValueChangeListener
-// @grant        GM_download
 // @grant        GM_getResourceText
 // @grant        GM_openInTab
 // @grant        unsafeWindow
@@ -199,18 +198,6 @@ function saveRows(incoming) {
 // who a backup belongs to. restoring refuses a file from another geoguessr account (see 'restore'); format 1 is this layout
 const BACKUP_FORMAT = 1;
 const backupHeader = () => ({ app: 'pinsight', format: BACKUP_FORMAT, accountId: account?.id ?? null, nick: account?.nick ?? null });
-// every 20 new games, write Downloads/pinsight/pinsight-autobackup-1.json, then -2, then -3, then over -1 again,
-// so one bad import can't replace the only good copy
-const AUTOBACKUP_FILES = 3;
-function autoBackup(newGames) {
-  const sinceBackup = getSaved('sincebk', 0) + newGames;
-  if (sinceBackup < 20) return setSaved('sincebk', sinceBackup);
-  const slot = getSaved('bkslot', 0) % AUTOBACKUP_FILES;
-  const url = URL.createObjectURL(new Blob([JSON.stringify({ ...backupHeader(), exportedAt: Date.now(), ...readTables() })], { type: 'application/json' }));
-  GM_download({ url, name: `pinsight/pinsight-autobackup-${slot + 1}.json`, conflictAction: 'overwrite',
-    onload: () => { URL.revokeObjectURL(url); setSaved('sincebk', 0); setSaved('bkslot', (slot + 1) % AUTOBACKUP_FILES); },
-    onerror: () => { URL.revokeObjectURL(url); setSaved('sincebk', sinceBackup); toast("auto-backup failed. check tampermonkey's download settings."); } });
-}
 
 // ---------- cloud sync (optional) ----------
 // the supabase project's url + publishable key. the publishable key is public by design;
@@ -506,7 +493,6 @@ function checkPendingDuels() {
       markChecked(id);
       const added = game && saveRows(game);
       if (!added) return; // not ranked solo, or another tab got it first
-      autoBackup(added);
       if (getSession()) { queueUpload(game.id); syncSoon(); }
       showDuelResult(game);
     }).catch(() => {}).finally(() => inFlight.delete(id));
@@ -621,7 +607,6 @@ function buildDashboard(hidden = false) {
   else requestAnimationFrame(() => setTimeout(() => { if (root.isConnected) startDashboardApp(root); })); // paint the loading state before the heavy part
   if (!hidden) root.querySelector('.pt-scroller').focus({ preventScroll: true });
 }
-let dashboardToken = null; // proves a message comes from the dashboard this script injected, not from another script on the page
 function startDashboardApp(root) {
   // chart.js + maplibre go into the page once, straight from tampermonkey's cache (the app falls back to the cdn)
   for (const [id, tag, resource] of [['pt-lib-chart', 'script', 'chartjs'], ['pt-lib-map', 'script', 'maplibre'], ['pt-lib-mapcss', 'style', 'maplibrecss']]) {
@@ -629,11 +614,9 @@ function startDashboardApp(root) {
     const text = (() => { try { return GM_getResourceText(resource); } catch { return null; } })();
     if (text) document.head.append(Object.assign(document.createElement(tag), { id, textContent: text }));
   }
-  dashboardToken = crypto.randomUUID();
   const script = document.createElement('script'); // page context: maps and charts need the real window
-  script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}, ${JSON.stringify(dashboardToken)}); } catch (error) { (${showLoadError})(error); }`;
-  root.append(script); // runs as it is added,
-  script.remove(); // so the token is left only in the app's closure, not in the page's markup
+  script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}); } catch (error) { (${showLoadError})(error); }`;
+  root.append(script);
 }
 // the dashboard broke while loading: say so (and that the data is safe) instead of spinning forever.
 // runs in the page, like the dashboard app
@@ -734,7 +717,7 @@ function renderSyncPanel(message = '', isError = false) {
 
 // ---------- messages from the dashboard app ----------
 window.addEventListener('message', event => {
-  if (event.origin !== location.origin || !event.data?.pt || !dashboardToken || event.data.token !== dashboardToken) return;
+  if (event.origin !== location.origin || !event.data?.pt) return;
   const message = JSON.parse(JSON.stringify(event.data)); // unwraps firefox's xray wrapper before storing
   switch (message.pt) {
     case 'toggleLogging': GM_setValue('on', !loggingOn()); break;
@@ -756,7 +739,6 @@ window.addEventListener('message', event => {
       break;
     }
     case 'toast': if (typeof message.text === 'string') toast(message.text.slice(0, 200)); break;
-    case 'backedUp': setSaved('sincebk', 0); break;
     case 'prefs': // filters and views; the app checks every value when it reads them back
       if (message.prefs && typeof message.prefs === 'object' && !Array.isArray(message.prefs) && JSON.stringify(message.prefs).length < 2000) setSaved('prefs', message.prefs);
       break;
@@ -769,7 +751,7 @@ window.addEventListener('message', event => {
     case 'retrySkipped': setSaved('done', {}); toast('done. the next import will look at them again.'); break;
     case 'deleteLocal':
       // the sync cursor stays, so the cloud copy isn't pulled straight back ('lastbk' is from older versions)
-      for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'sincebk', 'tagged', 'marks', 'broken']) deleteSaved(name);
+      for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'tagged', 'marks', 'broken']) deleteSaved(name);
       setSaved('imported500', Date.now()); // don't refill it straight away; import is a button away
       dashboardStale = true; refreshDashboard(); toast(getSession() ? 'deleted everything in this browser. your cloud copy is untouched.' : 'deleted everything in this browser.');
       break;
@@ -834,11 +816,11 @@ setInterval(() => {
 // ---------- the dashboard app (runs in the page) ----------
 // gets the stored tables as json (#pt-data) and the column names. it never writes storage itself: everything that
 // should stick is sent to the userscript with postMessage.
-function dashboardApp(COLUMNS, showLoadError, messageToken) {
+function dashboardApp(COLUMNS, showLoadError) {
   const data = JSON.parse(document.getElementById('pt-data').textContent);
   const root = document.getElementById('pt'), scroller = root.querySelector('.pt-scroller');
   const el = id => document.getElementById('pt-' + id);
-  const send = message => window.postMessage({ ...message, token: messageToken }, location.origin);
+  const send = message => window.postMessage(message, location.origin);
 
   // ---------- data: rows → objects, once ----------
   const toObject = (names, row) => { const object = {}; for (let i = 0; i < names.length; i++) object[names[i]] = row[i]; return object; };
@@ -1815,7 +1797,7 @@ function dashboardApp(COLUMNS, showLoadError, messageToken) {
 
   el('export').onclick = () => download(`pinsight-${mode}-${practiceSource}-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · ${practiceSource === 'bookmarked' ? 'bookmarked' : 'worst'} · ${mode}`,
     customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
-  el('backup').onclick = () => { download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] }); send({ pt: 'backedUp' }); };
+  el('backup').onclick = () => download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] });
   el('backup').disabled = !rounds.length;
   // csv: every round, or every duel, for spreadsheets (the json download is the one that loads back in)
   const csvCell = value => value == null ? '' : /[",\n]/.test(String(value)) ? `"${String(value).replace(/"/g, '""')}"` : String(value);
