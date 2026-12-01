@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.6
+// @version      1.30.7
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -516,7 +516,7 @@ function showDuelResult(game) {
 // styled like the dashboard. pointer-events:none, so a notice never takes a click from the game.
 const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;
   pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
-#pt-notes .n{width:fit-content;min-width:200px;max-width:320px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);box-shadow:0 8px 24px -12px rgb(0 0 0/.6)}
+#pt-notes .n{width:fit-content;min-width:200px;max-width:320px;padding:12px 14px;border-radius:12px;background:#1d1d26;border:1px solid rgb(180 155 255/.4);border-left:3px solid #b49bff;box-shadow:0 0 0 1px rgb(0 0 0/.5),0 14px 34px -8px rgb(0 0 0/.9)}
 #pt-notes .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}
 #pt-notes .m{margin-top:2px;font-size:12px;color:#8e909a}
 #pt-notes .t{margin-top:10px;height:2px;border-radius:1px;background:rgb(255 255 255/.1);overflow:hidden}#pt-notes .t i{display:block;height:100%;background:#b49bff}
@@ -920,10 +920,9 @@ loadAccount(problem => {
 // guess a round, a card shows where you guessed on that same spot in your duels, as dots around the real location, with how long
 // it took and how the duel went. nothing shows before you guess, so it never gives the spot away.
 // nothing about practice is stored or sent anywhere: the card is built from your saved duels (already in this browser) and from
-// the game responses geoguessr sends the page anyway, which are read as they pass by (no extra requests).
+// your own game, read from geoguessr the way the page reads it.
 const PRACTICE_NAME = /^(?:moving|nm|nmpz|all modes) (?:worst|bookmarked|under \d+) \d+ \([\d\/.-]+ - [\d\/.-]+\)$/i; // e.g. NMPZ Worst 50 (11/01/26 - 11/30/26)
 let practiceShown = '';
-const gamesSeen = new Set(); // game tokens whose response went by
 const kmApart = (lat1, lng1, lat2, lng2) => {
   const rad = Math.PI / 180, a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lng2 - lng1) * rad / 2) ** 2;
   return 12742 * Math.asin(Math.sqrt(a));
@@ -936,8 +935,8 @@ const bearingTo = (lat1, lng1, lat2, lng2) => { // degrees clockwise from north,
 const COMPASS = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
 const formatKm = km => `${Math.round(km).toLocaleString()} km`;
 const ago = t => { const days = Math.floor((Date.now() / 1e3 - t) / 86400); return days < 1 ? 'today' : days === 1 ? 'yesterday' : days < 60 ? `${days}d ago` : `${Math.round(days / 30)}mo ago`; };
-const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:260px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);
-  box-shadow:0 8px 24px -12px rgb(0 0 0/.6);pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
+const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:260px;padding:12px 14px;border-radius:12px;background:#1d1d26;border:1px solid rgb(180 155 255/.4);border-left:3px solid #b49bff;
+  box-shadow:0 0 0 1px rgb(0 0 0/.5),0 14px 34px -8px rgb(0 0 0/.9);pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
 #pt-seen .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}#pt-seen .dim{color:#8e909a;font-weight:400}
 #pt-seen .r{margin-top:4px;display:flex;justify-content:space-between;gap:12px;font-size:12px}
 #pt-seen .tab{font-variant-numeric:tabular-nums;text-align:right}#pt-seen .pos{color:#5fe8b0}#pt-seen .neg{color:#ff8ab4}
@@ -979,7 +978,6 @@ function drawPracticeOverlay(spot, guess, past) {
 
 // a game as geoguessr sends it (the page's own request, read in passing)
 function onGameResponse(game) {
-  if (game?.token) gamesSeen.add(game.token);
   const skip = reason => { console.debug('[pinsight] practice card: no card,', reason); return hidePracticeOverlay(); }; // the console says why, if a card is missing
   const mapId = typeof game?.map === 'string' ? game.map : game?.map?.id; // maps made by pinsight are known by id; others by their name
   if (!account || !game || !Array.isArray(game.rounds)) return skip('not a game response');
@@ -994,45 +992,27 @@ function onGameResponse(game) {
   if (practiceShown !== key || !document.getElementById('pt-seen')) { practiceShown = key; drawPracticeOverlay(spot, guess, past); }
 }
 const GAME_URL = /\/api\/v3\/(?:games|challenges)\/[\w-]+(?:\?|$)/;
-function watchGameResponses() {
-  const handle = (url, read) => { if (GAME_URL.test(url) && /^\/(game|challenge)\//.test(location.pathname)) read().then(onGameResponse, () => {}); };
-  try {
-    const fetchOriginal = unsafeWindow.fetch;
-    unsafeWindow.fetch = function (input, ...rest) {
-      const promise = fetchOriginal.call(this, input, ...rest);
-      try { const url = typeof input === 'string' ? input : input?.url || ''; promise.then(response => handle(url, () => response.clone().json())).catch(() => {}); } catch {}
-      return promise;
-    };
-    const open = unsafeWindow.XMLHttpRequest.prototype.open;
-    unsafeWindow.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-      try { this.addEventListener('load', () => handle(String(url), () => Promise.resolve(JSON.parse(this.responseText)))); } catch {}
-      return open.call(this, method, url, ...rest);
-    };
-  } catch {}
-}
-watchGameResponses();
-// the card goes away with the round: its × button, the next-round button, space / enter (geoguessr's next-round keys), or leaving the game
-document.addEventListener('click', event => {
-  const button = event.target.closest?.('button,a');
-  if (!document.getElementById('pt-seen') || !button) return;
-  if (button.matches('#pt-seen [data-close]') || /next|summary|results|play again|continue/i.test(button.textContent)) hidePracticeOverlay();
-}, true);
-document.addEventListener('keydown', event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat && !event.target.closest?.('input,textarea')) hidePracticeOverlay(); }, true);
-// if the page's own request went by before pinsight was watching (a reload mid-game), ask for the game once
-let practiceAsked = '', pageSince = Date.now(), pageHref = '';
-function practiceFallback() {
+// the page's own requests can't be hooked reliably across userscript managers, so: when the page itself has talked to the game's
+// endpoint (a round started, a guess went in; the browser lists these requests, url only), the game is read once more, the way the
+// page reads it. nothing else is requested, and nothing is sent anywhere but geoguessr.
+let practiceGame = '', practiceCursor = 0, practiceAsking = false;
+function practiceTick() {
   const page = location.pathname.match(/^\/(game|challenge)\/([\w-]+)/);
-  if (!page) return hidePracticeOverlay();
-  if (pageHref !== location.href) { pageHref = location.href; pageSince = Date.now(); }
-  if (!account || practiceAsked === page[2] || gamesSeen.has(page[2]) || Date.now() - pageSince < 4000) return;
-  practiceAsked = page[2];
-  geoguessrGet(`https://www.geoguessr.com/api/v3/${page[1] === 'game' ? 'games' : 'challenges'}/${page[2]}`).then(onGameResponse, () => {});
+  if (!page) { practiceGame = ''; return hidePracticeOverlay(); }
+  if (!account || practiceAsking) return;
+  let touched = practiceGame !== page[2]; // arriving on a game counts
+  for (const entry of unsafeWindow.performance.getEntriesByType('resource')) if (entry.responseEnd > practiceCursor && GAME_URL.test(entry.name) && entry.name.includes(page[2])) touched = true;
+  practiceCursor = unsafeWindow.performance.now();
+  practiceGame = page[2];
+  if (!touched) return;
+  practiceAsking = true;
+  geoguessrGet(`https://www.geoguessr.com/api/v3/${page[1] === 'game' ? 'games' : 'challenges'}/${page[2]}`).then(onGameResponse, () => {}).finally(() => { practiceAsking = false; practiceCursor = unsafeWindow.performance.now(); });
 }
 
 // geoguessr is a single-page app: watch the url for page changes
 let lastHref = '', ticks = 0;
 setInterval(() => {
-  if (ticks % 4 === 0) practiceFallback();
+  practiceTick();
   if (++ticks % 30 === 0 && dashboardOpen()) renderSyncChip(); // 'synced 2m ago' keeps up while it's open
   if (location.href === lastHref) return;
   lastHref = location.href;
@@ -2456,7 +2436,7 @@ const HTML = `
             <p>1. <b>create on geoguessr</b> makes and publishes the map in your account for you (a new map each time; delete old ones in your map maker). or <b>export map</b> and import the file in the geoguessr map maker yourself. the map is named like <code>NMPZ Worst 50 (11/01/26 - 11/30/26)</code>: mode, source, rounds, then the dates of its first and last round (utc). the date order is a setting in options.</p>
             <p>2. maps pinsight creates are recognized by their id, so renaming them is fine. a map you import yourself is recognized by its name, so keep that name.</p>
             <p>3. play it as a normal solo game or challenge. after each guess, a card shows where you guessed on that same spot in your duels, with the time, the score and how that duel went. nothing shows before you guess.</p>
-            <p>nothing is stored or uploaded for practice: it uses the duels already saved here and the game data geoguessr already sends your browser. a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
+            <p>nothing is stored or uploaded for practice: it uses the duels already saved here, and reads your current game from geoguessr after each guess, the way the page itself does. a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
           </details>
         </article>
       </div>
