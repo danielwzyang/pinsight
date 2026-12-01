@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.7
+// @version      1.30.8
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -978,7 +978,7 @@ function drawPracticeOverlay(spot, guess, past) {
 
 // a game as geoguessr sends it (the page's own request, read in passing)
 function onGameResponse(game) {
-  const skip = reason => { console.debug('[pinsight] practice card: no card,', reason); return hidePracticeOverlay(); }; // the console says why, if a card is missing
+  const skip = reason => { console.log('[pinsight] practice card: no card,', reason); return hidePracticeOverlay(); }; // the console says why, if a card is missing
   const mapId = typeof game?.map === 'string' ? game.map : game?.map?.id; // maps made by pinsight are known by id; others by their name
   if (!account || !game || !Array.isArray(game.rounds)) return skip('not a game response');
   if (!(PRACTICE_NAME.test(game.mapName || game.map?.name || '') || getSaved('maps', {})[mapId])) return skip(`not a practice map (${game.mapName || mapId})`);
@@ -1006,7 +1006,8 @@ function practiceTick() {
   practiceGame = page[2];
   if (!touched) return;
   practiceAsking = true;
-  geoguessrGet(`https://www.geoguessr.com/api/v3/${page[1] === 'game' ? 'games' : 'challenges'}/${page[2]}`).then(onGameResponse, () => {}).finally(() => { practiceAsking = false; practiceCursor = unsafeWindow.performance.now(); });
+  console.log('[pinsight] practice card: reading the game');
+  geoguessrGet(`https://www.geoguessr.com/api/v3/${page[1] === 'game' ? 'games' : 'challenges'}/${page[2]}`).then(onGameResponse).catch(error => console.log('[pinsight] practice card: reading the game failed:', error?.message || error)).finally(() => { practiceAsking = false; practiceCursor = unsafeWindow.performance.now(); });
 }
 
 // geoguessr is a single-page app: watch the url for page changes
