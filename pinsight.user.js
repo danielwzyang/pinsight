@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.24.2
+// @version      1.24.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1211,7 +1211,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   const scopeWords = () => `${modeWord()}duels${periodPhrase()}${filtered() ? `, ${filterPhrase()}` : ''}`;
   // empty states all say the same two things: there's nothing yet (import), or nothing in this scope (and how to widen it)
   const emptyText = () => !ratings.length ? 'no duels yet. hit import duels (top right) to grab your recent ones.' : `no ${scopeWords()}.`;
-  const scopeEmpty = () => emptyBox(emptyText() + (filtered() && ratings.length ? ' <button type="button" class="pt-link" data-act="clear">clear filters</button>' : ''));
+  const scopeEmpty = () => emptyBox(emptyText() + (filtered() && ratings.length ? ' <button type="button" class="pt-plink" data-act="clear">clear filters</button>' : ''));
 
   // overview: the selected mode's own rating over the period
   const ratingAfter = rating => mode === 'all' ? rating.ratingAfter : rating.modeRatingAfter ?? rating.ratingAfter;
@@ -2191,7 +2191,7 @@ const HTML = `
     <div class="pt-row pt-filters">
       <div class="pt-seg" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div>
       <div class="pt-seg" role="group" aria-label="opponent"><button type="button" data-opp="any" title="any opponent">any</button><button type="button" data-opp="higher" title="opponents rated above you">higher</button><button type="button" data-opp="lower" title="opponents rated below you">lower</button></div>
-      <button class="pt-link" type="button" id="pt-clear" title="clear filters">clear</button>
+      <button class="pt-clearbtn" type="button" id="pt-clear" title="clear filters">clear</button>
     </div>
   </div>
 
@@ -2387,7 +2387,7 @@ const CSS = `
 /* the scope bar: everything that decides what gets counted, in one place */
 #pt .pt-scope{position:relative;z-index:20;display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
 #pt .pt-period{gap:6px;flex-wrap:nowrap}
-#pt .pt-filters{gap:6px;flex-wrap:nowrap}#pt .pt-filters .pt-link{width:34px;text-align:center}#pt .pt-filters .pt-seg button{padding:0 9px}#pt .pt-period .pt-seg:first-child button{padding:0 9px}
+#pt .pt-filters{gap:6px;flex-wrap:nowrap}#pt .pt-clearbtn{height:var(--h);padding:0 14px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--fg);font:inherit;font-size:13px;font-weight:500;cursor:pointer}#pt .pt-clearbtn:hover{background:var(--hover)}#pt .pt-clearbtn:focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}#pt .pt-filters .pt-seg button{padding:0 9px}#pt .pt-period .pt-seg:first-child button{padding:0 9px}
 #pt .pt-tabbar{display:flex;align-items:center;gap:12px;flex:none;border-bottom:1px solid var(--line)}
 #pt .pt-stat{margin-left:auto;padding-right:4px;white-space:nowrap}
 #pt .pt-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;border:1px dashed var(--line-strong);font-size:11px;font-weight:500;color:var(--subtle);white-space:nowrap} /* this card ignores part of the scope */
@@ -2616,13 +2616,13 @@ const CSS = `
 /* the detail panel: head (a way back, title, one line of facts), quiet links, then numbers and a table */
 #pt .pt-pinfo{position:relative;display:flex;flex-direction:column;gap:14px;padding:16px 18px}
 #pt .pt-phead{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;padding-right:36px} /* clear of the close button */
-#pt .pt-back{display:inline-flex;align-items:center;gap:2px;border:0;background:none;padding:0;margin-bottom:4px;font-size:12px;font-weight:500;color:var(--subtle);cursor:pointer}#pt .pt-back:hover{color:var(--fg)}
+#pt .pt-back{margin-bottom:6px;align-self:flex-start}
 #pt .pt-ptitle{display:flex;align-items:center;gap:10px;max-width:100%;min-width:0;font-size:18px;font-weight:600;letter-spacing:-.02em}
 #pt .pt-phead .pt-label{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px}#pt .pt-phead .pt-opp{gap:6px}#pt .pt-phead .pt-opp .pt-flag{width:16px;height:12px}
 #pt .pt-pres{font-size:12px;font-weight:600;letter-spacing:0}
-#pt .pt-plinks{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:-4px}
-#pt .pt-plink{display:inline-flex;align-items:center;gap:4px;border:0;background:none;padding:0;font:inherit;font-size:12px;font-weight:500;color:var(--muted);text-decoration:none;white-space:nowrap;cursor:pointer}
-#pt .pt-plink:hover{color:var(--fg)}#pt .pt-plink.pt-marked{color:var(--p-gold)}
+#pt .pt-plinks{display:flex;flex-wrap:wrap;gap:6px;margin-top:0}
+#pt :is(.pt-plink,.pt-back){display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border:1px solid var(--line);border-radius:var(--r-in);background:var(--raised);font:inherit;font-size:12px;font-weight:500;color:var(--muted);text-decoration:none;white-space:nowrap;cursor:pointer}
+#pt :is(.pt-plink,.pt-back):hover{background:var(--hover);color:var(--fg)}#pt .pt-plink.pt-marked{color:var(--p-gold);border-color:var(--p-gold)}#pt :is(.pt-plink,.pt-back):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
 #pt .pt-verdict{font-size:14px;font-weight:500}#pt .pt-verdict>span:first-child{font-weight:600}
 #pt .pt-pstats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 16px}
 #pt .pt-vtable td:first-child{width:auto}#pt .pt-vtable tbody tr:hover td{background:none}#pt .pt-vtable td.pt-num{width:38%}
