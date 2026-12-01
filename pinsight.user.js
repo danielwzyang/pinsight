@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.1
+// @version      1.30.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -801,13 +801,21 @@ async function makePracticeMap(name, coordinates) {
     slug = created?.slug || created?.id;
     if (!/^[0-9a-f]{24}$/.test(slug || '')) throw new Error("geoguessr didn't say what the new map's id is.");
     const read = async () => { const { json, etag } = await geoguessrWrite('GET', draftPath()); return { draft: json || {}, etag }; }; // the draft as it is now, with its version
+    // a new draft is touched again by geoguessr a moment after it's made (thumbnail and the like), which bumps its version: a save with
+    // a stale one is refused ("VersionMismatch"). so each step reads the draft right before it, and tries again if the version moved
+    const withFreshVersion = async send => {
+      const seen = [];
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const current = await read();
+        seen.push(String(current.draft.version));
+        try { return await send(current); }
+        catch (error) { if (!/VersionMismatch/.test(error.message) || attempt === 5) throw new Error(`${error.message} [versions tried: ${seen.join(', ')}]`); await new Promise(resolve => setTimeout(resolve, 1500 * attempt)); }
+      }
+    };
     showNote('uploading the rounds…', escapeHtml(name), { id: 'mk', ms: 0 });
-    let current = await read();
-    const saved = await geoguessrWrite('PUT', draftPath(), { ...draft, ...current.draft, slug, name, mode: 'coordinates', coordinates }, !('version' in current.draft) && current.etag ? { 'If-Match': current.etag } : {})
-      .catch(error => { throw new Error(`${error.message} [draft fields: ${Object.keys(current.draft).join(', ')}${current.etag ? ' +etag' : ''}]`); });
+    await withFreshVersion(current => geoguessrWrite('PUT', draftPath(), { ...draft, ...current.draft, slug, name, mode: 'coordinates', coordinates }, !('version' in current.draft) && current.etag ? { 'If-Match': current.etag } : {}));
     showNote('publishing…', escapeHtml(name), { id: 'mk', ms: 0 });
-    current = await read();
-    await geoguessrWrite('PUT', `${draftPath()}/publish`, 'version' in current.draft ? { version: current.draft.version } : {}, current.etag ? { 'If-Match': current.etag } : {});
+    await withFreshVersion(current => geoguessrWrite('PUT', `${draftPath()}/publish`, 'version' in current.draft ? { version: current.draft.version } : {}, current.etag ? { 'If-Match': current.etag } : {}));
     setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
     showNote(`<span>map ready ✓</span><a href="https://www.geoguessr.com/maps/${slug}" target="_blank" rel="noopener">open it</a>`, escapeHtml(name), { id: 'mk', ms: 20000 });
   } catch (error) {
