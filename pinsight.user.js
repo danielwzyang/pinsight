@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.25.0
+// @version      1.25.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -96,7 +96,10 @@ function parseDuel(duel) {
   if (!myTeam) return null; // someone else's replay
   const theirTeam = duel.teams.find(team => team !== myTeam), me = myTeam.players[0], them = theirTeam.players[0];
   const options = duel.options, map = options.map.name;
-  const mode = rankedMode(options.competitiveGameMode) || movementMode(duel.movementOptions || options.movementOptions || {}); // the ranked mode is the real answer
+  const movement = duel.movementOptions || options.movementOptions || {};
+  // turbo: always no move, and a round win raises the multiplier by 1x instead of 0.5x (roundWinMultiplierIncrement 10 instead of 5). its competitiveGameMode isn't known, so the name is matched when it says turbo, else the increment decides
+  const turbo = /turbo/i.test(options.competitiveGameMode || '') || (movement.forbidMoving && !movement.forbidRotating && options.roundWinMultiplierIncrement >= 10);
+  const mode = turbo ? 'turbo' : rankedMode(options.competitiveGameMode) || movementMode(movement); // the ranked mode is the real answer
   const rounds = me.guesses.map(guess => {
     const round = duel.rounds.find(r => r.roundNumber === guess.roundNumber), pano = round.panorama, guessedAt = unixSeconds(guess.created);
     return toRow(COLUMNS.round, { time: guessedAt, map, mode, kind: 'duel', lat: round5(pano.lat), lng: round5(pano.lng), score: guess.score,
@@ -112,7 +115,7 @@ function parseDuel(duel) {
   // it ended 3+ minutes ago; until then E stays empty and it's checked again later
   const ranked = (me.progressChange || {}).rankedSystemProgress;
   const unrated = ranked && ranked.ratingAfter == null && ranked.ratingBefore == null && Date.now() / 1e3 - (lastEnd || start) > 180;
-  const ratings = ranked && (ranked.ratingAfter != null || unrated) ? [toRow(COLUMNS.rating, { time: start, mode: rankedMode(ranked.gameMode) || mode,
+  const ratings = ranked && (ranked.ratingAfter != null || unrated) ? [toRow(COLUMNS.rating, { time: start, mode: mode === 'turbo' ? mode : rankedMode(ranked.gameMode) || mode,
     ratingBefore: ranked.ratingBefore ?? null, ratingAfter: ranked.ratingAfter ?? null,
     modeRatingBefore: ranked.gameModeRatingBefore ?? null, modeRatingAfter: ranked.gameModeRatingAfter ?? null,
     myRating: me.rating ?? null, theirRating: them.rating ?? null, win: won, map, gameId: duel.gameId })] : [];
