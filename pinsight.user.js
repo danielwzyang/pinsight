@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.31.0
+// @version      1.31.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -963,14 +963,16 @@ const bearingTo = (lat1, lng1, lat2, lng2) => { // degrees clockwise from north,
 const COMPASS = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
 const formatKm = km => `${Math.round(km).toLocaleString()} km`;
 const ago = t => { const days = Math.floor((Date.now() / 1e3 - t) / 86400); return days < 1 ? 'today' : days === 1 ? 'yesterday' : days < 60 ? `${days}d ago` : `${Math.round(days / 30)}mo ago`; };
-const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:260px;padding:12px 14px;border-radius:12px;background:#1d1d26;border:1px solid rgb(180 155 255/.4);border-left:3px solid #b49bff;
+const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:340px;padding:16px 18px;border-radius:14px;background:#1d1d26;border:1px solid rgb(180 155 255/.4);border-left:3px solid #b49bff;
   box-shadow:0 0 0 1px rgb(0 0 0/.5),0 14px 34px -8px rgb(0 0 0/.9);pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
-#pt-seen .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}#pt-seen .dim{color:#8e909a;font-weight:400}
-#pt-seen .r{margin-top:4px;display:flex;justify-content:space-between;gap:12px;font-size:12px}
-#pt-seen .tab{font-variant-numeric:tabular-nums;text-align:right}#pt-seen .pos{color:#5fe8b0}#pt-seen .neg{color:#ff8ab4}
+#pt-seen .h{display:flex;justify-content:space-between;align-items:center;gap:12px;font-weight:500;font-size:14px}#pt-seen .dim{color:#8e909a;font-weight:400}
+#pt-seen .big{display:flex;align-items:baseline;gap:10px;margin:12px 0 2px}#pt-seen .big b{font-size:34px;line-height:1;font-weight:600;font-variant-numeric:tabular-nums}#pt-seen .big span{color:#8e909a}
+#pt-seen .g{display:grid;grid-template-columns:62px 1fr 1fr;gap:5px 10px;margin-top:12px;font-variant-numeric:tabular-nums}#pt-seen .g>.hd{color:#8e909a;font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+#pt-seen .bar{height:6px;border-radius:3px;background:rgb(255 255 255/.08);overflow:hidden;align-self:center}#pt-seen .bar i{display:block;height:100%;border-radius:3px}
+#pt-seen .hist{margin-top:14px;padding-top:10px;border-top:1px solid rgb(255 255 255/.1)}#pt-seen .hist .r{display:flex;justify-content:space-between;gap:12px;font-size:12px;margin-top:3px;font-variant-numeric:tabular-nums}
+#pt-seen .pos{color:#5fe8b0}#pt-seen .neg{color:#ff8ab4}#pt-seen.cb .pos{color:#3fa9ff}#pt-seen.cb .neg{color:#ff9330}
 #pt-seen .x{pointer-events:auto;padding:0 8px;border-radius:6px;border:1px solid rgb(255 255 255/.16);background:rgb(255 255 255/.06);color:inherit;font:inherit;cursor:pointer}#pt-seen .x:hover{background:rgb(255 255 255/.12)}
-#pt-seen a{pointer-events:auto;color:#b49bff;text-decoration:none}#pt-seen a:hover{text-decoration:underline}
-#pt-seen.cb .pos{color:#3fa9ff}#pt-seen.cb .neg{color:#ff9330}`;
+#pt-seen a{pointer-events:auto;color:#b49bff;text-decoration:none}#pt-seen a:hover{text-decoration:underline}`;
 const hidePracticeOverlay = () => { document.getElementById('pt-seen')?.remove(); practiceShown = ''; };
 
 // every duel round you played on this spot, newest first, with what the duel row knows about it
@@ -989,19 +991,31 @@ function spotHistory(spot) { // the same street view: the same pano, or (when th
   return found.sort((a, b) => b.time - a.time);
 }
 function drawPracticeOverlay(spot, guess, past) {
-  const last = past[0], lastCode = countryAt(last.lng, last.lat), lastName = lastCode ? new Intl.DisplayNames(['en'], { type: 'region' }).of(lastCode.toUpperCase()) : 'the sea';
-  const delta = guess.score - last.score, tone = delta > 0 ? 'pos' : delta < 0 ? 'neg' : '';
+  const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
+  const nameAt = (lat, lng) => { const code = countryAt(lng, lat); return code ? regionNames.of(code.toUpperCase()) : 'the sea'; };
+  const last = past[0], delta = guess.score - last.score, tone = delta > 0 ? 'pos' : delta < 0 ? 'neg' : '', sign = delta > 0 ? '+' : delta < 0 ? '−' : '±';
+  const kmDelta = guess.km - last.km, answer = nameAt(spot.lat, spot.lng);
+  const bar = (score, color) => `<div class="bar"><i style="width:${Math.max(1, Math.min(100, score / 50))}%;background:${color}"></i></div>`;
+  const direction = point => COMPASS[Math.round(bearingTo(spot.lat, spot.lng, point.lat, point.lng) / 45) % 8];
   const card = document.getElementById('pt-seen') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-seen' }));
   if (!document.getElementById('pt-seen-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-seen-css', textContent: PRACTICE_CSS }));
   card.classList.toggle('cb', colorblind());
-  const where = `${last.lat.toFixed(3)}, ${last.lng.toFixed(3)}`;
-  card.innerHTML = `<div class="h"><span>your guess in a duel</span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
-    <div class="r"><span class="dim">then</span><span class="tab">${escapeHtml(lastName)}, ${formatKm(last.km)} ${COMPASS[Math.round(bearingTo(spot.lat, spot.lng, last.lat, last.lng) / 45) % 8]} · ${last.score.toLocaleString()}</span></div>
-    <div class="r"><span class="dim">now</span><span class="tab">${formatKm(guess.km)} · ${guess.score.toLocaleString()} <span class="${tone}">${delta > 0 ? '+' : delta < 0 ? '−' : '±'}${Math.abs(delta).toLocaleString()}</span></span></div>
-    <div class="r"><span class="dim">exactly</span><a class="tab" href="https://www.google.com/maps/search/?api=1&query=${last.lat},${last.lng}" target="_blank" rel="noopener" title="open where you guessed in google maps">${where}</a></div>
-    <div class="r"><span class="dim">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}</span><span class="tab">${last.seconds ? `took ${Math.max(1, Math.round(last.seconds - 4))}s` : ''}</span></div>
-    ${last.theirScore != null ? `<div class="r"><span class="dim">that duel</span><span class="tab">${last.won ? 'won' : 'lost'} · they got ${last.theirScore.toLocaleString()}${last.first === 1 ? ' · you were first' : last.first === 0 ? ' · they were first' : ''}</span></div>` : ''}
-    ${past.length > 1 ? `<div class="r"><span class="dim">all ${past.length} duel guesses here</span><span class="tab">avg ${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()} · best ${Math.max(...past.map(point => point.score)).toLocaleString()}</span></div>` : ''}`;
+  const duelLine = point => `${point.won == null ? '' : point.won ? 'won' : 'lost'}${point.theirScore != null ? ` · they got ${point.theirScore.toLocaleString()}` : ''}${point.first === 1 ? ' · you first' : point.first === 0 ? ' · they first' : ''}`;
+  card.innerHTML = `<div class="h"><span>you've been here · <span class="dim">${escapeHtml(answer)}</span></span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
+    <div class="big"><b class="${tone}">${sign}${Math.abs(delta).toLocaleString()}</b><span>points vs last time</span></div>
+    <div class="g">
+      <span class="hd"></span><span class="hd">last time</span><span class="hd">now</span>
+      <span class="dim">score</span><span>${last.score.toLocaleString()}</span><span class="${tone}">${guess.score.toLocaleString()}</span>
+      <span></span>${bar(last.score, '#8e909a')}${bar(guess.score, delta >= 0 ? '#5fe8b0' : '#ff8ab4')}
+      <span class="dim">distance</span><span>${formatKm(last.km)}</span><span class="${kmDelta < 0 ? 'pos' : kmDelta > 0 ? 'neg' : ''}">${formatKm(guess.km)}</span>
+      <span class="dim">direction</span><span>${direction(last)}</span><span>${direction(guess)}</span>
+      <span class="dim">country</span><span>${escapeHtml(nameAt(last.lat, last.lng))}</span><span>${escapeHtml(nameAt(guess.lat, guess.lng))}</span>
+      <span class="dim">took</span><span>${last.seconds ? `${Math.max(1, Math.round(last.seconds - 4))}s` : '–'}</span><span class="dim">–</span>
+      <span class="dim">where</span><span><a href="https://www.google.com/maps/search/?api=1&query=${last.lat},${last.lng}" target="_blank" rel="noopener" title="where you guessed last time, in google maps">${last.lat.toFixed(2)}, ${last.lng.toFixed(2)}</a></span><span class="dim">–</span>
+    </div>
+    <div class="r dim" style="margin-top:8px;font-size:12px">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}${duelLine(last) ? ` · ${duelLine(last)}` : ''}</div>
+    ${past.length > 1 ? `<div class="hist"><div class="h dim" style="font-size:12px"><span>all ${past.length} duel guesses on this spot</span><span>avg ${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()} · best ${Math.max(...past.map(point => point.score)).toLocaleString()}</span></div>
+      ${past.slice(0, 6).map(point => `<div class="r"><span class="dim">${ago(point.time)} · ${escapeHtml(point.mode || '')}</span><span>${point.score.toLocaleString()} · ${formatKm(point.km)}${point.won == null ? '' : ` · ${point.won ? 'won' : 'lost'}`}</span></div>`).join('')}</div>` : ''}`;
 }
 
 // a game as geoguessr sends it (the page's own request, read in passing)
