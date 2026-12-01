@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.3
+// @version      1.30.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -777,7 +777,7 @@ function renderSyncPanel(message = '', isError = false) {
 
 // ---------- creating the practice map on geoguessr ----------
 // the map maker's own endpoints (found by watching it): POST /api/v4/user-maps/drafts makes a draft, PUT .../drafts/<id> saves its
-// locations, PUT .../drafts/<id>/publish publishes it. it runs as you, with your geoguessr login. the new map's id is remembered, so
+// locations, PUT .../drafts/<id>/publish/ publishes it. it runs as you, with your geoguessr login. the new map's id is remembered, so
 // the practice overlay recognizes it by id even if you rename it.
 const geoguessrWrite = (method, path, body, headers = {}) => new Promise((resolve, reject) => GM_xmlhttpRequest({ method, url: 'https://www.geoguessr.com' + path,
   headers: { 'Content-Type': 'application/json', ...headers }, data: body === undefined ? undefined : JSON.stringify(body), timeout: 120000,
@@ -792,30 +792,22 @@ let makingMap = false;
 async function makePracticeMap(name, coordinates) {
   if (makingMap) return;
   makingMap = true;
-  const draft = { name, description: '', highlighted: false, avatar: { background: 'sunset', decoration: 'tractor', ground: 'beige', landscape: 'grassmountains' }, mode: 'coordinates', regions: null, coordinates: [] };
   let slug = null;
   try {
+    // what the map maker itself sends (watched in the network tab): create with just a name, save with the whole map and a version
+    // that counts up from 1 on every save, then publish
     showNote('creating the map on geoguessr…', escapeHtml(name), { id: 'mk', ms: 0 });
-    const draftPath = () => `/api/v4/user-maps/drafts/${slug}`;
-    const { json: created } = await geoguessrWrite('POST', '/api/v4/user-maps/drafts', draft);
-    slug = created?.slug || created?.id;
+    const { json: created } = await geoguessrWrite('POST', '/api/v4/user-maps/drafts', { name, mode: 'coordinates' });
+    slug = created?.id || created?.slug;
     if (!/^[0-9a-f]{24}$/.test(slug || '')) throw new Error("geoguessr didn't say what the new map's id is.");
-    const read = async () => { const { json, etag } = await geoguessrWrite('GET', draftPath()); return { draft: json || {}, etag }; }; // the draft as it is now, with its version
-    // a new draft is touched again by geoguessr a moment after it's made (thumbnail and the like), which bumps its version: a save with
-    // a stale one is refused ("VersionMismatch"). so each step reads the draft right before it, and tries again if the version moved
-    const withFreshVersion = async send => {
-      const seen = [];
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const current = await read();
-        seen.push(String(current.draft.version));
-        try { return await send(current); }
-        catch (error) { if (!/VersionMismatch/.test(error.message) || attempt === 2) throw new Error(`${error.message} [versions tried: ${seen.join(', ')}]`); await new Promise(resolve => setTimeout(resolve, 1500 * attempt)); }
-      }
-    };
+    const draftPath = `/api/v4/user-maps/drafts/${slug}`;
     showNote('uploading the rounds…', escapeHtml(name), { id: 'mk', ms: 0 });
-    await withFreshVersion(current => geoguessrWrite('PUT', draftPath(), { ...draft, ...current.draft, slug, name, mode: 'coordinates', coordinates }, !('version' in current.draft) && current.etag ? { 'If-Match': current.etag } : {}));
+    const { json: now } = await geoguessrWrite('GET', draftPath);
+    const version = (Number.isInteger(now?.version) ? now.version : 0) + 1;
+    await geoguessrWrite('PUT', draftPath, { name, description: '', avatar: { background: 'sunrise', decoration: 'palmtrees', ground: 'blue', landscape: 'forest' },
+      regions: [], customCoordinates: coordinates, tags: [], maxErrorDistance: 17499125, hasCustomErrorDistance: false, version });
     showNote('publishing…', escapeHtml(name), { id: 'mk', ms: 0 });
-    await withFreshVersion(current => geoguessrWrite('PUT', `${draftPath()}/publish`, 'version' in current.draft ? { version: current.draft.version } : {}, current.etag ? { 'If-Match': current.etag } : {}));
+    await geoguessrWrite('PUT', `${draftPath}/publish/`, {});
     setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
     showNote(`<span>map ready ✓</span><a href="https://www.geoguessr.com/maps/${slug}" target="_blank" rel="noopener">open it</a>`, escapeHtml(name), { id: 'mk', ms: 20000 });
   } catch (error) {
@@ -853,7 +845,7 @@ window.addEventListener('message', event => {
       const valid = list.length > 0 && list.length <= 5000 && typeof message.name === 'string' && list.every(c => isNumber(c?.lat) && isNumber(c?.lng));
       if (!valid) { toast('nothing to put on a map.'); break; }
       makePracticeMap(message.name.slice(0, 120), list.map(c => ({ heading: isNumber(c.heading) ? c.heading : 0, pitch: isNumber(c.pitch) ? c.pitch : 0, zoom: isNumber(c.zoom) ? c.zoom : 0,
-        panoId: typeof c.panoId === 'string' ? c.panoId : null, countryCode: null, stateCode: null, cityCode: null, lat: c.lat, lng: c.lng })));
+        panoId: typeof c.panoId === 'string' ? c.panoId : null, lat: c.lat, lng: c.lng })));
       break;
     }
     case 'toast': if (typeof message.text === 'string') toast(message.text.slice(0, 200)); break;
