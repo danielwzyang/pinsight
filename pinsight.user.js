@@ -970,18 +970,29 @@ const bearingTo = (lat1, lng1, lat2, lng2) => { // degrees clockwise from north,
 const COMPASS = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
 const formatKm = km => `${Math.round(km).toLocaleString()} km`;
 const ago = t => { const days = Math.floor((Date.now() / 1e3 - t) / 86400); return days < 1 ? 'today' : days === 1 ? 'yesterday' : days < 60 ? `${days}d ago` : `${Math.round(days / 30)}mo ago`; };
-const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:300px;padding:14px 16px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.16);
-  box-shadow:0 0 0 1px rgb(0 0 0/.6),0 12px 32px -8px rgb(0 0 0/.8);pointer-events:none;font:400 13px/1.5 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
+const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:420px;max-width:calc(100vw - 32px);padding:16px 18px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.16);
+  box-shadow:0 0 0 1px rgb(0 0 0/.6),0 12px 32px -8px rgb(0 0 0/.8);pointer-events:auto;font:400 13px/1.5 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
 #pt-seen .h{display:flex;justify-content:space-between;align-items:center;gap:12px}#pt-seen .h b{font-weight:500}#pt-seen .dim{color:#8e909a}
-#pt-seen .d{margin-top:6px;font-size:22px;font-weight:500;line-height:1.2;font-variant-numeric:tabular-nums}#pt-seen .d small{margin-left:6px;font-size:13px;font-weight:400;color:#8e909a}
-#pt-seen{--now:#5fe8b0}#pt-seen.cb{--now:#3fa9ff}#pt-seen .m{display:block;margin-top:12px;border-radius:8px;border:1px solid rgb(255 255 255/.09)}
-#pt-seen .lg{display:flex;gap:12px;margin-top:6px;font-size:12px;color:#8e909a}#pt-seen .lg i{display:inline-block;width:8px;height:8px;margin-right:5px;border-radius:50%}
-#pt-seen table{width:100%;margin-top:10px;border-collapse:collapse;font-variant-numeric:tabular-nums}#pt-seen th{text-align:left;font-weight:400;color:#8e909a;padding:0 0 4px}
-#pt-seen td{padding:4px 0;border-top:1px solid rgb(255 255 255/.09)}#pt-seen td:first-child{color:#8e909a;width:72px}#pt-seen td+td,#pt-seen th+th{padding-left:8px}
+#pt-seen .d{margin-top:6px;font-size:24px;font-weight:500;line-height:1.2;font-variant-numeric:tabular-nums}#pt-seen .d small{margin-left:6px;font-size:13px;font-weight:400;color:#8e909a}
+#pt-seen{--now:#5fe8b0}#pt-seen.cb{--now:#3fa9ff}
+#pt-seen .m{position:relative;width:100%;height:220px;margin-top:12px;border-radius:8px;overflow:hidden;border:1px solid rgb(255 255 255/.09);background:#141418}
+#pt-seen .m .maplibregl-ctrl-attrib{background:rgb(20 20 24/.75)!important;color:#8e909a;font-size:10px}
+#pt-seen .m .maplibregl-ctrl-attrib a{color:#8e909a}
+#pt-seen .m .maplibregl-ctrl-attrib-button{filter:invert(1);opacity:.6}
+#pt-seen .lg{display:flex;gap:14px;margin-top:8px;font-size:12px;color:#8e909a}#pt-seen .lg i{display:inline-block;width:8px;height:8px;margin-right:5px;border-radius:50%}
+#pt-seen table{width:100%;margin-top:10px;border-collapse:collapse;font-variant-numeric:tabular-nums}#pt-seen th{text-align:left;font-weight:400;color:#8e909a;padding:0 0 5px}
+#pt-seen td{padding:5px 0;border-top:1px solid rgb(255 255 255/.09)}#pt-seen td:first-child{color:#8e909a;width:84px}#pt-seen td+td,#pt-seen th+th{padding-left:10px}
 #pt-seen .f{margin-top:10px;font-size:12px;color:#8e909a}#pt-seen .r{display:flex;justify-content:space-between;gap:12px;margin-top:2px}
 #pt-seen .pos{color:#5fe8b0}#pt-seen .neg{color:#ff8ab4}#pt-seen.cb .pos{color:#3fa9ff}#pt-seen.cb .neg{color:#ff9330}
-#pt-seen .x{pointer-events:auto;width:24px;height:24px;display:grid;place-items:center;padding:0;border-radius:8px;border:1px solid rgb(255 255 255/.09);background:#1e1e24;color:#c2c3ca;font:inherit;font-size:14px;cursor:pointer}#pt-seen .x:hover{background:#26262d;color:#f4f4f6}`;
-const hidePracticeOverlay = () => { document.getElementById('pt-seen')?.remove(); practiceShown = ''; };
+#pt-seen .x{pointer-events:auto;width:26px;height:26px;display:grid;place-items:center;padding:0;border-radius:8px;border:1px solid rgb(255 255 255/.09);background:#1e1e24;color:#c2c3ca;font:inherit;font-size:14px;cursor:pointer}#pt-seen .x:hover{background:#26262d;color:#f4f4f6}`;
+
+let practiceMap = null;
+const hidePracticeOverlay = () => {
+  try { practiceMap?.remove(); } catch {}
+  practiceMap = null;
+  document.getElementById('pt-seen')?.remove();
+  practiceShown = '';
+};
 
 // every duel round you played on this spot, newest first, with what the duel row knows about it
 function spotHistory(spot) { // the same street view: the same pano, or (when the game's pano id reads differently) within 150 m
@@ -1000,62 +1011,184 @@ function spotHistory(spot) { // the same street view: the same pano, or (when th
 }
 // a small map of the spot and both guesses, drawn from the bundled country borders (the same ones that tag guess countries), in the
 // dashboard map's colors. equirectangular, centred on the spot, fitted to the three points
-function spotMap(spot, last, guess, width, height) {
-  const wrap = lng => { let d = lng - spot.lng; while (d > 180) d -= 360; while (d < -180) d += 360; return d; }; // longitudes relative to the spot
-  const points = [spot, last, guess].map(point => ({ x: wrap(point.lng), y: point.lat }));
-  let west = Math.min(...points.map(p => p.x)), east = Math.max(...points.map(p => p.x)), south = Math.min(...points.map(p => p.y)), north = Math.max(...points.map(p => p.y));
-  const midLat = Math.max(-70, Math.min(70, (south + north) / 2)), squash = Math.cos(midLat * Math.PI / 180);
-  let spanX = Math.max((east - west) * squash, 3), spanY = Math.max(north - south, 3); // degrees on screen; at least a few, so a close guess still has land around it
-  spanX *= 1.5; spanY *= 1.5;
-  if (spanX / spanY > width / height) spanY = spanX * height / width; else spanX = spanY * width / height;
-  const cx = (west + east) / 2 * squash, cy = (south + north) / 2, scale = width / spanX;
-  const project = (x, y) => [(x * squash - cx) * scale + width / 2, (cy - y) * scale + height / 2];
-  const viewWest = (cx - spanX / 2) / squash, viewEast = (cx + spanX / 2) / squash, viewSouth = cy - spanY / 2, viewNorth = cy + spanY / 2;
-  let land = '';
-  for (const shape of getCountryShapes() || []) for (const [outline, ...holes] of shape.polygons) {
-    let ow = 180, oe = -180;
-    for (const [lng] of outline) { ow = Math.min(ow, lng); oe = Math.max(oe, lng); }
-    const center = (ow + oe) / 2, shift = wrap(center) - (center - spot.lng); // moves the polygon by ±360 to the spot's side of the antimeridian
-    let pw = 180, pe = -180, ps = 90, pn = -90;
-    for (const [lng, lat] of outline) { const x = lng - spot.lng + shift; pw = Math.min(pw, x); pe = Math.max(pe, x); ps = Math.min(ps, lat); pn = Math.max(pn, lat); }
-    if (pe < viewWest || pw > viewEast || pn < viewSouth || ps > viewNorth) continue;
-    for (const ring of [outline, ...holes]) {
-      let d = '', lastX = null, lastY = null;
-      for (const [lng, lat] of ring) {
-        const [x, y] = project(lng - spot.lng + shift, lat);
-        if (lastX !== null && Math.abs(x - lastX) < 0.8 && Math.abs(y - lastY) < 0.8) continue; // finer than a pixel
-        d += `${d ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`; lastX = x; lastY = y;
-      }
-      if (d) land += d + 'Z';
+function ensurePageMapLibre() {
+  const pageWin = unsafeWindow;
+  const pageDoc = pageWin.document;
+  if (!pageDoc.getElementById('pt-lib-mapcss') && !pageDoc.getElementById('pt-mapcss')) {
+    const cssText = (() => { try { return GM_getResourceText('maplibrecss'); } catch { return null; } })();
+    if (cssText) {
+      pageDoc.head.append(Object.assign(pageDoc.createElement('style'), { id: 'pt-lib-mapcss', textContent: cssText }));
+    } else {
+      const link = pageDoc.createElement('link');
+      link.id = 'pt-mapcss';
+      link.rel = 'stylesheet';
+      link.href = 'https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.css';
+      pageDoc.head.append(link);
     }
   }
-  const [sx, sy] = project(points[0].x, points[0].y), [lx, ly] = project(points[1].x, points[1].y), [gx, gy] = project(points[2].x, points[2].y);
-  return `<svg class="m" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" aria-label="the spot, your guess last time and your guess now">
-    <rect width="${width}" height="${height}" fill="#101014"/><path d="${land}" fill="#232329" stroke="#3a3a41" stroke-width=".6" fill-rule="evenodd"/>
-    <line x1="${sx}" y1="${sy}" x2="${lx}" y2="${ly}" stroke="#8e909a" stroke-width="1.2" stroke-dasharray="3 3"/>
-    <line x1="${sx}" y1="${sy}" x2="${gx}" y2="${gy}" stroke="var(--now)" stroke-width="1.5" stroke-dasharray="3 3"/>
-    <circle cx="${lx}" cy="${ly}" r="4.5" fill="#8e909a" stroke="#141418" stroke-width="1.5"/>
-    <circle cx="${gx}" cy="${gy}" r="5" fill="var(--now)" stroke="#141418" stroke-width="1.5"/>
-    <circle cx="${sx}" cy="${sy}" r="5" fill="#f4f4f6" stroke="#141418" stroke-width="1.5"/></svg>`;
+  if (pageWin.maplibregl) return Promise.resolve(pageWin.maplibregl);
+  if (pageWin.__pinsightPracticeMapLibrePromise) return pageWin.__pinsightPracticeMapLibrePromise;
+
+  pageWin.__pinsightPracticeMapLibrePromise = new Promise((resolve, reject) => {
+    const jsText = (() => { try { return GM_getResourceText('maplibre'); } catch { return null; } })();
+    if (jsText && !pageDoc.getElementById('pt-lib-map')) {
+      pageDoc.head.append(Object.assign(pageDoc.createElement('script'), { id: 'pt-lib-map', textContent: jsText }));
+      const start = Date.now();
+      const poll = () => {
+        if (pageWin.maplibregl) return resolve(pageWin.maplibregl);
+        if (Date.now() - start > 10000) return reject(new Error('maplibre timeout'));
+        setTimeout(poll, 25);
+      };
+      return poll();
+    }
+    const script = pageDoc.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.js';
+    script.onload = () => pageWin.maplibregl ? resolve(pageWin.maplibregl) : reject(new Error('maplibre missing'));
+    script.onerror = reject;
+    pageDoc.head.append(script);
+  });
+
+  return pageWin.__pinsightPracticeMapLibrePromise;
 }
+
+function mountPracticeMap(containerId, spot, last, guess, isColorblind) {
+  try { practiceMap?.remove(); } catch {}
+  practiceMap = null;
+
+  const wrapLng = (refLng, lng) => {
+    let d = lng - refLng;
+    while (d > 180) d -= 360;
+    while (d < -180) d += 360;
+    return refLng + d;
+  };
+
+  const spotCoord = [spot.lng, spot.lat];
+  const lastCoord = [wrapLng(spot.lng, last.lng), last.lat];
+  const guessCoord = [wrapLng(spot.lng, guess.lng), guess.lat];
+  const nowColor = isColorblind ? '#3fa9ff' : '#5fe8b0';
+  const lastColor = '#8e909a';
+  const spotColor = '#f4f4f6';
+
+  const style = {
+    version: 8,
+    glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+    sources: {
+      omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
+      lines: {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: [
+            { type: 'Feature', properties: { c: lastColor }, geometry: { type: 'LineString', coordinates: [spotCoord, lastCoord] } },
+            { type: 'Feature', properties: { c: nowColor }, geometry: { type: 'LineString', coordinates: [spotCoord, guessCoord] } },
+          ],
+        },
+      },
+      points: {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: [
+            { type: 'Feature', properties: { c: lastColor, r: 5.5 }, geometry: { type: 'Point', coordinates: lastCoord } },
+            { type: 'Feature', properties: { c: nowColor, r: 6 }, geometry: { type: 'Point', coordinates: guessCoord } },
+            { type: 'Feature', properties: { c: spotColor, r: 6 }, geometry: { type: 'Point', coordinates: spotCoord } },
+          ],
+        },
+      },
+    },
+    layers: [
+      { id: 'land', type: 'background', paint: { 'background-color': '#232329' } },
+      { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': '#141418' } },
+      {
+        id: 'borders',
+        type: 'line',
+        source: 'omt',
+        'source-layer': 'boundary',
+        filter: ['all', ['==', ['get', 'admin_level'], 2], ['!=', ['get', 'maritime'], 1]],
+        paint: { 'line-color': '#3a3a41', 'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.5, 6, 1.2] },
+      },
+      {
+        id: 'countries',
+        type: 'symbol',
+        source: 'omt',
+        'source-layer': 'place',
+        filter: ['==', ['get', 'class'], 'country'],
+        layout: {
+          'text-field': ['coalesce', ['get', 'name:en'], ['get', 'name']],
+          'text-font': ['Noto Sans Regular'],
+          'text-size': ['interpolate', ['linear'], ['zoom'], 1, 10, 5, 13],
+          'text-max-width': 8,
+        },
+        paint: { 'text-color': '#8e909a', 'text-halo-color': '#232329', 'text-halo-width': 1 },
+      },
+      {
+        id: 'lines',
+        type: 'line',
+        source: 'lines',
+        layout: { 'line-cap': 'round' },
+        paint: { 'line-color': ['get', 'c'], 'line-width': 2, 'line-dasharray': [2.5, 2.5], 'line-opacity': 0.9 },
+      },
+      {
+        id: 'points',
+        type: 'circle',
+        source: 'points',
+        paint: {
+          'circle-radius': ['get', 'r'],
+          'circle-color': ['get', 'c'],
+          'circle-stroke-color': '#141418',
+          'circle-stroke-width': 1.75,
+        },
+      },
+    ],
+  };
+
+  ensurePageMapLibre().then(ml => {
+    const container = document.getElementById(containerId);
+    if (!container || !container.isConnected) return;
+    const m = new ml.Map({
+      container,
+      style,
+      center: spotCoord,
+      zoom: 2,
+      minZoom: 0.5,
+      dragRotate: false,
+      pitchWithRotate: false,
+      attributionControl: { compact: true },
+    });
+    m.touchZoomRotate.disableRotation();
+    m.addControl(new ml.NavigationControl({ showCompass: false, visualizePitch: false }), 'top-right');
+
+    const lngs = [spotCoord[0], lastCoord[0], guessCoord[0]];
+    const lats = [spotCoord[1], lastCoord[1], guessCoord[1]];
+    const sw = [Math.min(...lngs), Math.min(...lats)];
+    const ne = [Math.max(...lngs), Math.max(...lats)];
+    if (sw[0] !== ne[0] || sw[1] !== ne[1]) {
+      m.fitBounds([sw, ne], { padding: 36, maxZoom: 7, duration: 0 });
+    } else {
+      m.setCenter(spotCoord);
+      m.setZoom(4);
+    }
+    practiceMap = m;
+  }).catch(() => {});
+}
+
 function drawPracticeOverlay(spot, guess, past) {
   loadFont();
   const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
   const nameAt = (lat, lng) => { const code = countryAt(lng, lat); return code ? regionNames.of(code.toUpperCase()) : 'the sea'; };
   const last = past[0];
-  // a score depends on the map's size (5000·e^(−10·km/size)), and a practice map is smaller than the duel's, so the same miss scores
-  // lower there. distance is what compares fairly. the "now" score is put on the duel's scale, with the size worked out from last time
   const size = last.score > 0 && last.score < 5000 && last.km > 0 ? -10 * last.km / Math.log(last.score / 5000) : 18500;
   const asDuel = Math.round(guess.km < 0.025 ? 5000 : 5000 * Math.exp(-10 * guess.km / size));
   const closer = Math.round(last.km - guess.km), kmTone = closer > 0 ? 'pos' : closer < 0 ? 'neg' : '';
   const scoreTone = asDuel > last.score ? 'pos' : asDuel < last.score ? 'neg' : '';
   const card = document.getElementById('pt-seen') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-seen' }));
   if (!document.getElementById('pt-seen-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-seen-css', textContent: PRACTICE_CSS }));
-  card.classList.toggle('cb', colorblind());
+  const isCb = colorblind();
+  card.classList.toggle('cb', isCb);
   const row = (label, then, now, nowClass = '', title = '') => `<tr><td>${label}</td><td>${then}</td><td class="${nowClass}"${title ? ` title="${title}"` : ''}>${now}</td></tr>`;
   card.innerHTML = `<div class="h"><span><b>you've been here</b> <span class="dim">· ${escapeHtml(nameAt(spot.lat, spot.lng))}</span></span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
     <div class="d ${kmTone}">${closer === 0 ? 'same distance' : `${Math.abs(closer).toLocaleString()} km ${closer > 0 ? 'closer' : 'farther'}`}<small>than last time</small></div>
-    ${spotMap(spot, last, guess, 268, 150)}
+    <div class="m" id="pt-seen-map" aria-label="interactive map of the spot, your guess last time and your guess now"></div>
     <div class="lg"><span><i style="background:#f4f4f6"></i>the spot</span><span><i style="background:#8e909a"></i>last time</span><span><i style="background:var(--now)"></i>now</span></div>
     <table><tr><th></th><th>last time</th><th>now</th></tr>
       ${row('distance', formatKm(last.km), formatKm(guess.km), kmTone)}
@@ -1063,6 +1196,8 @@ function drawPracticeOverlay(spot, guess, past) {
       ${row('country', escapeHtml(nameAt(last.lat, last.lng)), escapeHtml(nameAt(guess.lat, guess.lng)))}
       ${last.seconds ? row('took', `${Math.max(1, Math.round(last.seconds - 4))}s`, '<span class="dim">–</span>') : ''}</table>
     <div class="f">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}${past.length > 1 ? ` · ${past.length} guesses here, avg ${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()}, best ${Math.max(...past.map(point => point.score)).toLocaleString()}` : ''}</div>`;
+  card.querySelector('[data-close]')?.addEventListener('click', () => hidePracticeOverlay());
+  mountPracticeMap('pt-seen-map', spot, last, guess, isCb);
 }
 
 // a game as geoguessr sends it (the page's own request, read in passing)
