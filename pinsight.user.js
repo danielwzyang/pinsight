@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.29.2
+// @version      1.30.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -524,6 +524,7 @@ const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-i
 #pt-notes .k{display:inline-block;min-width:20px;padding:0 6px;margin:0 2px;border-radius:5px;background:rgb(255 255 255/.1);border:1px solid rgb(255 255 255/.16);font-family:ui-monospace,monospace;text-align:center}
 #pt-notes .x{pointer-events:auto;padding:0 8px;border-radius:6px;border:1px solid rgb(255 255 255/.16);background:rgb(255 255 255/.06);color:inherit;font:inherit;font-size:12px;cursor:pointer}
 #pt-notes .x:hover{background:rgb(255 255 255/.12)}#pt-notes .x:disabled{opacity:.5;cursor:default}
+#pt-notes a{pointer-events:auto;color:#b49bff;text-decoration:none}#pt-notes a:hover{text-decoration:underline}
 #pt-notes .pos{color:#5fe8b0}#pt-notes .neg{color:#ff8ab4}#pt-notes.cb .pos{color:#3fa9ff}#pt-notes.cb .neg{color:#ff9330}#pt-notes .tab{font-variant-numeric:tabular-nums}`;
 function showNote(head, meta = '', options = {}) { // head and meta are html: escape anything that isn't ours
   let stack = document.getElementById('pt-notes');
@@ -774,6 +775,41 @@ function renderSyncPanel(message = '', isError = false) {
   };
 }
 
+// ---------- creating the practice map on geoguessr ----------
+// the map maker's own endpoints (found by watching it): POST /api/v4/user-maps/drafts makes a draft, PUT .../drafts/<id> saves its
+// locations, PUT .../drafts/<id>/publish publishes it. it runs as you, with your geoguessr login. the new map's id is remembered, so
+// the practice overlay recognizes it by id even if you rename it.
+const geoguessrWrite = (method, path, body) => new Promise((resolve, reject) => GM_xmlhttpRequest({ method, url: 'https://www.geoguessr.com' + path,
+  headers: { 'Content-Type': 'application/json' }, data: body === undefined ? undefined : JSON.stringify(body), timeout: 120000,
+  onload: response => {
+    if (response.status >= 300) return reject(new Error(`${method} ${path.replace(/[0-9a-f]{24}/, '…')} → ${response.status} ${String(response.responseText || '').slice(0, 120)}`));
+    try { resolve(response.responseText ? JSON.parse(response.responseText) : null); } catch { resolve(null); }
+  },
+  onerror: () => reject(new Error("couldn't reach geoguessr.")), ontimeout: () => reject(new Error('geoguessr took too long to answer.')) }));
+let makingMap = false;
+async function makePracticeMap(name, coordinates) {
+  if (makingMap) return;
+  makingMap = true;
+  const draft = { name, description: '', highlighted: false, avatar: { background: 'sunset', decoration: 'tractor', ground: 'beige', landscape: 'grassmountains' }, mode: 'coordinates', regions: null, coordinates: [] };
+  let slug = null;
+  try {
+    showNote('creating the map on geoguessr…', escapeHtml(name), { id: 'mk', ms: 0 });
+    const created = await geoguessrWrite('POST', '/api/v4/user-maps/drafts', draft);
+    slug = created?.slug || created?.id;
+    if (!/^[0-9a-f]{24}$/.test(slug || '')) throw new Error("geoguessr didn't say what the new map's id is.");
+    showNote('uploading the rounds…', escapeHtml(name), { id: 'mk', ms: 0 });
+    await geoguessrWrite('PUT', `/api/v4/user-maps/drafts/${slug}`, { ...draft, ...created, slug, name, mode: 'coordinates', coordinates });
+    showNote('publishing…', escapeHtml(name), { id: 'mk', ms: 0 });
+    await geoguessrWrite('PUT', `/api/v4/user-maps/drafts/${slug}/publish`, {});
+    setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
+    showNote(`<span>map ready ✓</span><a href="https://www.geoguessr.com/maps/${slug}" target="_blank" rel="noopener">open it</a>`, escapeHtml(name), { id: 'mk', ms: 20000 });
+  } catch (error) {
+    // a map that got as far as the draft is in your map maker: the overlay knows it too, so it can still be finished there
+    if (slug) setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
+    showNote(`couldn't finish the map${slug ? ' (the draft is in your map maker)' : ''}`, escapeHtml(error.message), { id: 'mk', ms: 20000 });
+  } finally { makingMap = false; }
+}
+
 // ---------- messages from the dashboard app ----------
 window.addEventListener('message', event => {
   if (event.origin !== location.origin || !event.data?.pt) return;
@@ -795,6 +831,14 @@ window.addEventListener('message', event => {
       if (getSession()) { gameIds.forEach(queueUpload); syncSoon(0); }
       toast(added ? `added ${plural(added, 'duel')} from the file` : 'nothing new in that file. every duel in it is already here.');
       dashboardStale = true; refreshDashboard();
+      break;
+    }
+    case 'makeMap': {
+      const list = Array.isArray(message.coordinates) ? message.coordinates : [];
+      const valid = list.length > 0 && list.length <= 5000 && typeof message.name === 'string' && list.every(c => isNumber(c?.lat) && isNumber(c?.lng));
+      if (!valid) { toast('nothing to put on a map.'); break; }
+      makePracticeMap(message.name.slice(0, 120), list.map(c => ({ heading: isNumber(c.heading) ? c.heading : 0, pitch: isNumber(c.pitch) ? c.pitch : 0, zoom: isNumber(c.zoom) ? c.zoom : 0,
+        panoId: typeof c.panoId === 'string' ? c.panoId : null, countryCode: null, stateCode: null, cityCode: null, lat: c.lat, lng: c.lng })));
       break;
     }
     case 'toast': if (typeof message.text === 'string') toast(message.text.slice(0, 200)); break;
@@ -929,7 +973,8 @@ function drawPracticeOverlay(spot, guess, past) {
 // a game as geoguessr sends it (the page's own request, read in passing)
 function onGameResponse(game) {
   if (game?.token) gamesSeen.add(game.token);
-  if (!account || !game || !Array.isArray(game.rounds) || !PRACTICE_NAME.test(game.mapName || game.map?.name || '')) return hidePracticeOverlay();
+  const mapId = typeof game?.map === 'string' ? game.map : game?.map?.id; // maps made by pinsight are known by id; others by their name
+  if (!account || !game || !Array.isArray(game.rounds) || !(PRACTICE_NAME.test(game.mapName || game.map?.name || '') || getSaved('maps', {})[mapId])) return hidePracticeOverlay();
   const guesses = game.player?.guesses || [], index = guesses.length - 1, spot = game.rounds[index], raw = guesses[index];
   if (!spot || !raw || raw.lat == null || guesses.length < (game.round || 0)) return hidePracticeOverlay(); // this round isn't guessed yet: nothing shown
   const past = spotHistory(spot.lat, spot.lng);
@@ -1669,7 +1714,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     el('n').max = Math.max(1, pool.length);
     el('n').value = pool.length ? shown : practiceCount;
     el('n-max').textContent = pool.length.toLocaleString();
-    el('export').disabled = !worst.length;
+    el('export').disabled = el('make').disabled = !worst.length;
     el('practice-note').textContent = bookmarked
       ? (pool.length ? `${count(pool.length, 'bookmarked round')} in ${scopeWords()}, as a map for the geoguessr map maker.` : `no bookmarked rounds in ${scopeWords()}. pick a round and hit bookmark (or press b).`)
       : below ? `${count(pool.length, 'round')} under ${formatInt(practiceBelow)} in ${scopeWords()}, as a map for the geoguessr map maker.${mode === 'all' ? ' pick a mode first to keep them apart.' : ''}`
@@ -2129,7 +2174,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     renderPractice(); // shows what's actually exported (a typo or 0 snaps back)
   };
 
-  el('export').onclick = () => { // map name: "NMPZ Worst 50 (11/01/26 - 11/30/26)": mode, source, rounds, then the dates of the first and last round in it (utc, in the format from options). the practice overlay recognizes it
+  const practiceMap = () => { // map name: "NMPZ Worst 50 (11/01/26 - 11/30/26)": mode, source, rounds, then the dates of the first and last round in it (utc, in the format from options). the practice overlay recognizes it
     const order = dateFmt === 'auto' ? new Intl.DateTimeFormat(undefined).formatToParts(new Date(2026, 10, 30)).map(part => part.type).filter(type => ['day', 'month', 'year'].includes(type)) : dateFmt === 'dmy' ? ['day', 'month', 'year'] : dateFmt === 'ymd' ? ['year', 'month', 'day'] : ['month', 'day', 'year'];
     const stamp = seconds => {
       const d = new Date(seconds * 1e3), two = x => String(x).padStart(2, '0'), part = { day: two(d.getUTCDate()), month: two(d.getUTCMonth() + 1), year: order[0] === 'year' ? d.getUTCFullYear() : two(d.getUTCFullYear() % 100) };
@@ -2138,9 +2183,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     const times = worst.map(round => round.time), source = practiceSource === 'below' ? 'Under ' + practiceBelow : practiceSource === 'bookmarked' ? 'Bookmarked' : 'Worst';
     const label = { moving: 'Moving', nm: 'NM', nmpz: 'NMPZ' }[mode] || 'All modes', dates = times.length ? `${stamp(Math.min(...times))} - ${stamp(Math.max(...times))}` : 'no rounds';
     const name = `${label} ${source} ${worst.length} (${dates})`;
-    download(`${name.replace(/\//g, '-')}.json`, { name,
-    customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
+    return { name: name.replace(/\//g, '-'), coordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) };
   };
+  el('export').onclick = () => { const { name, coordinates } = practiceMap(); download(`${name}.json`, { name, customCoordinates: coordinates }); };
+  el('make').onclick = () => { const { name, coordinates } = practiceMap(); send({ pt: 'makeMap', name, coordinates }); };
   el('backup').onclick = () => download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] });
   el('backup').disabled = !rounds.length;
   // csv: every round, or every duel, for spreadsheets (the json download is the one that loads back in)
@@ -2394,11 +2440,11 @@ const HTML = `
           <header class="pt-ch"><h3>practice map</h3><div class="pt-seg pt-sm"><button type="button" data-practice="worst">worst rounds</button><button type="button" data-practice="below">under a score</button><button type="button" data-practice="bookmarked">bookmarked</button></div></header>
           <p class="pt-note" id="pt-practice-note"></p>
           <div class="pt-row pt-practicebar"><label class="pt-field" id="pt-below-field" hidden><span class="pt-meta">under</span><input id="pt-below" type="number" value="2000" min="1" max="5000" step="100" aria-label="export rounds scoring under"></label><label class="pt-field"><input id="pt-n" type="number" value="50" min="1" aria-label="how many rounds"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
-            <button class="pt-btn pt-sm" type="button" id="pt-export">export map</button><div class="pt-pager" id="pt-pr-pages" hidden></div></div>
+            <button class="pt-btn pt-sm" type="button" id="pt-export">export map</button><button class="pt-btn pt-sm pt-sec" type="button" id="pt-make" title="creates the map in your geoguessr map maker and publishes it">create on geoguessr</button><div class="pt-pager" id="pt-pr-pages" hidden></div></div>
           <div id="pt-practice" data-list></div>
           <details class="pt-note pt-howto"><summary>how it works</summary>
-            <p>1. <b>export map</b>, then import the file in the geoguessr map maker. the map is named like <code>NMPZ Worst 50 (11/01/26 - 11/30/26)</code>: mode, source, rounds, then the dates of its first and last round (utc). the date order is a setting in options.</p>
-            <p>2. <b>keep that name</b> when you save the map. pinsight only recognizes a map by its name, so a renamed map plays normally with no overlay.</p>
+            <p>1. <b>create on geoguessr</b> makes and publishes the map in your account for you (a new map each time; delete old ones in your map maker). or <b>export map</b> and import the file in the geoguessr map maker yourself. the map is named like <code>NMPZ Worst 50 (11/01/26 - 11/30/26)</code>: mode, source, rounds, then the dates of its first and last round (utc). the date order is a setting in options.</p>
+            <p>2. maps pinsight creates are recognized by their id, so renaming them is fine. a map you import yourself is recognized by its name, so keep that name.</p>
             <p>3. play it as a normal solo game or challenge. after each guess, a card shows where you guessed on that same spot in your duels, with the time, the score and how that duel went. nothing shows before you guess.</p>
             <p>nothing is stored or uploaded for practice: it uses the duels already saved here and the game data geoguessr already sends your browser. a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
           </details>
