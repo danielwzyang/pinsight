@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.26.1
+// @version      1.27.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -974,7 +974,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
   let progressViewPicked = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
   let result = oneOf(prefs.result ?? prefs.duelResult, ['all', 'win', 'loss'], 'all'), opponent = oneOf(prefs.opponent ?? prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
-  let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst');
+  let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked', 'below'], 'worst');
+  let practiceBelow = Number.isInteger(prefs.below) && prefs.below > 0 ? prefs.below : 2000; // 'below' source: every round under this score
   let practiceCount = Number.isInteger(prefs.n) && prefs.n > 0 ? prefs.n : 50; // what you asked for; a smaller pool shows fewer without changing it
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games'); // shade days by how much you played, or by how they went
   // what you were doing when the dashboard was last rebuilt (a duel came in, a sync, a restore), so a rebuild doesn't
@@ -986,7 +987,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   if (Number.isInteger(kept.period?.back) && kept.period.back >= 0) period.back = kept.period.back;
   let tab = oneOf(kept.tab ?? prefs.tab, TABS, 'overview');
   let selectedGame = duelOf[kept.selectedGame] ? kept.selectedGame : '', selectedCountry = typeof kept.selectedCountry === 'string' ? kept.selectedCountry : '', selectedRound = null; // a duel deleted since: gone
-  const savePrefs = () => send({ pt: 'prefs', prefs: { period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric, progressView: progressViewPicked, practiceSource, calendarColors, n: practiceCount } });
+  const savePrefs = () => send({ pt: 'prefs', prefs: { period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric, progressView: progressViewPicked, practiceSource, calendarColors, n: practiceCount, below: practiceBelow } });
   // periods are in utc like geoguessr's own days and weeks: a day from 00:00 utc, a week from monday, a month from the 1st.
   // not geoguessr's ranked seasons (pinsight doesn't know their dates): a calendar month is the stand-in.
   // only the labels on duels and rounds are in your own time zone
@@ -1544,11 +1545,13 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
 
   // practice map, with the filters at the top (so one mode per map): your n worst rounds, or every round you bookmarked
   function renderPractice() {
-    const bookmarked = practiceSource === 'bookmarked';
-    const pool = bookmarked ? view.rounds.filter(round => bookmarks.has(roundKey(round))) : view.rounds;
+    const bookmarked = practiceSource === 'bookmarked', below = practiceSource === 'below';
+    const pool = bookmarked ? view.rounds.filter(round => bookmarks.has(roundKey(round))) : below ? view.rounds.filter(round => round.score < practiceBelow) : view.rounds;
     const shown = Math.min(practiceCount, pool.length); // never "50 of 27", but your 50 comes back with a bigger pool
-    worst = bookmarked ? pool : pool.slice().sort((a, b) => a.score - b.score).slice(0, shown);
-    el('n').closest('.pt-field').hidden = bookmarked;
+    worst = bookmarked ? pool : below ? pool.slice().sort((a, b) => a.score - b.score) : pool.slice().sort((a, b) => a.score - b.score).slice(0, shown);
+    el('n').closest('.pt-field').hidden = bookmarked || below;
+    el('below-field').hidden = !below;
+    el('below').value = practiceBelow;
     el('n').disabled = !pool.length;
     el('n').max = Math.max(1, pool.length);
     el('n').value = pool.length ? shown : practiceCount;
@@ -1556,6 +1559,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     el('export').disabled = !worst.length;
     el('practice-note').textContent = bookmarked
       ? (pool.length ? `${count(pool.length, 'bookmarked round')} in ${scopeWords()}, as a map for the geoguessr map maker.` : `no bookmarked rounds in ${scopeWords()}. pick a round and hit bookmark (or press b).`)
+      : below ? `${count(pool.length, 'round')} under ${formatInt(practiceBelow)} in ${scopeWords()}, as a map for the geoguessr map maker.${mode === 'all' ? ' pick a mode first to keep them apart.' : ''}`
       : `your worst rounds in ${scopeWords()}, as a map for the geoguessr map maker.${mode === 'all' ? ' pick a mode first to keep them apart.' : ''}`;
     renderPracticePage();
   }
@@ -2000,13 +2004,18 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     sortDir = sortBy === th.dataset.s ? -sortDir : 1; sortBy = th.dataset.s; tablePage = 0;
     renderCountryTable(); savePrefs();
   });
+  el('below').onchange = () => {
+    const n = Math.round(+el('below').value);
+    if (n > 0) { practiceBelow = n; savePrefs(); }
+    practicePage = 0; renderPractice();
+  };
   el('n').onchange = () => {
     const n = Math.round(+el('n').value);
     if (n > 0) { practiceCount = n; savePrefs(); }
     renderPractice(); // shows what's actually exported (a typo or 0 snaps back)
   };
 
-  el('export').onclick = () => download(`pinsight-${mode}-${practiceSource}-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · ${practiceSource === 'bookmarked' ? 'bookmarked' : 'worst'} · ${mode}`,
+  el('export').onclick = () => download(`pinsight-${mode}-${practiceSource === 'below' ? 'under' + practiceBelow : practiceSource}-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · ${practiceSource === 'bookmarked' ? 'bookmarked' : practiceSource === 'below' ? `under ${practiceBelow}` : 'worst'} · ${mode}`,
     customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
   el('backup').onclick = () => download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] });
   el('backup').disabled = !rounds.length;
@@ -2258,9 +2267,9 @@ const HTML = `
 
       <div class="pt-panel" role="tabpanel" id="pt-panel-practice" aria-labelledby="pt-tab-practice" hidden>
         <article class="pt-card">
-          <header class="pt-ch"><h3>practice map</h3><div class="pt-seg pt-sm"><button type="button" data-practice="worst">worst rounds</button><button type="button" data-practice="bookmarked">bookmarked</button></div></header>
+          <header class="pt-ch"><h3>practice map</h3><div class="pt-seg pt-sm"><button type="button" data-practice="worst">worst rounds</button><button type="button" data-practice="below">under a score</button><button type="button" data-practice="bookmarked">bookmarked</button></div></header>
           <p class="pt-note" id="pt-practice-note"></p>
-          <div class="pt-row pt-practicebar"><label class="pt-field"><input id="pt-n" type="number" value="50" min="1" aria-label="how many rounds"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
+          <div class="pt-row pt-practicebar"><label class="pt-field" id="pt-below-field" hidden><span class="pt-meta">under</span><input id="pt-below" type="number" value="2000" min="1" max="5000" step="100" aria-label="export rounds scoring under"></label><label class="pt-field"><input id="pt-n" type="number" value="50" min="1" aria-label="how many rounds"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
             <button class="pt-btn pt-sm" type="button" id="pt-export">export map</button><div class="pt-pager" id="pt-pr-pages" hidden></div></div>
           <div id="pt-practice" data-list></div>
         </article>
@@ -2372,6 +2381,7 @@ const CSS = `
 #pt .pt-panel{display:flex;flex-direction:column;gap:12px;padding-bottom:8px}
 
 #pt .pt-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#pt .pt-practicebar .pt-pager{margin-left:auto} /* page arrows sit at the right edge, like the other lists */
 #pt .pt-base{align-items:baseline;gap:12px}
 #pt .pt-foot2{justify-content:space-between;margin-top:auto}
 #pt .pt-field{display:flex;align-items:center;gap:8px}
