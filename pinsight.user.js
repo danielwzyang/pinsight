@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.28.0
+// @version      1.28.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -864,10 +864,10 @@ loadAccount(problem => {
   }, 4000);
 });
 // ---------- practice overlay ----------
-// playing a map exported from the practice tab (named "<nick> · worst · nm", see the export button): after you guess a
+// playing a map exported from the practice tab (named like pinsight_nmpz_worst_50_110126_113026, see the export button): after you guess a
 // round, a card shows where you guessed on that same spot before (duels and earlier practice runs), as dots around the
 // real location. nothing shows before you guess, so it never gives the spot away.
-const PRACTICE_NAME = /\s·\s(worst|bookmarked|under \d+)\s·\s/;
+const PRACTICE_NAME = /^pinsight_\w+_(worst|bookmarked|under\d+)_\d+_\d{6}_\d{6}$/;
 const practiceGames = {}; // game id → true / false (is it a pinsight practice map?). false is never fetched again
 const practiceSeen = new Set(); // `${gameId}:${round}` already recorded / drawn
 let practiceBusy = false, practiceShown = '';
@@ -941,7 +941,7 @@ async function practiceOverlayTick() {
   try {
     const game = await geoguessrGet(`https://www.geoguessr.com/api/v3/${page[1] === 'game' ? 'games' : 'challenges'}/${id}`);
     const name = game.mapName || game.map?.name || '';
-    if (practiceGames[id] === undefined) practiceGames[id] = PRACTICE_NAME.test(name) || name.startsWith(`${account.nick} · `);
+    if (practiceGames[id] === undefined) practiceGames[id] = PRACTICE_NAME.test(name);
     if (!practiceGames[id]) return hidePracticeOverlay();
     const guesses = game.player?.guesses || [], index = guesses.length - 1, spot = game.rounds?.[index], raw = guesses[index];
     if (!spot || !raw || raw.lat == null) return hidePracticeOverlay(); // not guessed yet: nothing shown
@@ -2108,8 +2108,13 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     renderPractice(); // shows what's actually exported (a typo or 0 snaps back)
   };
 
-  el('export').onclick = () => download(`pinsight-${mode}-${practiceSource === 'below' ? 'under' + practiceBelow : practiceSource}-${worst.length}.json`, { name: `${data.nick || 'pinsight'} · ${practiceSource === 'bookmarked' ? 'bookmarked' : practiceSource === 'below' ? `under ${practiceBelow}` : 'worst'} · ${mode}`,
+  el('export').onclick = () => { // map name: pinsight_<mode>_<source>_<count>_<first>_<last>, e.g. pinsight_nmpz_worst_50_110126_113026 (dates mm dd yy, utc, of the rounds in it). the practice overlay recognizes it
+    const stamp = seconds => { const d = new Date(seconds * 1e3), two = x => String(x).padStart(2, '0'); return two(d.getUTCMonth() + 1) + two(d.getUTCDate()) + two(d.getUTCFullYear() % 100); };
+    const times = worst.map(round => round.time), source = practiceSource === 'below' ? 'under' + practiceBelow : practiceSource;
+    const name = ['pinsight', mode, source, worst.length, times.length ? stamp(Math.min(...times)) : '000000', times.length ? stamp(Math.max(...times)) : '000000'].join('_');
+    download(`${name}.json`, { name,
     customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
+  };
   el('backup').onclick = () => download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] });
   el('backup').disabled = !rounds.length;
   // csv: every round, or every duel, for spreadsheets (the json download is the one that loads back in)
