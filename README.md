@@ -10,7 +10,7 @@ what's in it:
 - periods, all in utc: a day, a week (from monday), a month (from the 1st), 90 days or all. **‹ ›** step back through earlier days, weeks or months. clicking a day on the calendar or a row in the months table picks it as the period. these are calendar months, not geoguessr's ranked seasons
 - your mode rating and overall rating over time on one chart, plus avg score and your win rate over the last 20 duels. rating changes between logged duels (decay, or a duel pinsight missed) are shown dotted and never counted as a loss
 - win rate, rounds won, guessed first %, points vs your opponent per round, avg score, 4,500+ rate, 5ks, right-country rate
-- every round on a map, colored by how far off you were (5ks in gold). pick a duel (a row or a dot) and its rounds get numbered, the rest dim back, and its rounds show as a table like geoguessr's summary. pick a country and its rounds stay lit, with your guesses for it drawn in, and the panel lists them worst first. a round in focus shows both guesses (you mint, them pink), both scores, who guessed first, and the damage
+- every round on a map, colored by how far off you were (5ks in gold). pick a duel (a row or a dot) and the map shows only its rounds, numbered, with every guess drawn in, and the panel shows them as a table like geoguessr's summary. pick a country and the map shows only its rounds, and the panel lists them worst first. a round in focus shows both guesses (you mint, them pink), both scores, who guessed first, and the damage
 - hovering a row lights its dots, and hovering a dot lights its rows
 - keys: **← →** step through rounds, **↑ ↓** move through a list, **b** bookmarks, **esc** steps back one thing at a time
 - duel history with hp round by round
@@ -21,6 +21,7 @@ what's in it:
 - a notice after each duel that it was logged, with your rating change for the mode and overall
 - download everything as json (loads back in) or as csv (rounds or duels) for spreadsheets
 - a colorblind color option. your filters and tab are remembered
+- icons from [lucide](https://lucide.dev) (isc license)
 
 ### how it works
 - **local by default.** everything is saved in your browser through tampermonkey.
