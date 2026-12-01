@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.2
+// @version      1.30.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -805,11 +805,11 @@ async function makePracticeMap(name, coordinates) {
     // a stale one is refused ("VersionMismatch"). so each step reads the draft right before it, and tries again if the version moved
     const withFreshVersion = async send => {
       const seen = [];
-      for (let attempt = 1; attempt <= 5; attempt++) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
         const current = await read();
         seen.push(String(current.draft.version));
         try { return await send(current); }
-        catch (error) { if (!/VersionMismatch/.test(error.message) || attempt === 5) throw new Error(`${error.message} [versions tried: ${seen.join(', ')}]`); await new Promise(resolve => setTimeout(resolve, 1500 * attempt)); }
+        catch (error) { if (!/VersionMismatch/.test(error.message) || attempt === 2) throw new Error(`${error.message} [versions tried: ${seen.join(', ')}]`); await new Promise(resolve => setTimeout(resolve, 1500 * attempt)); }
       }
     };
     showNote('uploading the rounds…', escapeHtml(name), { id: 'mk', ms: 0 });
