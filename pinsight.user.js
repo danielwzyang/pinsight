@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.29.0
+// @version      1.29.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -885,13 +885,13 @@ const bearingTo = (lat1, lng1, lat2, lng2) => { // degrees clockwise from north,
 const COMPASS = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
 const formatKm = km => `${Math.round(km).toLocaleString()} km`;
 const ago = t => { const days = Math.floor((Date.now() / 1e3 - t) / 86400); return days < 1 ? 'today' : days === 1 ? 'yesterday' : days < 60 ? `${days}d ago` : `${Math.round(days / 30)}mo ago`; };
-const PRACTICE_CSS = `#pt-practice{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:260px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);
+const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:260px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);
   box-shadow:0 8px 24px -12px rgb(0 0 0/.6);pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
-#pt-practice .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}#pt-practice .dim{color:#8e909a;font-weight:400}
-#pt-practice svg{display:block;margin:8px auto 4px}#pt-practice .r{display:flex;justify-content:space-between;gap:12px;font-size:12px}
-#pt-practice .tab{font-variant-numeric:tabular-nums;text-align:right}#pt-practice .pos{color:#5fe8b0}#pt-practice .neg{color:#ff8ab4}
-#pt-practice.cb .pos{color:#3fa9ff}#pt-practice.cb .neg{color:#ff9330}`;
-const hidePracticeOverlay = () => { document.getElementById('pt-practice')?.remove(); practiceShown = ''; };
+#pt-seen .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}#pt-seen .dim{color:#8e909a;font-weight:400}
+#pt-seen svg{display:block;margin:8px auto 4px}#pt-seen .r{display:flex;justify-content:space-between;gap:12px;font-size:12px}
+#pt-seen .tab{font-variant-numeric:tabular-nums;text-align:right}#pt-seen .pos{color:#5fe8b0}#pt-seen .neg{color:#ff8ab4}
+#pt-seen.cb .pos{color:#3fa9ff}#pt-seen.cb .neg{color:#ff9330}`;
+const hidePracticeOverlay = () => { document.getElementById('pt-seen')?.remove(); practiceShown = ''; };
 
 // every duel round you played on this spot, newest first, with what the duel row knows about it
 function spotHistory(lat, lng) {
@@ -918,8 +918,8 @@ function drawPracticeOverlay(spot, guess, past) {
   const shown = past.slice(0, 4), last = shown[0];
   const lastCode = countryAt(last.lng, last.lat), lastName = lastCode ? new Intl.DisplayNames(['en'], { type: 'region' }).of(lastCode.toUpperCase()) : 'the sea';
   const delta = guess.score - last.score, tone = delta > 0 ? 'pos' : delta < 0 ? 'neg' : '';
-  const card = document.getElementById('pt-practice') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-practice' }));
-  if (!document.getElementById('pt-practice-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-practice-css', textContent: PRACTICE_CSS }));
+  const card = document.getElementById('pt-seen') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-seen' }));
+  if (!document.getElementById('pt-seen-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-seen-css', textContent: PRACTICE_CSS }));
   card.classList.toggle('cb', colorblind());
   card.innerHTML = `<div class="h"><span>you've been here</span><span class="dim">${past.length}×</span></div>
     <svg width="${SIZE}" height="${SIZE}" viewBox="0 0 ${SIZE} ${SIZE}" aria-label="where you guessed before, around the real spot">${rings}
@@ -943,7 +943,7 @@ function onGameResponse(game) {
   if (!past.length) return hidePracticeOverlay();
   const guess = { lat: raw.lat, lng: raw.lng, km: kmApart(spot.lat, spot.lng, raw.lat, raw.lng), score: raw.roundScoreInPoints ?? raw.roundScore?.amount ?? 0 };
   const key = `${game.token}:${index}`;
-  if (practiceShown !== key || !document.getElementById('pt-practice')) { practiceShown = key; drawPracticeOverlay(spot, guess, past); }
+  if (practiceShown !== key || !document.getElementById('pt-seen')) { practiceShown = key; drawPracticeOverlay(spot, guess, past); }
 }
 const GAME_URL = /\/api\/v3\/(?:games|challenges)\/[\w-]+(?:\?|$)/;
 function watchGameResponses() {
