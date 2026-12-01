@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.23.1
+// @version      1.23.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1329,12 +1329,12 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     el('cal-tag').textContent = `${mode === 'all' ? 'all modes' : mode} · every day · utc`;
     el('cal-sum').innerHTML = played.length ? `best <b>${best}</b> · <b>${played.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
   }
-  // the days in the period get an outline (a day, a week, a month; a longer period would outline everything)
+  // the days outside the period fade back (a day, a week, a month; a longer period leaves every day as it is)
   function markPeriodDays() {
-    const [first, last] = steppable() ? [view.since / DAY, Math.min(view.until, (utcToday() + 1) * DAY) / DAY] : [Infinity, -Infinity];
+    const [first, last] = steppable() ? [view.since / DAY, view.until / DAY] : [-Infinity, Infinity];
     root.querySelectorAll('#pt-cal i').forEach((cell, i, cells) => {
       const day = utcToday() - (cells.length - 1 - i);
-      cell.classList.toggle('pt-in', day >= first && day < last);
+      cell.classList.toggle('pt-out', day < first || day >= last);
     });
   }
   const setPeriod = next => { period = next; duelPage = tablePage = practicePage = 0; renderAll(); savePrefs(); };
@@ -1588,7 +1588,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     const xs = duel.rounds.map((_, i) => ((i + 1) / duel.rounds.length * HP_WIDTH).toFixed(1));
     return `<div class="pt-drow" data-game="${escapeHtml(duel.gameId)}" tabindex="0" role="button" title="show this duel on the map">
       <span class="pt-cname" title="${escapeHtml(duel.map)}">${when(duel.time)}<small>${count(duel.rounds.length, 'round')}${seconds ? ` · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : ''}</small></span>
-      <svg viewBox="0 0 160 32" preserveAspectRatio="none" class="pt-hp" aria-hidden="true">${xs.slice(0, -1).map(x => `<line x1="${x}" y1="0" x2="${x}" y2="31" class="pt-hptick"/>`).join('')}
+      <svg viewBox="0 0 160 32" class="pt-hp" aria-hidden="true">${xs.slice(0, -1).map(x => `<line x1="${x}" y1="0" x2="${x}" y2="31" class="pt-hptick"/>`).join('')}
         <line x1="0" y1="30.5" x2="${xs.at(-1)}" y2="30.5" class="pt-hp0"/><polyline points="${hpLine(duel, 'theirHp', xs)}" stroke="${palette.pink}"/><polyline points="${hpLine(duel, 'myHp', xs)}" stroke="${palette.mint}"/></svg>
       <span class="pt-opp">${ratingsVs(duel)}</span>
       <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
@@ -1865,11 +1865,18 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     if (!el('detail').classList.contains('pt-idle')) return deselect(), true;
     return send({ pt: 'close' }), true;
   };
-  // ↑ ↓ inside a list move between its rows (outside one, they scroll as usual)
+  // ↑ ↓ pick the previous / next row of a list, and the selection follows (like a list box). from the focused row, or
+  // else from the open tab's picked row; with neither, they scroll as usual
+  const ROW_KINDS = ['game', 'country', 'key', 'month'];
   const moveInList = (target, step) => {
-    const list = target.closest('[data-list]'), rows = list && [...list.querySelectorAll('[tabindex="0"]')], i = rows ? rows.indexOf(target) : -1;
+    const from = target.closest?.('[data-list] [tabindex="0"]') || root.querySelector('.pt-panel:not([hidden]) [data-list] .pt-on');
+    const list = from?.closest('[data-list]'), rows = list ? [...list.querySelectorAll('[tabindex="0"]')] : [], i = rows.indexOf(from);
     if (i < 0) return false;
-    rows[Math.max(0, Math.min(rows.length - 1, i + step))].focus();
+    const next = rows[Math.max(0, Math.min(rows.length - 1, i + step))], kind = ROW_KINDS.find(name => next.dataset[name] != null);
+    if (next === from || !kind) return true;
+    activate(next);
+    // picking can redraw the list (a new page, a new period): focus the row for the same thing in the list as it is now
+    el(list.id.slice(3)).querySelector(`[data-${kind}="${CSS.escape(next.dataset[kind])}"]`)?.focus();
     return true;
   };
   const onKey = event => {
@@ -2316,7 +2323,7 @@ const HTML = `
           <p class="pt-dnote" id="pt-dnote" hidden></p>
           <b>nothing picked</b>
           <p>pick a dot, a duel, a country or a round. the map, the lists and this panel all show it.</p>
-          <div class="pt-keys"><span><span class="pt-kbd">←</span><span class="pt-kbd">→</span></span>step through rounds<span><span class="pt-kbd">↑</span><span class="pt-kbd">↓</span></span>move through a list<span><span class="pt-kbd">b</span></span>bookmark a round<span><span class="pt-kbd">esc</span></span>step back</div>
+          <div class="pt-keys"><span><span class="pt-kbd">←</span><span class="pt-kbd">→</span></span>step through rounds<span><span class="pt-kbd">↑</span><span class="pt-kbd">↓</span></span>next / previous in a list<span><span class="pt-kbd">b</span></span>bookmark a round<span><span class="pt-kbd">esc</span></span>step back</div>
         </div></div>
       </div>
     </section>
@@ -2366,8 +2373,8 @@ const CSS = `
 
 /* layout */
 /* one screen, no page scroll: top bar, scope bar, then the views (tabs, scrolling on their own) beside the map + detail panel.
-   the map takes whatever width the views leave, so a bigger monitor means a bigger map */
-#pt .pt-app{position:absolute;inset:0;display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:12px;padding:16px 16px 16px}
+   capped in width and centered, so a big monitor gets margins, not stretched cards */
+#pt .pt-app{position:absolute;inset:0;max-width:1440px;margin:0 auto;display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:12px;padding:16px 16px 16px}
 #pt .pt-body{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(340px,1fr);gap:12px;min-height:0}
 #pt .pt-views{position:relative;display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0;container:views/inline-size}
 #pt .pt-scroller{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;outline:none;container-type:inline-size;margin-right:-6px;padding-right:2px}
@@ -2500,7 +2507,7 @@ const CSS = `
 #pt .pt-cal i.pt-mt::after{top:-1.5px;left:-1.5px;right:-1.5px;height:1px}
 #pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover{outline:1px solid var(--fg);outline-offset:1px}
 #pt .pt-cal .pt-today{outline:1px solid var(--subtle);outline-offset:1px}
-#pt .pt-cal i.pt-in{box-shadow:0 0 0 1.5px var(--accent);z-index:1} /* the days in the period */
+#pt .pt-cal i.pt-out{opacity:.3;filter:grayscale(1)} /* outside the period: faded, so the period stands out without a frame */
 /* how much you played: one neutral ramp, so it never reads as good / bad or as a mode */
 #pt .pt-l1{background:rgb(244 244 246/.16)!important}#pt .pt-l2{background:rgb(244 244 246/.32)!important}#pt .pt-l3{background:rgb(244 244 246/.54)!important}
 #pt .pt-l4{background:rgb(244 244 246/.82)!important}
@@ -2509,7 +2516,7 @@ const CSS = `
 /* lists: duels + countries share one row rhythm */
 #pt .pt-drow,#pt .pt-crow{display:grid;align-items:center;gap:12px;padding:8px;margin:0 -8px;border-radius:var(--r-inner);border-top:1px solid var(--line)}
 #pt .pt-drow:first-child,#pt .pt-crow:first-child{border-top-color:transparent}
-#pt .pt-drow{grid-template-columns:minmax(130px,1fr) minmax(120px,1.6fr) auto 44px;gap:16px;height:var(--drow-h);cursor:pointer}
+#pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 150px 48px;gap:16px;height:var(--drow-h);cursor:pointer}
 #pt :is(.pt-crow,tr)[data-country],#pt [data-key]{cursor:pointer}
 #pt :is(#pt-duels,#pt-recent){display:flex;flex-direction:column;min-height:calc(var(--rows,0) * var(--drow-h))} /* a full page tall whatever the filters in the card pick (see renderDuelPage) */
 #pt :is(#pt-duels,#pt-recent)>.pt-emptybox,#pt :is(#pt-best,#pt-worst)>.pt-emptybox{flex:1}
@@ -2540,7 +2547,7 @@ const CSS = `
 #pt .pt-rank{font-size:12px;color:var(--subtle);font-variant-numeric:tabular-nums}
 #pt .pt-meter{height:6px;border-radius:3px;background:var(--wash-2);overflow:hidden}
 #pt .pt-meter span{display:block;height:100%;border-radius:3px}
-#pt .pt-hp{width:100%;max-width:360px;height:32px;overflow:visible}
+#pt .pt-hp{width:160px;height:32px;overflow:visible}
 #pt .pt-hp0{stroke:var(--line-strong);stroke-width:1}
 #pt .pt-hptick{stroke:var(--line);stroke-width:1}
 #pt .pt-hp polyline{fill:none;stroke-width:1.75;vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}

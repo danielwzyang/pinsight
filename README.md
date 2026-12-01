@@ -12,7 +12,7 @@ what's in it:
 - win rate, rounds won, guessed first %, points vs your opponent per round, avg score, 4,500+ rate, 5ks, right-country rate
 - every round on a map, colored by how far off you were (5ks in gold). pick a duel (a row or a dot) and the map shows only its rounds, numbered, with every guess drawn in, and the panel shows them as a table like geoguessr's summary. pick a country and the map shows only its rounds, and the panel lists them worst first. a round in focus shows both guesses (you mint, them pink), both scores, who guessed first, and the damage
 - hovering a row lights its dots, and hovering a dot lights its rows
-- keys: **← →** step through rounds, **↑ ↓** move through a list, **b** bookmarks, **esc** steps back one thing at a time
+- keys: **← →** step through rounds, **↑ ↓** pick the next / previous duel, country or round in a list, **b** bookmarks, **esc** steps back one thing at a time
 - duel history with hp round by round
 - best and worst countries by right country, region, avg score, 4,500+, rounds won or points vs your opponent, and every country sorted by points lost, split into rounds where you missed the country and rounds where you had it but guessed far off
 - avg score by guess time, win rate by how your opponent's rating compares to yours, and how rounds go when you guess first vs when they do
