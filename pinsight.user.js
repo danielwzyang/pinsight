@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.22.1
+// @version      1.23.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -900,38 +900,64 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   });
 
   // ---------- state ----------
+  // two things drive every view:
+  // - scope: mode + period + duel filters (result, opponent). it decides what gets counted, everywhere
+  // - selection: a duel or a country (the context), and maybe one round in focus. it decides what gets highlighted,
+  //   everywhere, and never changes a number
+  // the only views that ignore part of the scope are the ones that pick it (mode pills, calendar, months) and the
+  // rating trajectory (a rating line over wins only means nothing); each says so with a scope tag
   const appId = Math.random(); // tells this dashboard apart from a newer one sharing the map
   let closed = false, mapNote = '', map, charts = {}, worst = [];
   // filters and views stick between opens (saved by the userscript); anything unknown falls back to the default
   const prefs = data.prefs && typeof data.prefs === 'object' ? data.prefs : {};
   const oneOf = (value, options, fallback) => options.includes(value) ? value : fallback;
-  let range = oneOf(prefs.range === 'season' ? 'month' : prefs.range, ['today', 'week', 'month', '90', 'all'], 'month'); // 'season' in versions before 1.22.1
+  const UNITS = ['day', 'week', 'month', '90', 'all'], TABS = ['overview', 'duels', 'countries', 'calendar', 'patterns', 'practice'];
+  const OLD_RANGE = { today: 'day', week: 'week', month: 'month', season: 'month', 90: '90', all: 'all' }; // prefs from before 1.23 ('season' before 1.22.1)
   let sortBy = oneOf(prefs.sortBy, ['name', 'n', 's', 'good', 'hit', 'region', 'lost', 'won'], 'lost'), sortDir = prefs.sortDir === -1 ? -1 : 1;
   let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
   let progressViewPicked = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
-  let duelResult = oneOf(prefs.duelResult, ['all', 'win', 'loss'], 'all'), duelOpponent = oneOf(prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
+  let result = oneOf(prefs.result ?? prefs.duelResult, ['all', 'win', 'loss'], 'all'), opponent = oneOf(prefs.opponent ?? prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst');
   let practiceCount = Number.isInteger(prefs.n) && prefs.n > 0 ? prefs.n : 50; // what you asked for; a smaller pool shows fewer without changing it
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games'); // shade days by how much you played, or by how they went
-  let monthBack = Number.isInteger(prefs.monthBack) && prefs.monthBack >= 0 && prefs.monthBack < 600 ? prefs.monthBack : 0; // with the range on 'month': how many months before this one
   // what you were doing when the dashboard was last rebuilt (a duel came in, a sync, a restore), so a rebuild doesn't
-  // throw you back to the top: scroll, the picked duel / round / day, and the pages. closeApp saves it
+  // throw you back: the period, the tab, scroll, the selection, and the pages. closeApp saves it. a reload starts fresh
   const kept = window.__pinsightState || {};
-  const keptDay = day => Number.isInteger(day) ? day : null;
-  let selectedGame = duelOf[kept.selectedGame] ? kept.selectedGame : '', selectedRound = null; // a duel deleted since: gone
-  let duelDay = typeof kept.duelDay === 'string' ? kept.duelDay : '', duelUtcDay = keptDay(kept.duelUtcDay); // duel history's day: a local day from its picker, or a utc day from the activity calendar
-  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, calendarColors, monthBack, n: practiceCount } });
-  // date ranges, in utc like geoguessr's own days and weeks: today (from 00:00 utc), the week (from monday 00:00 utc), the month (from the 1st).
-  // not geoguessr's ranked seasons (pinsight doesn't know their dates): a calendar month is the stand-in
-  // only the labels on duels and rounds (and searching them) are in your own time zone
-  const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
-  const utcWeekStart = () => { const now = new Date(); return (Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - (now.getUTCDay() + 6) % 7 * 864e5) / 1e3; };
+  // the period: a unit and how many of them back from now (0: the current one). a reload opens on the current one,
+  // since 'two days back' would point somewhere else tomorrow
+  let period = { unit: oneOf(kept.period?.unit ?? prefs.period ?? OLD_RANGE[prefs.range], UNITS, 'month'), back: 0 };
+  if (Number.isInteger(kept.period?.back) && kept.period.back >= 0) period.back = kept.period.back;
+  let tab = oneOf(kept.tab ?? prefs.tab, TABS, 'overview');
+  let selectedGame = duelOf[kept.selectedGame] ? kept.selectedGame : '', selectedCountry = typeof kept.selectedCountry === 'string' ? kept.selectedCountry : '', selectedRound = null; // a duel deleted since: gone
+  const savePrefs = () => send({ pt: 'prefs', prefs: { period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric, progressView: progressViewPicked, practiceSource, calendarColors, n: practiceCount } });
+  // periods are in utc like geoguessr's own days and weeks: a day from 00:00 utc, a week from monday, a month from the 1st.
+  // not geoguessr's ranked seasons (pinsight doesn't know their dates): a calendar month is the stand-in.
+  // only the labels on duels and rounds are in your own time zone
+  const DAY = 86400, utcToday = () => Math.floor(Date.now() / 864e5); // days since 1970, utc
+  const weekday = day => (new Date(day * 864e5).getUTCDay() + 6) % 7; // monday 0
   const monthStart = back => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1) / 1e3; }; // the 1st, utc, `back` months ago
-  const rangeStart = () => ({ today: utcDayStart(), week: utcWeekStart(), month: monthStart(range === 'month' ? monthBack : 0), 90: Date.now() / 1e3 - 90 * 86400, all: 0 }[range]);
-  const rangeEnd = () => range === 'month' && monthBack ? monthStart(monthBack - 1) : Infinity; // a past month stops where the next begins
-  const RANGE_TEXT = { today: ' today', week: ' this week', 90: ' in the last 90 days', all: '' };
-  const rangeText = () => range === 'month' ? (monthBack ? ` in ${utcFormat({ month: 'long', year: 'numeric' })(new Date(monthStart(monthBack) * 1e3))}` : ' this month') : RANGE_TEXT[range];
+  // [start, end) in seconds. the current period runs on (end: Infinity), so a duel that comes in now still counts
+  const periodBounds = ({ unit, back }) => {
+    const today = utcToday(), open = end => back ? end : Infinity;
+    if (unit === 'day') return [(today - back) * DAY, open((today - back + 1) * DAY)];
+    if (unit === 'week') { const monday = today - weekday(today) - 7 * back; return [monday * DAY, open((monday + 7) * DAY)]; }
+    if (unit === 'month') return [monthStart(back), open(monthStart(back - 1))];
+    return [unit === '90' ? Date.now() / 1e3 - 90 * DAY : 0, Infinity];
+  };
+  const steppable = () => ['day', 'week', 'month'].includes(period.unit);
+  const DATE_WORDS = utcFormat({ weekday: 'short', month: 'short', day: 'numeric' }), MONTH_YEAR = utcFormat({ month: 'short', year: 'numeric' }), UTC_SHORT = utcFormat({ month: 'short', day: 'numeric' });
+  // the period in a few words: for the stepper ('yesterday', 'nov 17 – 23') and for sentences ('this week', 'on nov 24')
+  const periodName = ({ unit, back } = period) => {
+    const [start] = periodBounds({ unit, back });
+    if (unit === 'day') return back === 0 ? 'today' : back === 1 ? 'yesterday' : DATE_WORDS(start * 1e3).toLowerCase();
+    if (unit === 'week') return back === 0 ? 'this week' : back === 1 ? 'last week' : `${UTC_SHORT(start * 1e3)} – ${UTC_SHORT((start + 6 * DAY) * 1e3)}`.toLowerCase();
+    if (unit === 'month') return back === 0 ? 'this month' : MONTH_YEAR(start * 1e3).toLowerCase();
+    return unit === '90' ? 'last 90 days' : 'all time';
+  };
+  const periodPhrase = () => ({ day: period.back > 1 ? ` on ${periodName()}` : ` ${periodName()}`, week: period.back > 1 ? ` in ${periodName()}` : ` ${periodName()}`,
+    month: period.back ? ` in ${periodName()}` : ' this month', 90: ' in the last 90 days', all: '' })[period.unit];
   const bookmarks = new Set(data.bookmarks || []), roundKey = round => `${round.gameId}:${round.time}`;
+  const roundOf = Object.fromEntries(rounds.map(round => [roundKey(round), round]));
   // one mode, or all of them pooled ('all': the overall rating stands in for the mode's). opens on your latest duel's mode;
   // one you pick sticks (in this tab) until your next duel
   const MODES = ['moving', 'nm', 'nmpz'], latestId = ratings.at(-1)?.gameId;
@@ -939,7 +965,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   mode ||= ratings.at(-1)?.mode || 'moving';
   const inMode = row => mode === 'all' || row.mode === mode;
   const modeWord = () => mode === 'all' ? '' : mode + ' '; // 'no ranked nm duels' / 'no ranked duels'
-  // what the filters at the top select; recomputed only when mode or range change
+  const filtered = () => result !== 'all' || opponent !== 'any';
+  const FILTER_WORDS = { win: 'wins', loss: 'losses', higher: 'vs higher rated', lower: 'vs lower rated' };
+  const filterPhrase = () => [FILTER_WORDS[result], FILTER_WORDS[opponent]].filter(Boolean).join(' ');
+  // what the scope selects; recomputed only when the scope changes
   let view = null;
 
   // ---------- charts ----------
@@ -978,8 +1007,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     return values.map((x, i) => (total += x - (i >= windowSize ? values[i - windowSize] : 0)) / Math.min(i + 1, windowSize));
   };
   const closeApp = () => {
-    if (rendered) window.__pinsightState = { mode, last: latestId, scroll: scroller.scrollTop, detailScroll: el('detail').scrollTop, selectedGame,
-      round: selectedRound && roundKey(selectedRound), pickedDay, duelDay, duelUtcDay, tablePage, duelPage };
+    if (rendered) window.__pinsightState = { mode, last: latestId, period, tab, scroll: scroller.scrollTop, detailScroll: el('detail').scrollTop, selectedGame, selectedCountry,
+      round: selectedRound && roundKey(selectedRound), tablePage, duelPage, practicePage };
     for (const c of Object.values(charts)) c.destroy(); // chart.js keeps resize observers alive otherwise
     charts = {};
     ['pts', 'lines', 'guesses', 'ring'].forEach(source => put(source, [])); // nothing left drawing while closed
@@ -1044,7 +1073,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   const readPalette = () => {
     palette = Object.fromEntries(['blue', 'lav', 'pink', 'peach', 'mint', 'yellow', 'gold'].map(name => [name, token('p-' + name)]));
     palette.fg = token('fg');
-    palette.modes = { moving: palette.peach, nm: palette.mint, nmpz: palette.pink, all: palette.lav };
+    palette.modes = Object.fromEntries([...MODES, 'all'].map(m => [m, token('mode-' + m)])); // never the player or good / bad colors
     ramp = [palette.pink, palette.peach, palette.yellow, palette.mint].map(hex => hex.match(/\w\w/g).map(x => parseInt(x, 16)));
   };
   // on a log scale of how far off you were: score falls exponentially with distance, so a linear score ramp spends most
@@ -1064,72 +1093,112 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   let mapRounds = [], mapPoints = []; // what the map shows now (point i = mapRounds[i])
 
   // ---------- rendering ----------
-  // renderAll: after a filter or theme change. every other control re-renders only the cards it affects.
+  // renderAll: after a scope or theme change. every other control re-renders only what it affects
   let rendered = false; // drawn at least once (with every card at its real height)
+  // the duel filters, read off a duel's rating row (every logged duel has one)
+  const gapOf = gameId => { // their rating minus yours going in
+    const duel = duelOf[gameId], rating = ratingOf[gameId];
+    if (duel) return opponentGap(duel);
+    return rating?.theirRating != null && rating.ratingBefore != null ? rating.theirRating - rating.ratingBefore : null;
+  };
+  const DUEL_FILTERS = {
+    all: () => true, win: rating => rating.win, loss: rating => !rating.win,
+    any: () => true, higher: rating => gapOf(rating.gameId) > 0, lower: rating => gapOf(rating.gameId) < 0,
+  };
   function renderAll() {
     if (!window.Chart || closed) return;
     readPalette(); colorCache.clear();
-    const since = rangeStart(), until = rangeEnd();
-    const inView = row => row.time >= since && row.time < until && inMode(row);
-    view = { since, until, rounds: rounds.filter(inView), ratings: ratings.filter(inView), duels: duels.filter(inView) };
+    const [since, until] = periodBounds(period);
+    const track = ratings.filter(rating => inMode(rating) && rating.time >= since && rating.time < until); // mode + period: the rating trajectory
+    const matching = track.filter(rating => DUEL_FILTERS[result](rating) && DUEL_FILTERS[opponent](rating)), ids = new Set(matching.map(rating => rating.gameId));
+    // a duel's rounds go with the duel, so one that runs past midnight stays whole
+    view = { since, until, track, ratings: matching, ids, rounds: rounds.filter(round => ids.has(round.gameId)), duels: duels.filter(duel => ids.has(duel.gameId)) };
     view.scores = view.rounds.map(round => round.score);
     view.countries = countryStats(view.rounds);
-    view.key = since + '|' + until + '|' + mode;
-    if (!mapNote) el('stat').textContent = `${count(new Set(view.rounds.map(round => round.gameId)).size, 'duel')} · ${count(view.rounds.length, 'round')}`;
-    renderMonthStepper();
+    view.key = `${since}|${until}|${mode}|${result}|${opponent}`;
+    if (!mapNote) el('stat').textContent = `${count(view.ratings.length, 'duel')} · ${count(view.rounds.length, 'round')}`;
+    dropStaleSelection();
+    renderScopeBar();
     renderRatingCard();
     renderKpis();
+    renderProgress();
     renderActivity();
-    renderDay();
-    renderMap();
+    renderMonths();
+    renderDuelList();
     renderBestWorst();
     renderCountryTable();
-    renderProgress();
-    renderMonths();
-    renderPractice();
-    renderDuelList();
     renderMore();
     renderFirst();
-    if (selectedRound && !selectedGame && !mapRounds.includes(selectedRound)) deselect(); // the new filters left it out
+    renderPractice();
+    renderMap();
     root.classList.remove('pt-loading');
     if (!rendered) { rendered = true; restoreKept(); }
   }
   // after the first draw: back to where you were before the rebuild
   function restoreKept() {
-    const round = kept.round && mapRounds.find(r => roundKey(r) === kept.round);
-    if (round) showRound(round); else if (selectedGame) showGame();
+    const round = kept.round && roundOf[kept.round];
+    if (round && view.ids.has(round.gameId)) { showRound(round); markSelection(); } else if (selectedGame || selectedCountry) showContext(false);
     el('detail').scrollTop = kept.detailScroll || 0;
     scroller.scrollTop = kept.scroll || 0;
   }
+  // a new scope keeps the selection while it's still in it; when it falls out, the detail panel says why
+  function dropStaleSelection() {
+    const gone = selectedGame && !view.ids.has(selectedGame) ? 'that duel'
+      : selectedCountry && !view.rounds.some(round => (round.country || '') === selectedCountry) ? countryName(selectedCountry)
+      : selectedRound && !view.ids.has(selectedRound.gameId) ? 'that round' : '';
+    if (!gone) return;
+    selectedGame = selectedCountry = ''; selectedRound = null;
+    showIdle(`${gone} isn't in ${scopeWords()}, so it was unpicked.`);
+  }
+  // the scope in words: 'nm duels this week, losses'
+  const scopeWords = () => `${modeWord()}duels${periodPhrase()}${filtered() ? `, ${filterPhrase()}` : ''}`;
+  // empty states all say the same two things: there's nothing yet (import), or nothing in this scope (and how to widen it)
+  const emptyText = () => !ratings.length ? 'no duels yet. hit import duels (top right) to grab your recent ones.' : `no ${scopeWords()}.`;
+  const scopeEmpty = () => emptyBox(emptyText() + (filtered() && ratings.length ? ' <button type="button" class="pt-link" data-act="clear">clear filters</button>' : ''));
 
-  // overview: the selected mode's own rating, plus every mode's current rating
+  // overview: the selected mode's own rating over the period
   const ratingAfter = rating => mode === 'all' ? rating.ratingAfter : rating.modeRatingAfter ?? rating.ratingAfter;
   const ratingBefore = rating => mode === 'all' ? rating.ratingBefore : rating.modeRatingBefore ?? rating.ratingBefore;
   const hasRating = rating => ratingAfter(rating) != null && ratingBefore(rating) != null; // bronze / silver duels have none
-  const currentModeRatings = {}; // each mode's latest rating, whatever the filters
-  for (const rating of ratings) if (rating.modeRatingAfter != null) currentModeRatings[rating.mode] = rating.modeRatingAfter;
   function renderRatingCard() {
-    const shown = view.ratings.filter(hasRating), last = shown.at(-1), lastChange = last ? ratingAfter(last) - ratingBefore(last) : 0;
+    const shown = view.track.filter(hasRating), last = shown.at(-1), change = last ? ratingAfter(last) - ratingBefore(shown[0]) : 0;
+    const wins = view.track.filter(rating => rating.win).length, overall = view.track.length && ratings.findLast(rating => rating.time < view.until && rating.ratingAfter != null);
     el('elo-title').textContent = mode === 'all' ? 'overall rating' : `${mode} rating`;
     el('elo-now').textContent = last ? formatInt(ratingAfter(last)) : '–';
-    el('elo-d').innerHTML = last ? `${arrow(lastChange)} last duel`
-      : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.'
-      : !ratings.length ? 'no duels yet. hit import duels (top right) to grab your recent ones.' : `no ranked ${modeWord()}duels${range === 'all' ? ' yet' : rangeText()}.`;
-    const midnight = utcDayStart(), today = ratings.filter(rating => inMode(rating) && rating.time >= midnight);
-    const ratedToday = today.filter(hasRating), wonToday = today.filter(rating => rating.win).length;
-    const todayChange = ratedToday.length ? ratingAfter(ratedToday.at(-1)) - ratingBefore(ratedToday[0]) : null;
-    el('elo-today').innerHTML = today.length
-      ? `today <b>${count(today.length, 'duel')}</b> · ${wonToday}–${today.length - wonToday}${todayChange == null ? '' : ` · <span class="${tone(todayChange)}">${signed(todayChange)}</span>`}`
-      : ratings.length ? 'no duels today' : '';
-    el('elo-modes').innerHTML = MODES.map(m =>
-      `<button class="pt-pill${mode === m ? ' pt-on' : ''}" data-pickmode="${m}" style="--k:${palette.modes[m]}" title="show ${m}"><span>${m}</span><b class="tabular">${currentModeRatings[m] != null ? formatInt(currentModeRatings[m]) : '–'}</b></button>`).join('');
-    const weekStart = utcWeekStart(), thisWeek = ratings.filter(rating => inMode(rating) && hasRating(rating) && rating.time >= weekStart); // whatever the range
-    const weekChange = thisWeek.length ? ratingAfter(thisWeek.at(-1)) - ratingBefore(thisWeek[0]) : 0;
+    el('elo-d').innerHTML = last ? `${arrow(change)} ${periodName()}` : view.track.length ? 'no rating yet. geoguessr only shows it from gold up.' : emptyText();
     el('elo-foot').innerHTML = stat('peak', shown.length ? formatInt(maxOf(shown.map(ratingAfter))) : '–') +
-      stat('this week', thisWeek.length ? signed(weekChange) : '–', thisWeek.length ? tone(weekChange) : '') +
-      (mode === 'all' ? stat('duels', formatInt(view.ratings.length)) // the big number already is the overall rating
-        : stat('overall rating', (last => last ? formatInt(last.ratingAfter) : '–')(ratings.findLast(rating => rating.ratingAfter != null)))); // across modes, as geoguessr shows it
+      stat('record', view.track.length ? `${wins}–${view.track.length - wins}` : '–') +
+      (mode === 'all' ? stat('duels', formatInt(view.track.length)) : stat('overall rating', overall ? formatInt(overall.ratingAfter) : '–')); // across modes, as geoguessr shows it
+    el('elo-tag').hidden = !filtered();
   }
+
+  // the scope bar. the mode pills pick the mode, so they show every mode: its rating at the end of the period and how it
+  // moved in it (the duel filters don't apply to a rating line)
+  const ratingAt = (m, until) => { // a mode's rating going into `until` ('all': the overall rating)
+    const value = rating => m === 'all' ? rating.ratingAfter : rating.modeRatingAfter;
+    for (let i = ratings.length - 1; i >= 0; i--) if (ratings[i].time < until && (m === 'all' || ratings[i].mode === m) && value(ratings[i]) != null) return value(ratings[i]);
+    return null;
+  };
+  function renderScopeBar() {
+    el('modes').innerHTML = [...MODES, 'all'].map(m => {
+      const list = ratings.filter(rating => (m === 'all' || rating.mode === m) && rating.time >= view.since && rating.time < view.until);
+      const after = m === 'all' ? rating => rating.ratingAfter : rating => rating.modeRatingAfter, before = m === 'all' ? rating => rating.ratingBefore : rating => rating.modeRatingBefore;
+      const rated = list.filter(rating => after(rating) != null && before(rating) != null), wins = list.filter(rating => rating.win).length;
+      const change = rated.length ? after(rated.at(-1)) - before(rated[0]) : null, now = ratingAt(m, view.until);
+      const title = `${m === 'all' ? 'every mode, with your overall rating' : m}${list.length ? ` · ${periodName()}: ${count(list.length, 'duel')}, ${wins}–${list.length - wins}` : ''}`;
+      return `<button type="button" class="pt-pill${mode === m ? ' pt-on' : ''}" role="radio" aria-checked="${mode === m}" data-pickmode="${m}" style="--k:${palette.modes[m]}" title="${title}">
+        <span>${m}</span><b class="tabular">${now != null ? formatInt(now) : '–'}</b>${change ? `<small class="tabular ${tone(change)}">${signed(change)}</small>` : ''}</button>`;
+    }).join('');
+    root.querySelectorAll('[data-unit]').forEach(button => button.classList.toggle('pt-on', button.dataset.unit === period.unit));
+    el('step').hidden = !steppable();
+    el('period-name').textContent = periodName();
+    el('older').disabled = periodBounds(period)[0] <= firstTime; // nothing older
+    el('newer').disabled = !period.back;
+    root.querySelectorAll('[data-result]').forEach(button => button.classList.toggle('pt-on', button.dataset.result === result));
+    root.querySelectorAll('[data-opp]').forEach(button => button.classList.toggle('pt-on', button.dataset.opp === opponent));
+    el('clear').hidden = !filtered();
+  }
+  const firstTime = Math.min(ratings[0]?.time ?? Infinity, rounds[0]?.time ?? Infinity); // both lists are in time order
 
   // overview: the numbers
   function renderKpis() {
@@ -1151,135 +1220,102 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     ].join('');
   }
 
-  // activity: streak + the last 26 weeks, in utc days like geoguessr's own streak. every mode and every date counts,
-  // so it doesn't depend on the filters: it's only redrawn when the day changes
-  const scoresByDay = {};
-  for (const round of rounds) (scoresByDay[Math.floor(round.time / 86400)] ??= []).push(round.score);
-  const daysPlayed = Object.keys(scoresByDay).map(Number).sort((a, b) => a - b);
-  let activityKey = null, pickedDay = keptDay(kept.pickedDay); // pickedDay: the utc day clicked in the calendar (null: today)
-  const duelsByDay = {};
-  for (const duel of duels) (duelsByDay[Math.floor(duel.time / 86400)] ??= []).push(duel);
+  // calendar tab: a year of days in this mode, and every month. both pick the period (a day, a month), so they show
+  // everything whatever the period; the streak counts every mode, like geoguessr's
+  const daysCache = {}; // mode → { utc day → { scores, duels } }
+  const daysOf = m => daysCache[m] ??= (() => {
+    const days = {}, at = time => days[Math.floor(time / DAY)] ??= { scores: [], duels: [] };
+    for (const round of rounds) if (m === 'all' || round.mode === m) at(round.time).scores.push(round.score);
+    for (const duel of duels) if (m === 'all' || duel.mode === m) at(duel.time).duels.push(duel);
+    return days;
+  })();
   const WEEKS_SHOWN = 53;
+  let activityKey = null;
   function renderActivity() {
-    const today = Math.floor(Date.now() / 864e5), key = `${today} ${calendarColors} ${palette.mint}`; // redrawn for a new day, the toggle, or the theme
-    if (key === activityKey) return;
+    const today = utcToday(), key = `${today} ${mode} ${calendarColors} ${palette.mint}`; // redrawn for a new day, the mode, the shading, or the theme
+    if (key !== activityKey) drawActivity(today, key);
+    markPeriodDays();
+  }
+  function drawActivity(today, key) {
     activityKey = key;
-    const start = today - 7 * WEEKS_SHOWN + 7 - new Date(today * 864e5).getUTCDay(); // a sunday, a year of columns back
-    const counts = daysPlayed.filter(day => day >= start).map(day => scoresByDay[day].length).sort((a, b) => a - b);
+    const days = daysOf(mode), start = today - 7 * WEEKS_SHOWN + 7 - new Date(today * 864e5).getUTCDay(); // a sunday, a year of columns back
+    const counts = Object.keys(days).map(Number).filter(day => day >= start).map(day => days[day].scores.length).sort((a, b) => a - b);
     const quantile = f => counts[Math.floor(f * (counts.length - 1))] || 1;
     const level = n => !n ? 0 : n <= quantile(.25) ? 1 : n <= quantile(.5) ? 2 : n <= quantile(.75) ? 3 : 4;
     let cells = '', lastMonth = -1;
     const months = []; // [column, label]
     for (let day = start; day <= today; day++) {
-      const scores = scoresByDay[day] || [], date = new Date(day * 864e5), column = (day - start) / 7 | 0;
+      const { scores = [], duels: dayDuels = [] } = days[day] || {}, date = new Date(day * 864e5), column = (day - start) / 7 | 0;
       // a stepped line where a month starts, left of it (the week before) and above it (the day before)
       const newMonth = other => date.getUTCMonth() !== new Date(other * 864e5).getUTCMonth();
       const edges = (column && newMonth(day - 7) ? ' pt-ml' : '') + (date.getUTCDay() && newMonth(day - 1) ? ' pt-mt' : '');
-      const dayDuels = duelsByDay[day] || [], wins = dayDuels.filter(duel => duel.win).length;
+      const wins = dayDuels.filter(duel => duel.win).length;
       // results: the day's win rate on the same pink → mint ramp as the map
       const shade = calendarColors === 'games' ? `pt-l${level(scores.length)}` : '', fill = !shade && dayDuels.length ? ` style="background:rgb(${rampAt(wins / dayDuels.length)})"` : '';
       const summary = scores.length ? `${dayDuels.length ? `${wins}–${dayDuels.length - wins} · ` : ''}${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}` : 'no games';
-      cells += `<i class="${shade}${edges}${day === today ? ' pt-today' : ''}"${fill}${scores.length || day === today ? ` data-day="${day}"` : ''} title="${WEEKDAY_DATE(date)} · ${summary}"></i>`;
+      const pickable = scores.length || day === today;
+      cells += `<i class="${shade}${edges}${day === today ? ' pt-today' : ''}"${fill}${pickable ? ` data-day="${day}" role="button" tabindex="-1" aria-label="${WEEKDAY_DATE(date)}: ${summary}"` : ''} title="${WEEKDAY_DATE(date)} · ${summary}"></i>`;
       if (date.getUTCDay() === 0 && date.getUTCMonth() !== lastMonth) {
         if (months.length && column - months.at(-1)[0] < 3) months.pop(); // too close: the newer month keeps its label
         months.push([column, MONTH(date).toLowerCase()]);
         lastMonth = date.getUTCMonth();
       }
     }
-    // streaks over every day ever played; today doesn't break it until it's over
+    // streaks over every day ever played, in any mode; today doesn't break it until it's over
+    const played = Object.keys(daysOf('all')).map(Number).filter(day => daysOf('all')[day].scores.length).sort((a, b) => a - b);
     let run = 0, best = 0;
-    daysPlayed.forEach((day, i) => { run = i && day === daysPlayed[i - 1] + 1 ? run + 1 : 1; best = Math.max(best, run); });
-    const current = daysPlayed.length && daysPlayed.at(-1) >= today - 1 ? run : 0;
+    played.forEach((day, i) => { run = i && day === played[i - 1] + 1 ? run + 1 : 1; best = Math.max(best, run); });
     el('cal').innerHTML = cells;
     el('cal-m').innerHTML = months.map(([column, label]) => `<span style="grid-column:${column + 1}">${label}</span>`).join('');
-    el('streak').textContent = current;
+    el('streak').textContent = played.length && played.at(-1) >= today - 1 ? run : 0;
     el('cal-key').hidden = calendarColors !== 'results';
-    el('cal-sum').innerHTML = daysPlayed.length ? `best <b>${best}</b> · <b>${daysPlayed.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
+    el('cal-tag').textContent = `${mode === 'all' ? 'all modes' : mode} · every day · utc`;
+    el('cal-sum').innerHTML = played.length ? `best <b>${best}</b> · <b>${played.filter(day => day >= today - 364).length}</b> days played this year` : 'play a ranked duel to start a streak.';
   }
+  // the days in the period get an outline (a day, a week, a month; a longer period would outline everything)
+  function markPeriodDays() {
+    const [first, last] = steppable() ? [view.since / DAY, Math.min(view.until, (utcToday() + 1) * DAY) / DAY] : [Infinity, -Infinity];
+    root.querySelectorAll('#pt-cal i').forEach((cell, i, cells) => {
+      const day = utcToday() - (cells.length - 1 - i);
+      cell.classList.toggle('pt-in', day >= first && day < last);
+    });
+  }
+  const setPeriod = next => { period = next; duelPage = tablePage = practicePage = 0; renderAll(); savePrefs(); };
+  const pickDay = cell => cell && setPeriod({ unit: 'day', back: utcToday() - +cell.dataset.day });
 
-  // one day from the calendar: the record, how the duels split across modes, and each mode's rating change
-  function renderDay() {
-    const today = Math.floor(Date.now() / 864e5), day = pickedDay ?? today; // today until another day is clicked
-    root.querySelectorAll('#pt-cal .pt-on').forEach(cell => cell.classList.remove('pt-on'));
-    root.querySelector(`#pt-cal [data-day="${day}"]`)?.classList.add('pt-on');
-    const dayDuels = duelsByDay[day] || [], wins = dayDuels.filter(duel => duel.win).length, scores = scoresByDay[day] || [];
-    const byMode = MODES.map(m => ({ m, list: dayDuels.filter(duel => duel.mode === m) }));
-    const modeChange = list => { // the mode's rating from before its first rated duel that day to after its last
-      const rated = list.map(duel => ratingOf[duel.gameId]).filter(r => r?.modeRatingAfter != null && r.modeRatingBefore != null);
-      return rated.length ? { change: rated.at(-1).modeRatingAfter - rated[0].modeRatingBefore, after: rated.at(-1).modeRatingAfter } : null;
-    };
-    // the same rows every day (a mode not played shows a dash), so clicking through days never changes the card's height
-    const row = (label, value) => `<div class="pt-dayrow"><span>${label}</span><b class="tabular">${value}</b></div>`;
-    const dash = '<span class="pt-dim">–</span>', date = WEEKDAY_DATE(day * 864e5).toLowerCase();
-    el('cal-day').innerHTML = `<div class="pt-dayhead"><b>${day === today ? 'today' : date}</b><span class="pt-meta">${day === today ? date : dayDuels.length ? count(dayDuels.length, 'duel') : 'no duels'}</span></div>` + [
-      row('record', dayDuels.length ? `${wins}–${dayDuels.length - wins}<span class="pt-dim"> · ${Math.round(100 * wins / dayDuels.length)}%</span>` : dash),
-      row('avg score', scores.length ? formatInt(mean(scores)) : dash),
-      row('guessed first', dayDuels.length ? firstShare(dayDuels.flatMap(duel => duel.rounds)) : dash),
-      `<div class="pt-modebar">${byMode.map(({ m, list }) => list.length ? `<span style="flex:${list.length};background:${palette.modes[m]}" title="${m}: ${count(list.length, 'duel')}"></span>` : '').join('')}</div>`,
-      ...byMode.map(({ m, list }) => {
-        const w = list.filter(duel => duel.win).length, r = modeChange(list);
-        return row(`<i class="pt-pin" style="background:${palette.modes[m]}${list.length ? '' : ';opacity:.35'}"></i>${m}${list.length ? `<span class="pt-dim tabular">${w}–${list.length - w}</span>` : ''}`,
-          !list.length ? dash : r ? `<span class="${tone(r.change)}">${signed(r.change)}</span><span class="pt-dim"> → ${formatInt(r.after)}</span>` : '<span class="pt-dim">no rating</span>');
-      }),
-    ].join('');
-  }
-  el('cal').addEventListener('click', event => {
-    const cell = event.target.closest('[data-day]');
-    if (!cell) return;
-    const day = +cell.dataset.day, today = Math.floor(Date.now() / 864e5);
-    if (day === (pickedDay ?? (duelUtcDay === today ? today : null))) { // the picked day again: unpick it, here and in duel history
-      pickedDay = null; renderDay(); return setUtcDay(null);
-    }
-    pickedDay = day === today ? null : day;
-    renderDay();
-    setUtcDay(day); // duel history follows the picked day
-  });
-
-  // the month picker: with the range on 'month', ‹ › step back through the months you have duels in
-  const firstTime = Math.min(ratings[0]?.time ?? Infinity, rounds[0]?.time ?? Infinity); // both lists are in time order
-  const MONTH_SHORT = utcFormat({ month: 'short', year: 'numeric' });
-  const monthName = back => MONTH_SHORT(new Date(monthStart(back) * 1e3));
-  function renderMonthStepper() {
-    el('month').hidden = range !== 'month';
-    el('month-name').textContent = monthName(monthBack);
-    root.querySelector('[data-mstep="1"]').disabled = monthStart(monthBack) <= firstTime; // nothing older
-    root.querySelector('[data-mstep="-1"]').disabled = !monthBack;
-  }
-  const setMonth = back => { range = 'month'; monthBack = Math.max(0, back); duelPage = tablePage = 0; highlightRange(); renderAll(); savePrefs(); };
-  // one row per month (utc) in this mode, newest first: click one to look at it
+  // every month (utc) in this mode, newest first: one picks it as the period
+  const monthName = back => MONTH_YEAR(new Date(monthStart(back) * 1e3)).toLowerCase();
   function renderMonths() {
     const now = new Date(), nowKey = now.getUTCFullYear() * 12 + now.getUTCMonth(), months = new Map();
     const bucket = time => { const d = new Date(time * 1e3), key = d.getUTCFullYear() * 12 + d.getUTCMonth(); return months.get(key) || (months.set(key, { back: nowKey - key, duels: [], scores: [] }), months.get(key)); };
     for (const rating of ratings) if (inMode(rating)) bucket(rating.time).duels.push(rating);
     for (const round of rounds) if (inMode(round)) bucket(round.time).scores.push(round.score);
-    el('months-meta').textContent = `${mode === 'all' ? 'all modes' : mode} · utc · click one to look at it`;
+    el('months-tag').textContent = `${mode === 'all' ? 'all modes' : mode} · every month · utc`;
     el('months').innerHTML = [...months.values()].sort((a, b) => a.back - b.back).map(({ back, duels: list, scores }) => {
       const won = list.filter(rating => rating.win).length, rated = list.filter(hasRating), end = rated.length ? ratingAfter(rated.at(-1)) : null;
       const change = rated.length ? end - ratingBefore(rated[0]) : null;
-      return `<tr data-month="${back}" tabindex="0" role="button" class="${range === 'month' && monthBack === back ? 'pt-on' : ''}" title="look at ${monthName(back)}">
+      return `<tr data-month="${back}" tabindex="0" role="button" class="${period.unit === 'month' && period.back === back ? 'pt-on' : ''}" title="look at ${monthName(back)}">
         <td>${monthName(back)}${back ? '' : ' <small class="pt-dim">now</small>'}</td><td class="pt-num">${formatInt(list.length)}</td>
         <td class="pt-num">${list.length ? `${won}–${list.length - won} <span class="pt-dim">${Math.round(100 * won / list.length)}%</span>` : '–'}</td>
         <td class="pt-num">${rated.length ? `${formatInt(ratingBefore(rated[0]))} → ${formatInt(end)} <span class="${tone(change)}">${signed(change)}</span>` : '<span class="pt-dim">–</span>'}</td>
         <td class="pt-num">${rated.length ? formatInt(maxOf(rated.map(ratingAfter))) : '<span class="pt-dim">–</span>'}</td>
         <td class="pt-num">${scores.length ? formatInt(mean(scores)) : '<span class="pt-dim">–</span>'}</td></tr>`;
-    }).join('') || '<tr><td colspan="6" class="pt-dim">no duels yet.</td></tr>';
+    }).join('') || `<tr><td colspan="6" class="pt-dim">${emptyText()}</td></tr>`;
   }
 
-  // map: every round as a dot colored by how far off you were (a focused duel only changes the map, not the stats).
-  // 5ks are gold; a picked duel's dots are bigger and carry their round number
+  // map: every round in scope as a dot colored by how far off you were. 5ks are gold. a context (a duel, a country) stays
+  // among the rest: its rounds first, everything else dimmed behind it and still clickable. a duel's dots carry their number
+  const contextRounds = () => selectedGame ? roundsOf[selectedGame] || [] : selectedCountry ? countryRounds() : [];
+  const countryRounds = () => view.rounds.filter(round => (round.country || '') === selectedCountry).sort((a, b) => a.score - b.score); // worst first
   function renderMap() {
-    // a picked duel stays among the rest: its rounds first (big, numbered), everything else in view dimmed behind it, still clickable
-    mapRounds = selectedGame ? [...(roundsOf[selectedGame] || []), ...view.rounds.filter(round => round.gameId !== selectedGame)] : view.rounds;
+    const context = contextRounds(), inContext = new Set(context);
+    mapRounds = context.length ? [...context, ...view.rounds.filter(round => !inContext.has(round))] : view.rounds;
     el('map-empty').hidden = !!mapRounds.length;
+    el('map-empty').firstChild.innerHTML = emptyText();
     mapPoints = mapRounds.map((round, i) => point([round.lng, round.lat],
-      { c: dotColor(round), g: round.score >= 5000 ? 1 : 0, ...(selectedGame ? round.gameId === selectedGame ? { n: round.number ?? i + 1 } : { d: 1 } : {}) }, i));
+      { c: dotColor(round), g: round.score >= 5000 ? 1 : 0, ...(!context.length ? {} : !inContext.has(round) ? { d: 1 } : selectedGame ? { n: round.number ?? i + 1 } : {}) }, i));
     put('pts', mapPoints); // the map can arrive after the charts; the sources simply fill in once it's there
     drawSelection();
-    renderGameChip();
-  }
-  function renderGameChip() {
-    el('gchip').hidden = !selectedGame;
-    if (selectedGame) el('gchip').innerHTML = `${(duel => duel ? when(duel.time) : 'duel')(duelOf[selectedGame])}<span aria-hidden="true">✕</span>`;
   }
 
   // countries: one pass over the rounds per country
@@ -1322,22 +1358,25 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
       .sort((a, b) => (metric.higherIsBetter ? 1 : -1) * (metric.get(b) - metric.get(a)) || b.n - a.n);
     const max = maxOf(ranked.map(metric.get), 1);
     // each bar is colored by its own value on the bad → good ramp (linear, like the bar's length), not by which list it's in
-    const row = (x, i, fill = metric.bar(metric.get(x), max), color = `rgb(${rampAt(fill)})`) => `<div class="pt-crow"><span class="pt-rank">${i + 1}</span>${flag(x.code)}
+    const row = (x, i, fill = metric.bar(metric.get(x), max), color = `rgb(${rampAt(fill)})`) => `<div class="pt-crow" ${countryAttrs(x.code)}><span class="pt-rank">${i + 1}</span>${flag(x.code)}
       <span class="pt-cname"><span class="pt-clip" title="${countryName(x.code)}">${countryName(x.code)}</span><small>${count(x.n, 'round')}</small></span>
       <span class="pt-meter"><span style="width:${100 * Math.min(1, fill)}%;background:${color}"></span></span><b class="tabular">${metric.format(metric.get(x))}</b></div>`;
     const bestCount = Math.min(5, Math.ceil(ranked.length / 2)); // split so a country never shows up in both lists
-    const none = emptyBox(view.rounds.length ? 'play a few rounds in a country and it shows up here.' : 'no rounds in these filters.');
+    const none = view.rounds.length ? emptyBox('play a few rounds in a country and it shows up here.') : scopeEmpty();
     el('best').innerHTML = ranked.slice(0, bestCount).map((x, i) => row(x, i)).join('') || none;
     // worst: only countries that are actually worse than the best list's weakest (one duel can make everything 100%)
     const bar = ranked[bestCount - 1] && metric.get(ranked[bestCount - 1]), worse = x => metric.higherIsBetter ? metric.get(x) < bar : metric.get(x) > bar;
     const worst = ranked.slice(bestCount).filter(worse).reverse().slice(0, 5);
     el('worst').innerHTML = worst.map((x, i) => row(x, i)).join('') || (ranked.length ? emptyBox('nothing stands out yet. play a few more rounds.') : none);
     el('minn').textContent = ranked.length ? `${metric.sub} · needs ${minRounds}+ rounds` : metric.sub;
+    markSelection();
   }
+  // a country anywhere in a list: click it to pick it (its rounds on the map, the rest dimmed)
+  const countryAttrs = code => code ? `data-country="${escapeHtml(code)}" tabindex="0" role="button" title="show ${countryName(code)} on the map"` : '';
 
   // the "every country" table: sortable, paged
-  let tableRows = [], tablePage = kept.tablePage | 0, duelRows = [], duelPage = kept.duelPage | 0, maxLost = 1;
-  const TABLE_PAGE_SIZE = 10, DUEL_PAGE_SIZE = 6;
+  let tableRows = [], tablePage = kept.tablePage | 0, duelRows = [], duelPage = kept.duelPage | 0, practicePage = kept.practicePage | 0, maxLost = 1;
+  const TABLE_PAGE_SIZE = 12, DUEL_PAGE_SIZE = 10, PRACTICE_PAGE_SIZE = 10;
   const SORT_KEYS = { name: x => countryName(x.code), n: x => -x.n, s: x => -x.avg, good: x => -x.good, hit: x => -(x.hit ?? -1), region: x => x.region ?? 1e9, lost: x => -x.lost, won: x => -(x.roundWin ?? -1) };
   function renderCountryTable() {
     const key = SORT_KEYS[sortBy];
@@ -1360,12 +1399,13 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   function renderTablePage() {
     tablePage = pager('cc-pages', tableRows.length, TABLE_PAGE_SIZE, tablePage, page => { tablePage = page; renderTablePage(); });
     const pageRows = tableRows.slice(tablePage * TABLE_PAGE_SIZE, (tablePage + 1) * TABLE_PAGE_SIZE);
-    el('cc').innerHTML = pageRows.map(x => `<tr><td><span class="pt-cell">${flag(x.code)}<span class="pt-clip" title="${countryName(x.code)}">${countryName(x.code)}</span></span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${formatInt(x.lostWrong)} · wrong region ${formatInt(x.lostRight)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / maxLost}%">${x.lostWrong ? `<span class="pt-sw-wrong" style="flex:${x.lostWrong}"></span>` : ''}${x.lostRight ? `<span class="pt-sw-right" style="flex:${x.lostRight}"></span>` : ''}</span></span><span class="pt-w tabular">${formatInt(x.lost)}</span></td>
+    el('cc').innerHTML = pageRows.map(x => `<tr ${countryAttrs(x.code)}><td><span class="pt-cell">${flag(x.code)}<span class="pt-clip" title="${countryName(x.code)}">${countryName(x.code)}</span></span></td><td class="pt-num">${x.n}</td><td class="pt-losttd" title="wrong country ${formatInt(x.lostWrong)} · wrong region ${formatInt(x.lostRight)}"><span class="pt-lost"><span class="pt-split" style="width:${100 * x.lost / maxLost}%">${x.lostWrong ? `<span class="pt-sw-wrong" style="flex:${x.lostWrong}"></span>` : ''}${x.lostRight ? `<span class="pt-sw-right" style="flex:${x.lostRight}"></span>` : ''}</span></span><span class="pt-w tabular">${formatInt(x.lost)}</span></td>
       <td class="pt-num"><span class="pt-bar" style="--v:${x.avg / 50}%"></span><span class="pt-w">${formatInt(x.avg)}</span></td><td class="pt-num">${Math.round(100 * x.good)}%</td>
       <td class="pt-num">${x.roundWin == null ? '<span class="pt-dim">–</span>' : Math.round(100 * x.roundWin) + '%'}</td>
       <td class="pt-num">${x.hit == null ? '–' : Math.round(100 * x.hit) + '%'}</td><td class="pt-num">${x.region == null ? '<span class="pt-dim">–</span>' : formatInt(x.region) + ' km'}</td></tr>`).join('') +
-      (tableRows.length ? '' : `<tr class="pt-emptyrow"><td colspan="8">${emptyBox('no rounds in these filters.')}</td></tr>`) +
+      (tableRows.length ? '' : `<tr class="pt-emptyrow"><td colspan="8">${scopeEmpty()}</td></tr>`) +
       (tableRows.length > TABLE_PAGE_SIZE ? '<tr class="pt-pad"><td colspan="8">&nbsp;</td></tr>'.repeat(TABLE_PAGE_SIZE - pageRows.length) : '');
+    markSelection();
   }
 
   // progress: one chart, rating or score
@@ -1375,12 +1415,14 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     root.querySelector('[data-prog="overall"]').hidden = allView;
     root.querySelector('[data-prog="rating"]').textContent = allView ? 'rating' : 'mode rating';
     root.querySelectorAll('[data-prog]').forEach(button => button.classList.toggle('pt-on', button.dataset.prog === progressView));
-    const { since, until, rounds: shownRounds, scores } = view, shown = view.ratings.filter(hasRating); // rating lines: rated duels only
+    // rating and win rate follow the trajectory (mode + period: a rating line over wins only means nothing); avg score takes the whole scope
+    const { since, until, track, rounds: shownRounds, scores } = view, shown = track.filter(hasRating); // rating lines: rated duels only
     const allModes = ratings.filter(rating => rating.time >= since && rating.time < until && rating.ratingAfter != null && rating.ratingBefore != null); // overall rating: every mode
-    const pointCount = { score: shownRounds.length, overall: allModes.length, winrate: view.ratings.length }[progressView] ?? shown.length;
+    const pointCount = { score: shownRounds.length, overall: allModes.length, winrate: track.length }[progressView] ?? shown.length;
     const empty = pointCount < 2;
     el('prog-empty').hidden = !empty; el('prog').style.visibility = empty ? 'hidden' : '';
-    el('prog-empty').firstChild.textContent = pointCount === 1 ? 'one more and there\'s a line to draw.' : progressView === 'score' ? 'no rounds in these filters.' : 'no ranked duels in these filters.';
+    el('prog-empty').firstChild.textContent = pointCount === 1 ? 'one more and there\'s a line to draw.' : emptyText();
+    el('prog-tag').hidden = !filtered() || progressView === 'score';
     const key = view.key + '|' + progressView;
     if (allView && progressView === 'rating') {
       // one point per rated duel (grouped into ≤ 400 buckets). a mode's line has points only at its own duels, and breaks where
@@ -1411,10 +1453,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
       chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, legend, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
         data: { labels: points.map(p => shortDate(p.rating.time)), datasets: [
           ...MODES.map(modeLine),
-          { ...line('overall', points.map(p => p.rating.ratingAfter), palette.lav), borderWidth: 2.5 }] } });
+          { ...line('overall', points.map(p => p.rating.ratingAfter), palette.modes.all), borderWidth: 2.5 }] } });
     } else if (progressView === 'winrate') { // rolling win rate over your last 20 duels in this mode
-      const windowSize = 20, points = thin(view.ratings.map((rating, i) => ({ rating, i })), 400); // every duel, rated or not
-      const rates = rollingMean(view.ratings.map(rating => rating.win ? 100 : 0), windowSize);
+      const windowSize = 20, points = thin(track.map((rating, i) => ({ rating, i })), 400); // every duel, rated or not
+      const rates = rollingMean(track.map(rating => rating.win ? 100 : 0), windowSize);
       const tooltip = { ...CHART_OPTIONS.plugins.tooltip, callbacks: { label: item => ` ${Math.round(item.parsed.y)}% of the last ${Math.min(points[item.dataIndex].i + 1, windowSize)} duels` } };
       chart('prog', key, { type: 'line', options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, tooltip },
         scales: axes('duels, oldest → newest', `win rate, last ${windowSize} duels`, { min: 0, max: 100, ticks: { ...CHART_OPTIONS.scales.y.ticks, callback: v => v + '%' } }) },
@@ -1456,24 +1498,26 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     el('n-max').textContent = pool.length.toLocaleString();
     el('export').disabled = !worst.length;
     el('practice-note').textContent = bookmarked
-      ? (pool.length ? `${count(pool.length, 'bookmarked round')}${mode === 'all' ? '' : ` in ${mode}`}, as a map for the geoguessr map maker.` : `no bookmarked ${modeWord()}rounds yet. click a dot on the map and hit ☆ bookmark.`)
-      : `your worst ${modeWord()}rounds, as a map for the geoguessr map maker.${mode === 'all' ? ' pick a mode first to keep them apart.' : ''}`;
+      ? (pool.length ? `${count(pool.length, 'bookmarked round')} in ${scopeWords()}, as a map for the geoguessr map maker.` : `no bookmarked rounds in ${scopeWords()}. pick a round and hit ☆ bookmark (or b).`)
+      : `your worst rounds in ${scopeWords()}, as a map for the geoguessr map maker.${mode === 'all' ? ' pick a mode first to keep them apart.' : ''}`;
+    renderPracticePage();
+  }
+  // the rounds that go into the map, worst first (bookmarks: newest first). each picks its round
+  function renderPracticePage() {
+    const list = practiceSource === 'bookmarked' ? worst.slice().reverse() : worst;
+    practicePage = pager('pr-pages', list.length, PRACTICE_PAGE_SIZE, practicePage, page => { practicePage = page; renderPracticePage(); });
+    el('practice').innerHTML = list.slice(practicePage * PRACTICE_PAGE_SIZE, (practicePage + 1) * PRACTICE_PAGE_SIZE).map(round => `<div class="pt-crow pt-rrow" data-key="${escapeHtml(roundKey(round))}" tabindex="0" role="button" title="show this round">
+      ${flag(round.country)}<span class="pt-cname"><span class="pt-clip">${countryName(round.country)}</span><small>${when(round.time)} · ${escapeHtml(round.mode)}</small></span>
+      <span class="pt-meta tabular">${formatInt(round.km)} km</span><b class="tabular">${round.score >= 5000 ? STAR : ''}${formatInt(round.score)}</b></div>`).join('')
+      || (practiceSource === 'bookmarked' && view.rounds.length ? emptyBox('no bookmarks here yet.') : scopeEmpty());
+    markSelection();
   }
 
   // duel history: hp by round. every duel fills the full width, one equal step per round (the duration is in the text);
   // hp drops where each round ends, and a faint tick marks every round boundary
   const opponentGap = duel => { const { mine, theirs } = ratingsOf(duel); return mine != null && theirs != null ? theirs - mine : null; }; // theirs minus yours
-  const DUEL_FILTERS = {
-    all: () => true, win: duel => duel.win, loss: duel => !duel.win,
-    any: () => true, higher: duel => opponentGap(duel) > 0, lower: duel => opponentGap(duel) < 0,
-  };
-  // one day (in your own time zone, like the dates on the rows): every duel in this mode that day, whatever the range at the top
-  const pad2 = n => String(n).padStart(2, '0');
-  const localDay = seconds => { const d = new Date(seconds * 1e3); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
   function renderDuelList() {
-    const onDay = duelUtcDay != null ? duel => Math.floor(duel.time / 86400) === duelUtcDay : duelDay ? duel => localDay(duel.time) === duelDay : null;
-    const pool = onDay ? duels.filter(duel => inMode(duel) && onDay(duel)) : view.duels;
-    duelRows = pool.filter(duel => DUEL_FILTERS[duelResult](duel) && DUEL_FILTERS[duelOpponent](duel)).reverse();
+    duelRows = view.duels.slice().reverse(); // newest first
     renderDuelPage();
   }
   function renderDuelPage() {
@@ -1486,21 +1530,19 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     el('duels').innerHTML = pageRows.map(duel => {
       const change = ratingChange(ratingOf[duel.gameId]), seconds = length(duel);
       const xs = duel.rounds.map((_, i) => ((i + 1) / duel.rounds.length * WIDTH).toFixed(1));
-      return `<div class="pt-drow${selectedGame === duel.gameId ? ' pt-on' : ''}" data-game="${escapeHtml(duel.gameId)}" tabindex="0" role="button" title="show this duel on the map">
+      return `<div class="pt-drow" data-game="${escapeHtml(duel.gameId)}" tabindex="0" role="button" title="show this duel on the map">
         <span class="pt-cname" title="${escapeHtml(duel.map)}">${when(duel.time)}<small>${count(duel.rounds.length, 'round')}${seconds ? ` · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : ''}</small></span>
         <svg viewBox="0 0 160 32" class="pt-hp" aria-hidden="true">${xs.slice(0, -1).map(x => `<line x1="${x}" y1="0" x2="${x}" y2="31" class="pt-hptick"/>`).join('')}
           <line x1="0" y1="30.5" x2="${xs.at(-1)}" y2="30.5" class="pt-hp0"/><polyline points="${hpLine(duel, 'theirHp', xs)}" stroke="${palette.pink}"/><polyline points="${hpLine(duel, 'myHp', xs)}" stroke="${palette.mint}"/></svg>
         <span class="pt-opp">${ratingsVs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
-    }).join('') ||
-      emptyBox(duelDay || duelUtcDay != null ? `no ${modeWord()}duels on ${el('dd').textContent}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${modeWord()}duels${rangeText()}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
-    // the card keeps a full page's height whatever the filters in it (wins, losses, a day, the last page) pick out,
-    // so the cards below never jump. only the filters at the top change it
-    el('duels').style.setProperty('--rows', Math.min(DUEL_PAGE_SIZE, Math.max(1, view.duels.length, duelRows.length)));
+    }).join('') || scopeEmpty();
+    el('duels').style.setProperty('--rows', Math.min(DUEL_PAGE_SIZE, Math.max(1, duelRows.length))); // a full page tall, so flipping to the last page doesn't jump
     if (focused) [...el('duels').querySelectorAll('[data-game]')].find(row => row.dataset.game === focused)?.focus({ preventScroll: true });
+    markSelection();
   }
 
-  // more: guess time and rating gap, for the filters at the top
+  // patterns: guess time, rating gap and guessing first, for the scope
   const xrow = (label, sub, fill, value) => `<div class="pt-crow pt-xrow"><span class="pt-cname"><span class="pt-clip">${label}</span><small>${sub}</small></span>
     <span class="pt-meter"><span style="width:${fill == null ? 0 : 100 * Math.min(1, Math.max(0, fill))}%;background:rgb(${rampAt(fill ?? 0)})"></span></span><b class="tabular${fill == null ? ' pt-dim' : ''}">${value}</b></div>`;
   const TIME_BUCKETS = [[0, 10, 'under 10 s'], [10, 20, '10–20 s'], [20, 40, '20–40 s'], [40, Infinity, '40 s or more']];
@@ -1541,7 +1583,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
       <tbody>${rows.map(([label, format, bold]) => `<tr><td class="pt-dim">${label}</td>${cells(format, bold)}</tr>`).join('')}</tbody></table>`;
   }
 
-  // ---------- selection: a round (click a dot) or a whole duel (click a duel) ----------
+  // ---------- selection: a context (a duel or a country) and maybe one round in focus ----------
   // one color per player everywhere a duel is drawn: you mint, them pink (the hp lines in duel history, the guess pins
   // and lines on the map, the dots in the round panel)
   const playerDot = who => `<i class="pt-pin pt-pin-${who}"></i>`;
@@ -1554,9 +1596,11 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     el('pinfo').innerHTML = html + closeButton;
     el('detail').scrollTop = 0; // a new pick starts at its top, not wherever the last one was scrolled
   };
+  // nothing picked: the hint, plus a line on why the last pick went, if it went on its own
+  const showIdle = (note = '') => { el('detail').classList.add('pt-idle'); el('dnote').textContent = note; el('dnote').hidden = !note; };
   const bookmarkButton = round => bookmarks.has(roundKey(round))
-    ? '<button class="pt-btn pt-sm pt-sec pt-marked" type="button" data-bookmark title="remove bookmark">★ bookmarked</button>'
-    : '<button class="pt-btn pt-sm pt-sec" type="button" data-bookmark title="save it for a practice map">☆ bookmark</button>';
+    ? '<button class="pt-btn pt-sm pt-sec pt-marked" type="button" data-bookmark title="remove bookmark (b)">★ bookmarked</button>'
+    : '<button class="pt-btn pt-sm pt-sec" type="button" data-bookmark title="save it for a practice map (b)">☆ bookmark</button>';
   function toggleBookmark(round) {
     const key = roundKey(round), on = !bookmarks.has(key);
     on ? bookmarks.add(key) : bookmarks.delete(key);
@@ -1570,11 +1614,11 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   };
   const clip = (html, title) => `<span class="pt-clip" title="${title}">${html}</span>`;
   const multiplierOf = duelRound => +(duelRound.multiplier || 1).toFixed(1);
-  // what a round did to the duel, from your side: 'dealt 750' / 'took 300' / 'tie'
   const damageCell = duelRound => { // '+479', '−1,064 ×2'
     const gap = duelRound.myScore - duelRound.theirScore, multiplier = multiplierOf(duelRound);
     return `<span class="${tone(gap)}">${gap ? (gap > 0 ? '+' : '−') + formatInt(Math.abs(gap) * multiplier) : '0'}</span>${multiplier > 1 ? `<span class="pt-dim pt-mult"> ×${multiplier}</span>` : ''}`;
   };
+  // what a round did to the duel, from your side: 'dealt 750' / 'took 300' / 'tie'
   const damageText = duelRound => {
     const gap = duelRound.myScore - duelRound.theirScore, damage = formatInt(Math.abs(gap) * multiplierOf(duelRound));
     return gap > 0 ? `<span class="pt-pos">dealt ${damage}</span>` : gap < 0 ? `<span class="pt-neg">took ${damage}</span>` : '<span class="pt-dim">tie</span>';
@@ -1599,20 +1643,23 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
       body += side('them', formatInt(duelRound.theirScore), theirKm, duelRound.first === 0, gap < 0)
         + `<p class="pt-meta pt-dmgline">${damageText(duelRound)}${gap && multiplierOf(duelRound) > 1 ? ` · ${formatInt(Math.abs(gap))} points × ${multiplierOf(duelRound)}` : ''}</p>`;
     }
+    const back = selectedGame ? 'all rounds' : selectedCountry ? `all of ${countryName(selectedCountry)}` : '';
     showPanel('round', `<div class="pt-phead"><div class="pt-ptitle">${flag(round.country)}${clip(countryName(round.country), countryName(round.country))}</div>
         <span class="pt-label">${round.number ? `round ${round.number} · ` : ''}${when(round.time)} · ${escapeHtml(round.mode)}</span></div>
-      <div class="pt-row pt-pactions">${selectedGame ? '<button type="button" class="pt-btn pt-sm pt-sec" data-unpick title="back to all rounds of this duel (esc)">‹ all rounds</button>' : ''}${bookmarkButton(round)}${gameLink(round.gameId)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">street view ↗</a></div>
+      <div class="pt-row pt-pactions">${back ? `<button type="button" class="pt-btn pt-sm pt-sec" data-unpick title="back to ${back} (esc)">‹ ${back}</button>` : ''}${bookmarkButton(round)}${gameLink(round.gameId)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">street view ↗</a></div>
       <div class="pt-vs${duelRound ? '' : ' pt-solo'}">${body}</div>`);
     drawSelection();
   }
-  // a whole duel: its numbers, then every round as a row (click one to pick it), like geoguessr's own summary
+  // a round as a row in the panel's tables: click it to put it in focus
+  const roundRowAttrs = round => round ? ` data-key="${escapeHtml(roundKey(round))}" tabindex="0" role="button" title="show this round"` : '';
+  // a whole duel: its numbers, then every round as a row, like geoguessr's own summary
   function showGame() {
     const duel = duelOf[selectedGame], change = ratingChange(ratingOf[selectedGame]), scores = (roundsOf[selectedGame] || []).map(round => round.score);
     if (!duel) return;
     const roundAt = Object.fromEntries((roundsOf[selectedGame] || []).map(round => [round.number, round]));
     const rows = duel.rounds.map((d, i) => {
       const round = roundAt[i + 1], better = d.myScore > d.theirScore ? 'me' : d.myScore < d.theirScore ? 'them' : '';
-      return `<tr${round ? ` data-round="${i + 1}" title="show this round"` : ''}><td class="pt-dim">${i + 1}</td>
+      return `<tr${roundRowAttrs(round)}><td class="pt-dim">${i + 1}</td>
         <td>${round ? `<span class="pt-cell" title="${countryName(round.country)}">${flag(round.country)}</span>` : '<span class="pt-dim" title="you didn\'t guess">–</span>'}</td>
         <td class="pt-num${better === 'me' ? ' pt-best' : ''}">${d.first === 1 ? firstBadge('me') : ''}${formatInt(d.myScore)}</td>
         <td class="pt-num${better === 'them' ? ' pt-best' : ''}">${d.first === 0 ? firstBadge('them') : ''}${formatInt(d.theirScore)}</td>
@@ -1625,94 +1672,101 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
         stat('guessed first', firstShare(duel.rounds)), stat('rating', signed(change), tone(change))].join('')}</div>
       <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>#</th><th></th><th class="pt-num">${playerDot('me')}you</th><th class="pt-num">${playerDot('them')}them</th><th class="pt-num" title="damage, + dealt and − taken">dmg</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   }
-  const renderGameSelection = () => { renderMap(); renderDuelPage(); };
-  // a dot and a duel row do the same thing: pick the duel (its rounds numbered on the map, the rest dimmed, its row lit in duel
-  // history) and, when you clicked a round, put that round in focus. a round with no duel row (older saves) is just itself
+  // a country: its numbers in this scope, then its rounds, worst first
+  function showCountry() {
+    const x = view.countries.find(country => country.code === selectedCountry), list = countryRounds(), percent = v => v == null ? '–' : Math.round(100 * v) + '%';
+    if (!x) return;
+    const rows = list.map(round => `<tr${roundRowAttrs(round)}><td>${shortDate(round.time)}</td>
+      <td class="pt-num">${round.score >= 5000 ? STAR : ''}${formatInt(round.score)}</td><td class="pt-num pt-dim">${formatInt(round.km)} km</td>
+      <td class="pt-num">${round.vs == null ? '<span class="pt-dim">–</span>' : `<span class="${tone(round.vs)}">${round.vs > 0 ? '+' : round.vs < 0 ? '−' : ''}${formatInt(Math.abs(round.vs))}</span>`}</td></tr>`).join('');
+    showPanel('game', `<div class="pt-phead"><div class="pt-ptitle">${flag(x.code)}${clip(countryName(x.code), countryName(x.code))}</div>
+        <span class="pt-label">${count(x.n, 'round')} · ${scopeWords()}</span></div>
+      <div class="pt-pstats">${[stat('avg score', formatInt(x.avg)), stat('4,500+', percent(x.good)), stat('right country', percent(x.hit)),
+        stat('region miss', x.region == null ? '–' : formatInt(x.region) + ' km'), stat('rounds won', percent(x.roundWin)), stat('points lost', formatInt(x.lost))].join('')}</div>
+      <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>worst first</th><th class="pt-num">score</th><th class="pt-num">off by</th><th class="pt-num" title="your score minus theirs">vs</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+  }
+  const showContext = (fly = true) => {
+    selectedGame ? showGame() : showCountry();
+    drawSelection();
+    if (fly) selectedGame ? focusGame() : focusCountry();
+  };
+  // a new context: every view shows it (the map dims the rest, its rows light up, duel history pages to it)
+  function setContext(game, country) {
+    selectedGame = game; selectedCountry = country; selectedRound = null;
+    const at = duelRows.findIndex(duel => duel.gameId === game);
+    if (at >= 0 && Math.floor(at / DUEL_PAGE_SIZE) !== duelPage) { duelPage = Math.floor(at / DUEL_PAGE_SIZE); renderDuelPage(); }
+    renderMap();
+  }
+  // the same thing again steps back
+  const selectGame = id => selectedGame === id && !selectedRound ? deselect() : (setContext(id, ''), showContext());
+  const selectCountry = code => selectedCountry === code && !selectedRound ? deselect() : (setContext('', code), showContext());
+  // a round: its context stays if it's in it (a duel's round, a country's round); otherwise its duel becomes the context.
+  // a round with no duel row (older saves) is just itself
   function pickRound(round) {
-    const had = selectedGame;
-    selectedRound = null;
-    if (duelOf[round.gameId]) {
-      selectedGame = round.gameId;
-      const at = duelRows.findIndex(duel => duel.gameId === round.gameId);
-      if (at >= 0) duelPage = Math.floor(at / DUEL_PAGE_SIZE); // its row on show, whichever page it's on
-      renderGameSelection();
-    } else if (had) { selectedGame = ''; renderGameSelection(); }
+    if (round === selectedRound) return deselect();
+    if (round.gameId !== selectedGame && !(selectedCountry && (round.country || '') === selectedCountry)) setContext(duelOf[round.gameId] ? round.gameId : '', '');
     showRound(round); focusRound(round);
   }
-  function selectGame(id) { // the same duel again: back to all rounds
-    selectedGame = selectedGame === id ? '' : id; selectedRound = null;
-    renderGameSelection();
-    if (!selectedGame) return deselect();
-    showGame();
-    revealMap();
-    focusGame();
-  }
-  // brings the map card into view under the sticky filter bar, unless it's already all there
-  function revealMap() {
-    const card = root.querySelector('.pt-mapcard').getBoundingClientRect(), view = scroller.getBoundingClientRect();
-    const top = view.top + filterBar.offsetHeight + 12;
-    if (card.top >= top && card.bottom <= view.bottom) return;
-    scroller.scrollBy({ top: card.top - top, behavior: 'smooth' });
+  // every row that stands for the selection lights up, wherever it is: duel rows, country rows, round rows
+  function markSelection() {
+    const key = selectedRound && roundKey(selectedRound);
+    root.querySelectorAll('[data-game],[data-country],[data-key]').forEach(row => row.classList.toggle('pt-on',
+      row.dataset.game ? row.dataset.game === selectedGame : row.dataset.country ? row.dataset.country === selectedCountry : row.dataset.key === key));
   }
   // both guesses of a round, as [lngLat, color]: each drawn on the short way round from the location
   const guessesOf = round => {
     const d = duelRoundOf(round);
     return [round.guessLat != null && [guessPoint(round), palette.mint], d?.theirLat != null && [[near(round.lng, d.theirLng), d.theirLat], palette.pink]].filter(Boolean);
   };
-  // the selected round gets a ring; its guesses (or, for a picked duel, every round's) get a pin and a line in that
-  // player's color, drawn under the dots so every dot stays clickable
+  // the focused round gets a ring; the context's guesses get a pin and a line in that player's color (a country: only
+  // yours, so you can see where your guesses for it land), drawn under the dots so every dot stays clickable
   function drawSelection() {
-    const round = selectedRound, shown = selectedGame ? roundsOf[selectedGame] || [] : round ? [round] : [];
-    put('ring', round ? [point([round.lng, round.lat], { c: round.score >= 5000 ? 'transparent' : dotColor(round), r: round.score >= 5000 ? (selectedGame ? 13 : 7.5) : selectedGame ? 10.5 : 6.5 })] : []);
+    const round = selectedRound, context = contextRounds(), shown = context.length ? context : round ? [round] : [];
+    const big = !!selectedGame; // a duel's dots are the numbered size
+    put('ring', round ? [point([round.lng, round.lat], { c: round.score >= 5000 ? 'transparent' : dotColor(round), r: round.score >= 5000 ? (big ? 13 : 7.5) : big ? 10.5 : 6.5 })] : []);
     const lines = [], pins = [];
     for (const r of shown) {
-      const focus = !selectedGame || !round || r === round;
-      for (const [lngLat, c] of guessesOf(r)) {
+      const focus = !context.length || !round || r === round, guesses = guessesOf(r);
+      for (const [lngLat, c] of selectedCountry && r !== round ? guesses.filter(([, c]) => c === palette.mint) : guesses) {
         lines.push({ type: 'Feature', properties: { c, o: focus ? .9 : .35, w: focus ? 2 : 1.25 }, geometry: { type: 'LineString', coordinates: [[r.lng, r.lat], lngLat] } });
         pins.push(point(lngLat, { c, r: focus ? 4.5 : 3.5 }));
       }
     }
     put('lines', lines); put('guesses', pins);
     renderLegend();
+    markSelection();
   }
-  // the legend follows what's drawn: the distance ramp for every round, a key for the players once a round or duel is picked
+  // the legend follows what's drawn: the distance ramp for every round, a key for the players once something is picked
   function renderLegend() {
-    const picked = selectedGame || selectedRound;
+    const picked = selectedGame || selectedCountry || selectedRound;
     el('legend').title = picked ? '' : 'how far off you were';
     el('legend').innerHTML = picked
-      ? `<span class="pt-meta">${playerDot('me')}your guess</span><span class="pt-meta">${playerDot('them')}their guess</span><span class="pt-meta"><i class="pt-pin pt-pin-loc"></i>location</span>`
+      ? `<span class="pt-meta">${playerDot('me')}your guess</span>${selectedCountry && !selectedRound ? '' : `<span class="pt-meta">${playerDot('them')}their guess</span>`}<span class="pt-meta"><i class="pt-pin pt-pin-loc"></i>location</span>`
       : `<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span>`;
   }
   // the duel row's entry for a round (scores, hp, multiplier, their guess)
   const duelRoundOf = round => round.number ? duelOf[round.gameId]?.rounds[round.number - 1] : null;
-  function deselect() { // one step back: round in a duel → the duel → nothing
-    if (selectedRound && selectedGame) { selectedRound = null; drawSelection(); showGame(); return focusGame(); }
-    el('detail').classList.add('pt-idle');
-    if (selectedGame) { selectedGame = ''; selectedRound = null; return renderGameSelection(); }
-    selectedRound = null;
-    drawSelection();
+  function deselect() { // one step back: a round in a context → the context → nothing
+    if (selectedRound && (selectedGame || selectedCountry)) { selectedRound = null; return showContext(); }
+    selectedGame = selectedCountry = ''; selectedRound = null;
+    showIdle();
+    renderMap();
   }
-  el('pinfo').addEventListener('click', event => {
-    if (event.target.closest('[data-unpick]')) deselect();
-    if (event.target.closest('[data-bookmark]') && selectedRound) toggleBookmark(selectedRound);
-    const row = event.target.closest('[data-round]'), round = row && (roundsOf[selectedGame] || []).find(r => r.number === +row.dataset.round);
-    if (round) { showRound(round); focusRound(round); }
-  });
-  // with a round or duel picked: ← → step through the rounds on the map (in time order), b bookmarks, esc steps back
-  // stepping with the keys: pan (never zoom) to a round whose location is off screen
-  // a picked round: the location and both guesses, centered, at a medium zoom (a country or two across), taking up the middle of the map.
-  // a picked duel: all its rounds and guesses
+  // the map's camera. stepping with the keys pans (never zooms) to a round whose location is off screen.
+  // a round: the location and both guesses, centered, at a medium zoom (a country or two across).
+  // a duel: all its rounds and guesses. a country: its rounds
   const roundPoints = round => [[round.lng, round.lat], ...guessesOf(round).map(([lngLat]) => lngLat)];
   const focusRound = round => fit(roundPoints(round), 4, .3);
   const focusGame = () => fit((roundsOf[selectedGame] || []).flatMap(roundPoints), 5, .08);
-  // a picked duel cycles overview → round 1 → … → last round → overview, both ways. otherwise: every round in time order,
-  // stopping at either end
+  const focusCountry = () => fit(countryRounds().map(round => [round.lng, round.lat]), 5, .15);
+  // ← →: a context cycles overview → its first round → … → its last → overview, both ways. otherwise every round in
+  // scope in time order, stopping at either end
   function stepRound(step) {
-    if (!selectedRound && !selectedGame) return false; // nothing picked: the keys belong to the page
-    const stops = selectedGame ? roundsOf[selectedGame] || [] : mapRounds, i = selectedRound ? stops.indexOf(selectedRound) : -1;
-    if (selectedGame) {
+    if (!selectedRound && !selectedGame && !selectedCountry) return false; // nothing picked: the keys belong to the page
+    const context = contextRounds(), stops = context.length ? context : mapRounds, i = selectedRound ? stops.indexOf(selectedRound) : -1;
+    if (context.length) {
       const count = stops.length + 1, next = ((i + 1 + step) % count + count) % count - 1; // -1: the overview
-      if (next < 0) { selectedRound = null; drawSelection(); showGame(); focusGame(); return true; }
+      if (next < 0) { selectedRound = null; showContext(); return true; }
       showRound(stops[next]); focusRound(stops[next]);
       return true;
     }
@@ -1720,21 +1774,45 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     if (next) { showRound(next); focusRound(next); }
     return true;
   }
-  // esc steps back one thing at a time: an open popup, then the picked round / duel, then closes pinsight
+  // the map and the lists light each other up: a row under the pointer (or focused) lights its dots, a dot lights its rows
+  let lit = [];
+  const lightDots = test => {
+    if (!map?.getSource('pts')) return;
+    for (const i of lit) map.setFeatureState({ source: 'pts', id: i }, { hover: false });
+    lit = test ? mapRounds.flatMap((round, i) => test(round) ? [i] : []) : [];
+    for (const i of lit) map.setFeatureState({ source: 'pts', id: i }, { hover: true });
+  };
+  const rowTest = row => !row ? null : row.dataset.game ? round => round.gameId === row.dataset.game
+    : row.dataset.country ? round => (round.country || '') === row.dataset.country : round => roundKey(round) === row.dataset.key;
+  const lightRows = round => {
+    root.querySelectorAll('.pt-lit').forEach(row => row.classList.remove('pt-lit'));
+    if (round) root.querySelectorAll(`.pt-views [data-game="${CSS.escape(round.gameId)}"],.pt-views [data-key="${CSS.escape(roundKey(round))}"],.pt-views [data-country="${CSS.escape(round.country || '-')}"]`)
+      .forEach(row => row.classList.add('pt-lit'));
+  };
+  // esc steps back one thing at a time: a popup, options, the focused round, the context, then closes pinsight
   const escape = () => {
     const info = root.querySelector('details.pt-info[open]');
     if (info) return info.removeAttribute('open'), true;
-    if (!el('ddpop').hidden) return setCalendarOpen(false), el('dd').focus(), true;
+    if (!el('opts').hidden) return setOptionsOpen(false), true;
     if (!el('detail').classList.contains('pt-idle')) return deselect(), true;
     return send({ pt: 'close' }), true;
+  };
+  // ↑ ↓ inside a list move between its rows (outside one, they scroll as usual)
+  const moveInList = (target, step) => {
+    const list = target.closest('[data-list]'), rows = list && [...list.querySelectorAll('[tabindex="0"]')], i = rows ? rows.indexOf(target) : -1;
+    if (i < 0) return false;
+    rows[Math.max(0, Math.min(rows.length - 1, i + step))].focus();
+    return true;
   };
   const onKey = event => {
     if (closed || root.classList.contains('pt-away') || event.ctrlKey || event.metaKey || event.altKey) return;
     if (event.key === 'Escape' && !el('syncpop').hidden) return; // the sync panel closes itself (userscript side)
     const typing = event.target.closest?.('input,textarea,select');
     if (typing && event.key !== 'Escape') return;
+    if (event.target.closest?.('[role=tablist]') && event.key !== 'Escape') return; // the tabs have their own keys
     const handled = event.key === 'Escape' ? (typing ? (event.target.blur(), scroller.focus({ preventScroll: true }), true) : escape())
       : event.key === 'ArrowLeft' || event.key === 'ArrowRight' ? stepRound(event.key === 'ArrowRight' ? 1 : -1)
+      : event.key === 'ArrowUp' || event.key === 'ArrowDown' ? moveInList(event.target, event.key === 'ArrowDown' ? 1 : -1)
       : event.key.toLowerCase() === 'b' && selectedRound && data.hotkey.toLowerCase() !== 'b' ? (toggleBookmark(selectedRound), true) : false;
     if (handled) { event.preventDefault(); event.stopPropagation(); }
   };
@@ -1748,112 +1826,99 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   });
 
   // ---------- controls ----------
-  const filterBar = root.querySelector('.pt-filterbar');
-  scroller.addEventListener('scroll', () => filterBar.classList.toggle('pt-stuck', scroller.scrollTop > filterBar.offsetTop - 1), { passive: true });
+  // auto import lives in options; the top bar only says so when it's off, since that's when it matters
   const showLogging = () => {
-    el('log').textContent = data.loggingOn ? 'auto import on' : 'auto import off';
-    el('log').title = data.loggingOn ? 'saves your ranked duels as you play. click to pause' : 'paused. click to turn it back on';
-    el('log').classList.toggle('pt-off', !data.loggingOn);
+    el('log').hidden = data.loggingOn;
+    root.querySelectorAll('[data-log]').forEach(button => button.classList.toggle('pt-on', button.dataset.log === String(+data.loggingOn)));
   };
+  const setLogging = on => { if (on !== data.loggingOn) { send({ pt: 'toggleLogging' }); data.loggingOn = on; } showLogging(); };
   showLogging();
+  el('log').onclick = () => setLogging(true);
+  root.querySelectorAll('[data-log]').forEach(button => button.onclick = () => setLogging(button.dataset.log === '1'));
   el('close').onclick = () => send({ pt: 'close' });
-  el('log').onclick = () => { send({ pt: 'toggleLogging' }); data.loggingOn = !data.loggingOn; showLogging(); };
   // a segmented control: one button per value, the picked one highlighted (starting with the current value)
   const segmented = (attribute, current, onPick) => {
     const buttons = root.querySelectorAll(`[${attribute}]`), highlight = value => buttons.forEach(button => button.classList.toggle('pt-on', button.getAttribute(attribute) === value));
     highlight(String(current));
     buttons.forEach(button => button.onclick = () => { highlight(button.getAttribute(attribute)); onPick(button.getAttribute(attribute)); });
   };
-  // new filters at the top: the lists start again from their first page
-  segmented('data-mode', mode, value => { mode = value; duelPage = tablePage = 0; renderAll(); });
-  const highlightRange = () => root.querySelectorAll('[data-range]').forEach(button => button.classList.toggle('pt-on', button.dataset.range === range));
-  segmented('data-range', range, value => { if (value === 'month' && range !== 'month') monthBack = 0; range = value; duelPage = tablePage = 0; renderAll(); savePrefs(); });
-  root.querySelectorAll('[data-mstep]').forEach(button => button.onclick = () => setMonth(monthBack + +button.dataset.mstep));
-  const pickMonth = row => { if (row) setMonth(+row.dataset.month); };
-  el('months').addEventListener('click', event => pickMonth(event.target.closest('[data-month]')));
-  el('months').addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { const row = event.target.closest('[data-month]'); if (row) { event.preventDefault(); pickMonth(row); } } });
+  // the scope: a new one starts every list from its first page
+  const rescope = change => { change(); duelPage = tablePage = practicePage = 0; renderAll(); savePrefs(); };
+  el('modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) rescope(() => { mode = pill.dataset.pickmode; }); };
+  // a unit picks its current period; the one that's already picked goes back to now
+  root.querySelectorAll('[data-unit]').forEach(button => button.onclick = () => setPeriod({ unit: button.dataset.unit, back: 0 }));
+  el('older').onclick = () => setPeriod({ ...period, back: period.back + 1 });
+  el('newer').onclick = () => setPeriod({ ...period, back: Math.max(0, period.back - 1) });
+  root.querySelectorAll('[data-result]').forEach(button => button.onclick = () => rescope(() => { result = button.dataset.result; }));
+  root.querySelectorAll('[data-opp]').forEach(button => button.onclick = () => rescope(() => { opponent = button.dataset.opp; }));
+  const clearFilters = () => rescope(() => { result = 'all'; opponent = 'any'; });
+  el('clear').onclick = clearFilters;
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
-  segmented('data-dres', duelResult, value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
-  segmented('data-dopp', duelOpponent, value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
-  segmented('data-calcolor', calendarColors, value => { calendarColors = value; renderActivity(); renderDay(); savePrefs(); });
-  segmented('data-practice', practiceSource, value => { practiceSource = value; renderPractice(); savePrefs(); });
+  segmented('data-calcolor', calendarColors, value => { calendarColors = value; renderActivity(); savePrefs(); });
+  segmented('data-practice', practiceSource, value => { practiceSource = value; practicePage = 0; renderPractice(); savePrefs(); });
   segmented('data-ccm', countryMetric, value => { countryMetric = value; renderBestWorst(); savePrefs(); });
-  // the day picker: a month calendar in a popover. days you played (in this mode) are shaded by how many duels; the rest can't be picked
-  const DAY_LABEL = dateFormat({ month: 'short', day: 'numeric' }), MONTH_LABEL = dateFormat({ month: 'long', year: 'numeric' });
-  const dayDate = key => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
-  let calMonth = null; // the first of the month on show
-  const UTC_DAY_LABEL = utcFormat({ month: 'short', day: 'numeric' });
-  const showDayFilter = label => {
-    el('dd').textContent = label || 'any day';
-    el('dd').title = duelUtcDay != null ? 'the day picked on the activity calendar (utc)' : 'show the duels from one day';
-    el('dd').classList.toggle('pt-on', !!label);
-    el('dd-clear').hidden = !label;
-    if (view) renderDuelList();
-  };
-  const setDay = key => { // a local day from the picker (or '' for any day)
-    duelDay = key; duelUtcDay = null; duelPage = 0;
-    if (pickedDay != null) { pickedDay = null; renderDay(); } // the activity calendar goes back to today: it no longer matches duel history
-    showDayFilter(key && DAY_LABEL(dayDate(key)));
-  };
-  function setUtcDay(day) { // a utc day from the activity calendar
-    duelUtcDay = day; duelDay = ''; duelPage = 0;
-    showDayFilter(day != null && UTC_DAY_LABEL(day * 864e5));
-  }
-  function renderCalendar() {
-    const counts = {};
-    for (const duel of duels) if (inMode(duel)) { const key = localDay(duel.time); counts[key] = (counts[key] || 0) + 1; }
-    const played = Object.keys(counts).sort(), most = maxOf(Object.values(counts), 1), today = localDay(Date.now() / 1e3);
-    const first = played[0] ? dayDate(played[0]) : new Date(), last = new Date();
-    const monthIndex = d => d.getFullYear() * 12 + d.getMonth(), y = calMonth.getFullYear(), m = calMonth.getMonth();
-    const start = new Date(y, m, 1 - new Date(y, m, 1).getDay()); // the sunday on or before the 1st
-    let cells = '';
-    for (let i = 0; i < 42; i++) {
-      const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i), key = localDay(d / 1e3), n = counts[key] || 0;
-      const cls = [d.getMonth() !== m && 'pt-out', key === today && 'pt-today', key === duelDay && 'pt-on', n && 'pt-has'].filter(Boolean).join(' ');
-      cells += `<button type="button" class="${cls}" data-day="${key}"${n ? ` style="--a:${(.2 + .55 * n / most).toFixed(2)}" title="${count(n, 'duel')}"` : ' disabled'}>${d.getDate()}</button>`;
+  segmented('data-cb', +data.colorblind, value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forgetCharts(); activityKey = null; renderAll(); });
+
+  // tabs (wai-aria tabs, activated on focus: every panel is already drawn). ← → home end move between them
+  const tabButtons = [...root.querySelectorAll('[role=tab]')], tabScroll = {}; // each tab keeps its own scroll position
+  function setTab(name, focus = false) {
+    tab = name;
+    for (const button of tabButtons) {
+      const on = button.dataset.tab === name;
+      button.setAttribute('aria-selected', on); button.tabIndex = on ? 0 : -1;
+      el('panel-' + button.dataset.tab).hidden = !on;
+      if (on && focus) button.focus();
     }
-    el('ddpop').innerHTML = `<div class="pt-calhead"><button type="button" class="pt-calnav" data-month="-1" aria-label="previous month"${monthIndex(calMonth) <= monthIndex(first) ? ' disabled' : ''}>‹</button>
-      <span>${MONTH_LABEL(calMonth).toLowerCase()}</span><button type="button" class="pt-calnav" data-month="1" aria-label="next month"${monthIndex(calMonth) >= monthIndex(last) ? ' disabled' : ''}>›</button></div>
-      <div class="pt-calgrid pt-calwd">${['s', 'm', 't', 'w', 't', 'f', 's'].map(x => `<span>${x}</span>`).join('')}</div><div class="pt-calgrid">${cells}</div>
-      <p class="pt-meta">${played.length ? `shaded: days you played ${modeWord()}duels` : `no ${modeWord()}duels yet`}</p>`;
+    scroller.scrollTop = tabScroll[name] || 0;
   }
-  const setCalendarOpen = open => {
-    el('ddpop').hidden = !open; el('dd').setAttribute('aria-expanded', open);
-    if (!open) return;
-    calMonth = duelDay ? dayDate(duelDay) : duelUtcDay != null ? new Date(duelUtcDay * 864e5 + 432e5) : new Date(); calMonth.setDate(1);
-    renderCalendar();
-    el('ddpop').classList.remove('pt-up'); // opens downward, unless that runs off the screen
-    if (el('ddpop').getBoundingClientRect().bottom > window.innerHeight - 8) el('ddpop').classList.add('pt-up');
+  setTab(tab);
+  el('tabs').onclick = event => { const button = event.target.closest('[role=tab]'); if (button) { setTab(button.dataset.tab); savePrefs(); } };
+  el('tabs').onkeydown = event => {
+    const i = tabButtons.findIndex(button => button.dataset.tab === tab), n = tabButtons.length;
+    const next = { ArrowRight: (i + 1) % n, ArrowLeft: (i - 1 + n) % n, Home: 0, End: n - 1 }[event.key];
+    if (next == null) return;
+    event.preventDefault(); setTab(tabButtons[next].dataset.tab, true); savePrefs();
   };
-  el('dd').onclick = () => setCalendarOpen(el('ddpop').hidden);
-  el('dd-clear').onclick = () => { setDay(''); setCalendarOpen(false); };
-  el('ddpop').onclick = event => {
-    const nav = event.target.closest('[data-month]'), day = event.target.closest('[data-day]');
-    if (nav && !nav.disabled) { calMonth.setMonth(calMonth.getMonth() + +nav.dataset.month); renderCalendar(); }
-    if (day && !day.disabled) { setDay(day.dataset.day); setCalendarOpen(false); el('dd').focus(); }
+  scroller.addEventListener('scroll', () => { tabScroll[tab] = scroller.scrollTop; }, { passive: true });
+
+  // options: a sheet over the views, opened from the top bar
+  function setOptionsOpen(open) {
+    el('opts').hidden = !open; el('gear').setAttribute('aria-expanded', open); el('gear').classList.toggle('pt-on', open);
+    (open ? el('opts').querySelector('button,[tabindex]') : el('gear')).focus({ preventScroll: true });
+  }
+  el('gear').onclick = () => setOptionsOpen(el('opts').hidden);
+  el('opts-close').onclick = () => setOptionsOpen(false);
+
+  // one set of rules for every row that stands for something, wherever it is: a duel picks the duel, a country picks
+  // the country, a round picks the round, a calendar day or a month picks the period. enter and space do the same
+  const activate = target => {
+    const row = target.closest('[data-game],[data-country],[data-key],[data-day],[data-month],[data-unpick],[data-bookmark],[data-act]');
+    if (!row) return false;
+    if (row.dataset.game) selectGame(row.dataset.game);
+    else if (row.dataset.country) selectCountry(row.dataset.country);
+    else if (row.dataset.key) { if (roundOf[row.dataset.key]) pickRound(roundOf[row.dataset.key]); }
+    else if (row.dataset.day) pickDay(row);
+    else if (row.dataset.month) setPeriod({ unit: 'month', back: +row.dataset.month });
+    else if (row.hasAttribute('data-unpick')) deselect();
+    else if (row.hasAttribute('data-bookmark')) toggleBookmark(selectedRound);
+    else if (row.dataset.act === 'clear') clearFilters();
+    return true;
   };
-  // a click outside closes it (a month arrow re-renders the calendar, so its button is gone from the page by now: not outside)
-  root.addEventListener('click', event => { if (!el('ddpop').hidden && event.target.isConnected && !event.target.closest('.pt-datewrap')) setCalendarOpen(false); });
-  if (duelDay) showDayFilter(DAY_LABEL(dayDate(duelDay))); else if (duelUtcDay != null) showDayFilter(UTC_DAY_LABEL(duelUtcDay * 864e5)); // kept from before a rebuild
-  segmented('data-cb', +data.colorblind, value => { root.classList.toggle('pt-cb', value === '1'); send({ pt: 'colorblind', on: value === '1' }); forgetCharts(); renderAll(); });
-  el('elo-modes').onclick = event => { const pill = event.target.closest('[data-pickmode]'); if (pill) root.querySelector(`[data-mode="${pill.dataset.pickmode}"]`).click(); };
-  // the chart's info button: a <details>, closed again by any click outside it
-  root.addEventListener('click', event => root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')));
-  el('gchip').onclick = () => selectGame(selectedGame);
-  // a duel row under the pointer (or focused) lights its dots on the map, so you can see where it was before you pick it
-  let lit = [];
-  const lightDuel = id => {
-    if (!map?.getSource('pts')) return;
-    for (const i of lit) map.setFeatureState({ source: 'pts', id: i }, { hover: false });
-    lit = id ? mapRounds.flatMap((round, i) => round.gameId === id ? [i] : []) : [];
-    for (const i of lit) map.setFeatureState({ source: 'pts', id: i }, { hover: true });
+  root.addEventListener('click', event => {
+    root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')); // the chart's info popup
+    if (!el('opts').hidden && !event.target.closest('#pt-opts,#pt-gear')) setOptionsOpen(false);
+    activate(event.target);
+  });
+  root.addEventListener('keydown', event => {
+    if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[role=button]:not(button)') && activate(event.target)) event.preventDefault();
+  });
+  const hoverRow = event => {
+    const row = event.target.closest?.('[data-game],[data-country],[data-key]');
+    lightDots(row && !row.closest('.pt-detail') && rowTest(row)); // the panel's own rows are already the bright ones
   };
-  el('duels').addEventListener('mouseover', event => lightDuel(event.target.closest('[data-game]')?.dataset.game));
-  el('duels').addEventListener('mouseleave', () => lightDuel(null));
-  el('duels').addEventListener('focusin', event => lightDuel(event.target.closest('[data-game]')?.dataset.game));
-  el('duels').addEventListener('focusout', () => lightDuel(null));
-  el('duels').addEventListener('click', event => { const row = event.target.closest('[data-game]'); if (row) selectGame(row.dataset.game); });
-  el('duels').addEventListener('keydown', event => { const row = event.target.closest('[data-game]'); if (row && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); selectGame(row.dataset.game); } });
+  for (const [type, handler] of [['mouseover', hoverRow], ['focusin', hoverRow], ['mouseleave', () => lightDots(null)], ['focusout', () => lightDots(null)]]) el('views').addEventListener(type, handler);
+  el('detail').addEventListener('mouseover', event => { const row = event.target.closest('[data-key]'); lightDots(row && rowTest(row)); });
+  el('detail').addEventListener('mouseleave', () => lightDots(null));
   root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { // click again to flip
     sortDir = sortBy === th.dataset.s ? -sortDir : 1; sortBy = th.dataset.s; tablePage = 0;
     renderCountryTable(); savePrefs();
@@ -2002,7 +2067,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
         newMap.addImage('pt-star', context.getImageData(0, 0, size, size), { pixelRatio: 2 });
       });
       const hover = id => {
-        if (shared.hover !== id) { if (shared.hover != null) setHover(shared.hover, false); if (id != null) setHover(id, true); shared.hover = id; }
+        if (shared.hover !== id) { if (shared.hover != null) setHover(shared.hover, false); if (id != null) setHover(id, true); shared.hover = id; shared.hovered?.(id); }
         newMap.getCanvas().style.cursor = id == null ? '' : 'pointer';
       };
       newMap.on('mousemove', event => hover(hit(event.point)?.id ?? null));
@@ -2010,7 +2075,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     } else { el('gmap').append(window.__pinsightMap.container); window.__pinsightMap.map.resize(); }
     map = window.__pinsightMap.map;
     window.__pinsightMap.app = appId;
-    window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : pickRound(mapRounds[i])); // the same dot again: one step back
+    window.__pinsightMap.pick = i => mapRounds[i] && pickRound(mapRounds[i]); // the same dot again: one step back
+    window.__pinsightMap.hovered = i => lightRows(mapRounds[i]);
     window.__pinsightMap.clear = () => { if (!el('detail').classList.contains('pt-idle')) deselect(); }; // the empty map: the same
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
@@ -2027,125 +2093,112 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
 // every control is 36px tall (30px when small); numbers come in three sizes (xl / lg / md)
 const HTML = `
 <div class="pt-loader" role="status"><span class="pt-spin"></span>loading your duels…</div>
-<div class="pt-scroller"><div class="pt-wrap">
+<div class="pt-app">
   <header class="pt-top">
     <div class="pt-brand"><span class="pt-logo">pinsight</span><span class="pt-slash">/</span><span id="pt-nick"></span></div>
     <div class="pt-row">
+      <button class="pt-chip pt-off" type="button" id="pt-log" title="pinsight isn't saving your duels as you play. click to turn it back on" hidden>auto import off</button>
       <div class="pt-syncwrap"><button class="pt-chip" id="pt-syncchip" aria-haspopup="dialog" aria-expanded="false"></button>
         <div class="pt-pop" id="pt-syncpop" role="dialog" aria-label="sync" hidden><header class="pt-ch"><h3>sync</h3><span class="pt-meta">optional</span></header><div class="pt-syncbox" id="pt-sync"></div></div></div>
-      <button class="pt-chip" id="pt-log"></button>
       <button class="pt-btn" type="button" id="pt-import" title="grabs your ranked duels from the last 3 months">import duels</button>
-      <button class="pt-iconbtn" id="pt-close" aria-label="close" title="close (\`)">✕</button>
+      <button class="pt-iconbtn" type="button" id="pt-gear" aria-haspopup="dialog" aria-expanded="false" aria-controls="pt-opts" aria-label="options" title="options">⚙</button>
+      <button class="pt-iconbtn" type="button" id="pt-close" aria-label="close" title="close (\`)">✕</button>
     </div>
   </header>
 
-  <div class="pt-filterbar">
-    <div class="pt-filters pt-row">
-      <div class="pt-seg"><button data-mode="moving">moving</button><button data-mode="nm">nm</button><button data-mode="nmpz">nmpz</button><button data-mode="all" title="every mode together, with your overall rating">all</button></div>
-      <button class="pt-chip pt-ccchip" id="pt-gchip" hidden title="clear duel"></button>
+  <div class="pt-scope" role="group" aria-label="what the dashboard counts">
+    <div class="pt-modes" id="pt-modes" role="radiogroup" aria-label="mode"></div>
+    <div class="pt-row pt-period">
+      <div class="pt-seg" role="group" aria-label="period"><button type="button" data-unit="day" title="one day, from 00:00 utc">day</button><button type="button" data-unit="week" title="from monday 00:00 utc">week</button><button type="button" data-unit="month" title="from the 1st of the month, utc">month</button><button type="button" data-unit="90">90d</button><button type="button" data-unit="all">all</button></div>
+      <div class="pt-seg pt-stepper" id="pt-step"><button type="button" id="pt-older" aria-label="earlier" title="earlier">‹</button><span class="pt-mname tabular" id="pt-period-name" aria-live="polite"></span><button type="button" id="pt-newer" aria-label="later" title="later">›</button></div>
     </div>
-    <div class="pt-row">
-      <span class="pt-meta tabular" id="pt-stat" role="status">loading…</span>
-      <div class="pt-seg pt-stepper" id="pt-month" hidden><button type="button" data-mstep="1" aria-label="previous month" title="previous month">‹</button><span class="pt-mname tabular" id="pt-month-name"></span><button type="button" data-mstep="-1" aria-label="next month" title="next month">›</button></div>
-      <div class="pt-seg"><button data-range="today" title="since 00:00 utc">today</button><button data-range="week" title="since monday 00:00 utc">week</button><button data-range="month" title="since the 1st of the month, utc">month</button><button data-range="90">90d</button><button data-range="all">all</button></div>
+    <div class="pt-row pt-dfilters">
+      <div class="pt-seg pt-sm" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div>
+      <div class="pt-seg pt-sm" role="group" aria-label="opponent"><button type="button" data-opp="any">any opponent</button><button type="button" data-opp="higher" title="opponents rated above you">higher rated</button><button type="button" data-opp="lower" title="opponents rated below you">lower rated</button></div>
+      <button class="pt-link" type="button" id="pt-clear" hidden>clear filters</button>
     </div>
   </div>
 
-  <section class="pt-section"><h2>overview</h2>
-    <div class="pt-ov">
-      <article class="pt-card">
-        <header class="pt-ch"><h3 id="pt-elo-title">ranked rating</h3><div class="pt-modes" id="pt-elo-modes"></div></header>
-        <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-elo-now">–</div><div class="pt-muted tabular" id="pt-elo-d"></div></div>
-        <p class="pt-meta tabular pt-todayline" id="pt-elo-today"></p>
-        <div class="pt-duo" id="pt-elo-foot"></div>
-      </article>
-      <article class="pt-card pt-kpis" id="pt-stats"></article>
-    </div>
-      <article class="pt-card">
-        <header class="pt-ch"><div class="pt-row pt-titled"><h3>progress</h3><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
-            <p>each point is one duel, spaced evenly rather than by date.</p>
-            <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details></div>
-          <div class="pt-seg pt-sm"><button data-prog="rating">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></header>
-        <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span>no ranked duels in these filters.</span></p></div>
-      </article>
-      <article class="pt-card">
-        <header class="pt-ch"><h3>months</h3><span class="pt-meta" id="pt-months-meta"></span></header>
-        <div class="pt-tablewrap pt-months"><table><thead><tr><th>month</th><th class="pt-num">duels</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the month">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-months"></tbody></table></div>
-      </article>
-      <article class="pt-card">
-        <header class="pt-ch"><h3>activity</h3><div class="pt-row"><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak. lines split months">all modes · utc days · click a day</span>
-          <div class="pt-seg pt-sm" title="shade days by how much you played, or by win rate"><button data-calcolor="games">games</button><button data-calcolor="results">results</button></div></div></header>
-        <div class="pt-actgrid">
-          <div class="pt-actcal">
-            <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-streak">0</div><div class="pt-muted">day streak</div></div>
-            <div><div class="pt-calm" id="pt-cal-m"></div><div class="pt-cal" id="pt-cal"></div></div>
-            <div class="pt-row pt-calfoot"><p class="pt-muted tabular" id="pt-cal-sum"></p>
-              <span class="pt-row pt-meta" id="pt-cal-key" hidden>0% won<span class="pt-ramp pt-ramp-sm"></span>100%</span></div>
-          </div>
-          <div class="pt-dayside" id="pt-cal-day"></div>
-        </div>
-      </article>
-  </section>
+  <div class="pt-body">
+    <section class="pt-views" id="pt-views" aria-label="stats">
+      <div class="pt-tabbar"><div class="pt-tabs" id="pt-tabs" role="tablist" aria-label="views">
+        <button type="button" role="tab" data-tab="overview" id="pt-tab-overview" aria-controls="pt-panel-overview">overview</button><button type="button" role="tab" data-tab="duels" id="pt-tab-duels" aria-controls="pt-panel-duels">duels</button><button type="button" role="tab" data-tab="countries" id="pt-tab-countries" aria-controls="pt-panel-countries">countries</button><button type="button" role="tab" data-tab="calendar" id="pt-tab-calendar" aria-controls="pt-panel-calendar">calendar</button><button type="button" role="tab" data-tab="patterns" id="pt-tab-patterns" aria-controls="pt-panel-patterns">patterns</button><button type="button" role="tab" data-tab="practice" id="pt-tab-practice" aria-controls="pt-panel-practice">practice</button>
+      </div><span class="pt-meta tabular pt-stat" id="pt-stat" role="status">loading…</span></div>
+      <div class="pt-scroller" tabindex="-1">
 
-  <section class="pt-section"><h2>duels</h2>
-    <article class="pt-card">
-      <header class="pt-ch"><h3>duel history</h3>
-        <div class="pt-row"><span class="pt-datewrap"><button class="pt-datebtn" id="pt-dd" type="button" aria-haspopup="dialog" aria-expanded="false" title="show the duels from one day">any day</button><button class="pt-dclear" id="pt-dd-clear" type="button" aria-label="clear the day" title="clear the day" hidden>✕</button>
-          <div class="pt-pop pt-calpop" id="pt-ddpop" role="dialog" aria-label="pick a day" hidden></div></span>
-        <div class="pt-seg pt-sm"><button data-dres="all">all</button><button data-dres="win">wins</button><button data-dres="loss">losses</button></div>
-        <div class="pt-seg pt-sm"><button data-dopp="any">any opponent</button><button data-dopp="higher" title="opponents rated above you">higher rated</button><button data-dopp="lower" title="opponents rated below you">lower rated</button></div>
-        <div class="pt-row pt-key"><i style="background:var(--p-mint)"></i><span class="pt-meta">you</span><i style="background:var(--p-pink)"></i><span class="pt-meta">them</span></div>
-        <div class="pt-pager" id="pt-duel-pages" hidden></div></div></header>
-      <div id="pt-duels"></div>
-    </article>
-  </section>
-
-  <section class="pt-section"><h2>map</h2>
-    <article class="pt-card pt-mapcard">
-      <div id="pt-mapbox">
-        <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
-        <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span>no rounds in these filters.</span></p>
-        <div class="pt-float pt-tl pt-row">
-          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span></div>
-        </div>
+      <div class="pt-panel" role="tabpanel" id="pt-panel-overview" aria-labelledby="pt-tab-overview">
+        <article class="pt-card">
+          <header class="pt-ch"><h3 id="pt-elo-title">ranked rating</h3><span class="pt-tag" id="pt-elo-tag" hidden title="a rating line over some of your duels means nothing, so this follows the mode and period only">all results</span></header>
+          <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-elo-now">–</div><div class="pt-muted tabular" id="pt-elo-d"></div></div>
+          <div class="pt-duo" id="pt-elo-foot"></div>
+        </article>
+        <article class="pt-card pt-kpis" id="pt-stats"></article>
+        <article class="pt-card">
+          <header class="pt-ch"><div class="pt-row pt-titled"><h3>progress</h3><details class="pt-info"><summary aria-label="about this chart" title="about this chart">i</summary><div class="pt-tip">
+              <p>each point is one duel, spaced evenly rather than by date.</p>
+              <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details>
+              <span class="pt-tag" id="pt-prog-tag" hidden title="a rating line over some of your duels means nothing, so this follows the mode and period only">all results</span></div>
+            <div class="pt-seg pt-sm"><button type="button" data-prog="rating">mode rating</button><button type="button" data-prog="overall">overall</button><button type="button" data-prog="score">avg score</button><button type="button" data-prog="winrate">win rate</button></div></header>
+          <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span></span></p></div>
+        </article>
       </div>
-      <div class="pt-detail pt-idle" id="pt-detail">
-        <div class="pt-pinfo" id="pt-pinfo"></div>
-        <div class="pt-dempty"><div class="pt-hint">
-          <b>nothing picked</b>
-          <p>click a dot on the map or a duel in duel history. you get the whole duel, and the round you clicked in focus.</p>
-          <div class="pt-keys"><span><span class="pt-kbd">←</span><span class="pt-kbd">→</span></span>step through rounds<span><span class="pt-kbd">b</span></span>bookmark a round<span><span class="pt-kbd">esc</span></span>close</div>
-        </div></div>
+
+      <div class="pt-panel" role="tabpanel" id="pt-panel-duels" aria-labelledby="pt-tab-duels" hidden>
+        <article class="pt-card">
+          <header class="pt-ch"><h3>duel history</h3>
+            <div class="pt-row"><div class="pt-row pt-key"><i class="pt-pin pt-pin-me"></i><span class="pt-meta">you</span><i class="pt-pin pt-pin-them"></i><span class="pt-meta">them</span></div>
+            <div class="pt-pager" id="pt-duel-pages" hidden></div></div></header>
+          <div id="pt-duels" data-list></div>
+        </article>
       </div>
-    </article>
-  </section>
 
-  <section class="pt-section"><h2>countries</h2>
-    <article class="pt-card">
-      <header class="pt-ch"><h3>best and worst countries by</h3><div class="pt-seg pt-sm"><button data-ccm="hit">right country</button><button data-ccm="region">region</button><button data-ccm="s">avg score</button><button data-ccm="good">4,500+</button><button data-ccm="won">rounds won</button><button data-ccm="vs">vs opponent</button></div>
-</header>
-      <p class="pt-meta" id="pt-minn"></p>
-      <div class="pt-bw"><div><div class="pt-label pt-bwh">best</div><div id="pt-best"></div></div><div><div class="pt-label pt-bwh">worst</div><div id="pt-worst"></div></div></div>
-    </article>
-    <div class="pt-grid">
-      <article class="pt-card pt-wide">
-        <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
-        <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="all the points you didn't get in this country, split into wrong country and wrong region">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="how often you beat your opponent's score">rounds won</th><th data-s="hit" class="pt-num">right country</th><th data-s="region" class="pt-num" title="how far off you usually are when you get the country right">region miss</th></tr></thead><tbody id="pt-cc"></tbody></table></div>
-      </article>
-    </div>
-  </section>
+      <div class="pt-panel" role="tabpanel" id="pt-panel-countries" aria-labelledby="pt-tab-countries" hidden>
+        <article class="pt-card">
+          <header class="pt-ch"><h3>best and worst by</h3><div class="pt-seg pt-sm"><button type="button" data-ccm="hit">right country</button><button type="button" data-ccm="region">region</button><button type="button" data-ccm="s">avg</button><button type="button" data-ccm="good">4,500+</button><button type="button" data-ccm="won">rounds won</button><button type="button" data-ccm="vs">vs opp</button></div></header>
+          <p class="pt-meta" id="pt-minn"></p>
+          <div class="pt-bw"><div><div class="pt-label pt-bwh">best</div><div id="pt-best" data-list></div></div><div><div class="pt-label pt-bwh">worst</div><div id="pt-worst" data-list></div></div></div>
+        </article>
+        <article class="pt-card">
+          <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
+          <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="all the points you didn't get in this country, split into wrong country and wrong region">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="how often you beat your opponent's score">won</th><th data-s="hit" class="pt-num" title="right country">country</th><th data-s="region" class="pt-num" title="how far off you usually are when you get the country right">region</th></tr></thead><tbody id="pt-cc" data-list></tbody></table></div>
+        </article>
+      </div>
 
-  <section class="pt-section"><h2>more</h2>
-    <div class="pt-grid pt-three">
-      <article class="pt-card"><header class="pt-ch"><h3>avg score by guess time</h3><span class="pt-meta" id="pt-gt-meta"></span></header><div id="pt-gt"></div></article>
-      <article class="pt-card"><header class="pt-ch"><h3>win rate by rating gap</h3><span class="pt-meta">their rating vs yours</span></header><div id="pt-gap"></div></article>
-      <article class="pt-card"><header class="pt-ch"><h3>who guessed first</h3><span class="pt-meta">the first guess starts the countdown</span></header><div id="pt-first"></div></article>
-    </div>
-  </section>
+      <div class="pt-panel" role="tabpanel" id="pt-panel-calendar" aria-labelledby="pt-tab-calendar" hidden>
+        <article class="pt-card">
+          <header class="pt-ch"><h3>activity</h3><div class="pt-row"><span class="pt-tag" id="pt-cal-tag" title="picks the period: shows every day whatever the period. days reset at midnight utc, like geoguessr's streak"></span>
+            <div class="pt-seg pt-sm" title="shade days by how much you played, or by win rate"><button type="button" data-calcolor="games">games</button><button type="button" data-calcolor="results">results</button></div></div></header>
+          <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-streak">0</div><div class="pt-muted">day streak <span class="pt-dim">· any mode</span></div></div>
+          <div><div class="pt-calm" id="pt-cal-m"></div><div class="pt-cal" id="pt-cal"></div></div>
+          <div class="pt-row pt-calfoot"><p class="pt-muted tabular" id="pt-cal-sum"></p>
+            <span class="pt-row pt-meta" id="pt-cal-key" hidden>0% won<span class="pt-ramp pt-ramp-sm"></span>100%</span></div>
+          <p class="pt-meta">click a day to look at just that day.</p>
+        </article>
+        <article class="pt-card">
+          <header class="pt-ch"><h3>months</h3><span class="pt-tag" id="pt-months-tag" title="picks the period: lists every month whatever the period"></span></header>
+          <div class="pt-tablewrap pt-months"><table><thead><tr><th>month</th><th class="pt-num">duels</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the month">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-months" data-list></tbody></table></div>
+        </article>
+      </div>
 
-  <section class="pt-section"><h2>options</h2>
-    <div class="pt-grid pt-optgrid">
-      <div class="pt-optcol">
+      <div class="pt-panel" role="tabpanel" id="pt-panel-patterns" aria-labelledby="pt-tab-patterns" hidden>
+        <article class="pt-card"><header class="pt-ch"><h3>avg score by guess time</h3><span class="pt-meta" id="pt-gt-meta"></span></header><div id="pt-gt"></div></article>
+        <article class="pt-card"><header class="pt-ch"><h3>win rate by rating gap</h3><span class="pt-meta">their rating vs yours</span></header><div id="pt-gap"></div></article>
+        <article class="pt-card"><header class="pt-ch"><h3>who guessed first</h3><span class="pt-meta">the first guess starts the countdown</span></header><div id="pt-first"></div></article>
+      </div>
+
+      <div class="pt-panel" role="tabpanel" id="pt-panel-practice" aria-labelledby="pt-tab-practice" hidden>
+        <article class="pt-card">
+          <header class="pt-ch"><h3>practice map</h3><div class="pt-seg pt-sm"><button type="button" data-practice="worst">worst rounds</button><button type="button" data-practice="bookmarked">bookmarked</button></div></header>
+          <p class="pt-note" id="pt-practice-note"></p>
+          <div class="pt-row pt-practicebar"><label class="pt-field"><input id="pt-n" type="number" value="50" min="1" aria-label="how many rounds"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
+            <button class="pt-btn pt-sm" type="button" id="pt-export">export map</button><div class="pt-pager" id="pt-pr-pages" hidden></div></div>
+          <div id="pt-practice" data-list></div>
+        </article>
+      </div>
+      </div>
+
+      <div class="pt-opts" id="pt-opts" role="dialog" aria-label="options" hidden>
+        <header class="pt-ch"><h3>options</h3><button class="pt-pclose" type="button" id="pt-opts-close" aria-label="close options" title="close (esc)">✕</button></header>
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>your data</h3></header>
           <div class="pt-set"><div><h3 id="pt-stored"></h3><p class="pt-note">saved in this browser. json loads back in, csv opens in a spreadsheet.</p></div>
             <div class="pt-row"><button class="pt-btn pt-sm pt-sec" type="button" id="pt-backup">json</button><button class="pt-btn pt-sm pt-sec" type="button" id="pt-csv-rounds" title="one row per round">rounds csv</button><button class="pt-btn pt-sm pt-sec" type="button" id="pt-csv-duels" title="one row per duel">duels csv</button></div></div>
@@ -2154,14 +2207,9 @@ const HTML = `
           <div class="pt-set"><div><h3>delete data in this browser</h3><p class="pt-note">clears this browser. your cloud copy stays, and sync now brings it back.</p></div>
             <button class="pt-btn pt-sm pt-danger-btn" type="button" id="pt-wipe">delete</button></div>
         </article>
-        <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>practice</h3><div class="pt-seg pt-sm"><button data-practice="worst">worst rounds</button><button data-practice="bookmarked">bookmarked</button></div></header>
-          <div class="pt-set"><div><h3>practice map</h3><p class="pt-note" id="pt-practice-note"></p></div>
-            <div class="pt-row"><label class="pt-field"><input id="pt-n" type="number" value="50" min="1"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
-            <button class="pt-btn pt-sm pt-sec" type="button" id="pt-export">export</button></div></div>
-        </article>
-      </div>
-      <div class="pt-optcol">
         <article class="pt-card pt-settings"><header class="pt-ch pt-sh"><h3>import</h3></header>
+          <div class="pt-set"><div><h3>auto import</h3><p class="pt-note">saves your ranked duels as you play, and picks up ones it missed.</p></div>
+            <div class="pt-seg pt-sm"><button type="button" data-log="1">on</button><button type="button" data-log="0">off</button></div></div>
           <div class="pt-set"><div><h3>import the last year</h3><p class="pt-note">goes back a year instead of 3 months. that's as far as geoguessr's activity feed goes.</p></div>
             <button class="pt-btn pt-sm pt-sec" type="button" id="pt-importall">import year</button></div>
           <div class="pt-set"><div><h3>duels that couldn't be read</h3><p class="pt-note" id="pt-broken-note"></p></div>
@@ -2173,17 +2221,36 @@ const HTML = `
           <div class="pt-set"><div><h3>keyboard shortcut</h3><p class="pt-note">opens and closes pinsight. click it, then press a key.</p></div>
             <button class="pt-btn pt-sm pt-sec pt-mono" type="button" id="pt-hotkey">\`</button></div>
           <div class="pt-set"><div><h3>colors</h3><p class="pt-note">colorblind swaps green and pink for blue and orange.</p></div>
-            <div class="pt-seg pt-sm"><button data-cb="0">default</button><button data-cb="1">colorblind</button></div></div>
+            <div class="pt-seg pt-sm"><button type="button" data-cb="0">default</button><button type="button" data-cb="1">colorblind</button></div></div>
         </article>
+        <footer class="pt-foot">
+          <p>made by <a href="https://www.geoguessr.com/user/62d815a0ed3393823c148f6b" target="_blank" rel="noopener">wz</a> with claude · questions or issues: wenzhong on discord</p>
+          <p>not affiliated with geoguessr</p>
+        </footer>
       </div>
-    </div>
-  </section>
-  <footer class="pt-foot">
-    <p>made by <a href="https://www.geoguessr.com/user/62d815a0ed3393823c148f6b" target="_blank" rel="noopener">wz</a> with claude</p>
-    <p>questions or issues: wenzhong on discord</p>
-    <p>not affiliated with geoguessr</p>
-  </footer>
-</div></div>`;
+    </section>
+
+    <section class="pt-mapcard" aria-label="map">
+      <div id="pt-mapbox">
+        <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
+        <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span></span></p>
+        <div class="pt-float pt-tl pt-row">
+          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span></div>
+        </div>
+      </div>
+      <div class="pt-detail pt-idle" id="pt-detail" aria-live="polite">
+        <div class="pt-pinfo" id="pt-pinfo"></div>
+        <div class="pt-dempty"><div class="pt-hint">
+          <p class="pt-dnote" id="pt-dnote" hidden></p>
+          <b>nothing picked</b>
+          <p>pick a dot, a duel, a country or a round. the map, the lists and this panel all show it.</p>
+          <div class="pt-keys"><span><span class="pt-kbd">←</span><span class="pt-kbd">→</span></span>step through rounds<span><span class="pt-kbd">↑</span><span class="pt-kbd">↓</span></span>move through a list<span><span class="pt-kbd">b</span></span>bookmark a round<span><span class="pt-kbd">esc</span></span>step back</div>
+        </div></div>
+      </div>
+    </section>
+  </div>
+</div>`;
+
 
 const CSS = `
 /* tokens */
@@ -2192,13 +2259,14 @@ const CSS = `
   --line:rgb(255 255 255/.09);--line-strong:rgb(255 255 255/.16);--map-land:#232329;--map-water:#141418;--map-border:#3a3a41;
   --fg:#f4f4f6;--muted:#c2c3ca;--subtle:#8e909a;
   --p-blue:#7ea6ff;--p-lav:#b49bff;--p-pink:#ff8ab4;--p-peach:#ffb56b;--p-mint:#5fe8b0;--p-yellow:#ffdf4d;--p-gold:#ffc61a;--miss-country:#ff9a4d;
+  --mode-moving:#7ea6ff;--mode-nm:#e3c08d;--mode-nmpz:#b49bff;--mode-all:#f4f4f6;
   --accent:#b49bff;--accent-hover:#c7b4ff;--accent-fg:#16122a;--pos:#5fe8b0;--wrong:#ff8ab4;
-  --r-card:12px;--r-inner:8px;--r-ctl:8px;--r-in:6px;--h:36px;--drow-h:56px;--sh:0 1px 2px rgb(0 0 0/.25),0 8px 24px -12px rgb(0 0 0/.6);
+  --bg-solid:#101014;--r-card:12px;--r-inner:8px;--r-ctl:8px;--r-in:6px;--h:36px;--drow-h:56px;--sh:0 1px 2px rgb(0 0 0/.25),0 8px 24px -12px rgb(0 0 0/.6);
   background:var(--bg);backdrop-filter:blur(14px) saturate(140%);color:var(--fg);font:400 14px/1.5 "Geist Variable",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
 #pt *{box-sizing:border-box}
 #pt :is(button,input,select,textarea){font-family:inherit;line-height:normal}
 #pt [hidden]{display:none!important}
-#pt.pt-cb{--p-mint:#3fa9ff;--p-pink:#ff9330;--pos:#3fa9ff;--wrong:#ff9330;--miss-country:#b49bff} /* colorblind: blue/orange instead of mint/pink */
+#pt.pt-cb{--p-mint:#3fa9ff;--p-pink:#ff9330;--pos:#3fa9ff;--wrong:#ff9330;--miss-country:#b49bff;--mode-moving:#c3cedb} /* colorblind: blue/orange instead of mint/pink (and moving off blue) */
 #pt.pt-away{visibility:hidden;pointer-events:none;backdrop-filter:none;opacity:0} /* opacity: nothing inside can show, whatever its own visibility says */
 #pt.pt-away *,#pt.pt-away *::before,#pt.pt-away *::after{visibility:hidden!important} /* maplibre's attribution sets visibility:visible, which beats an inherited hidden */
 #pt .pt-loader{display:none;position:absolute;z-index:30;top:50%;left:50%;transform:translate(-50%,-50%);align-items:center;gap:10px;height:var(--h);padding:0 16px;
@@ -2206,10 +2274,10 @@ const CSS = `
 #pt.pt-failed .pt-loader{display:flex;flex-direction:column;align-items:flex-start;gap:4px;height:auto;max-width:440px;padding:14px 16px;color:var(--fg)}
 #pt.pt-failed .pt-loader small{font-size:12px;font-weight:400;color:var(--subtle)}
 /* loading: every card is a shimmering placeholder of its real size */
-#pt.pt-loading .pt-section{pointer-events:none}
-#pt.pt-loading .pt-section .pt-card>*{visibility:hidden}
-#pt.pt-loading .pt-section .pt-card{background:linear-gradient(100deg,var(--surface) 35%,var(--raised) 50%,var(--surface) 65%) 0 0/300% 100%;animation:pt-shimmer 1.4s ease-in-out infinite}
-#pt.pt-failed .pt-section .pt-card{animation:none}
+#pt.pt-loading .pt-panel{pointer-events:none}
+#pt.pt-loading .pt-panel .pt-card>*{visibility:hidden}
+#pt.pt-loading .pt-panel .pt-card{background:linear-gradient(100deg,var(--surface) 35%,var(--raised) 50%,var(--surface) 65%) 0 0/300% 100%;animation:pt-shimmer 1.4s ease-in-out infinite}
+#pt.pt-failed .pt-panel .pt-card{animation:none}
 #pt.pt-loading #pt-stats{min-height:190px}#pt.pt-loading #pt-duels{min-height:336px}#pt.pt-loading :is(#pt-best,#pt-worst,#pt-gt,#pt-gap){min-height:200px}
 #pt.pt-loading .pt-chart{min-height:220px}#pt.pt-loading #pt-cal{min-height:120px}
 @keyframes pt-shimmer{from{background-position:100% 0}to{background-position:0 0}}
@@ -2219,14 +2287,13 @@ const CSS = `
 #pt h2,#pt h3,#pt p{margin:0}
 
 /* layout */
-#pt .pt-scroller{position:absolute;inset:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;outline:none} /* scroll here: the blur makes #pt the box fixed children sit in. no mask on this: a full-screen mask is a huge offscreen layer in firefox.
-  contain: reaching the end never scrolls the page underneath. stable gutter: nothing shifts sideways when the scrollbar comes and goes */
-#pt .pt-wrap{max-width:1200px;margin:0 auto;padding:24px 24px 64px;display:flex;flex-direction:column;gap:32px}
-#pt .pt-section{display:flex;flex-direction:column;gap:12px}
-#pt .pt-section>h2{font-size:12px;font-weight:600;letter-spacing:.06em;color:var(--subtle);padding-left:4px}
-#pt .pt-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-#pt .pt-wide{grid-column:1/-1}
-#pt .pt-grid.pt-three{grid-template-columns:repeat(3,minmax(0,1fr))}#pt .pt-three .pt-ch{flex-direction:column;align-items:flex-start;gap:2px}#pt .pt-three .pt-xrow{grid-template-columns:minmax(0,1fr) 64px 44px;gap:10px}
+/* one screen, no page scroll: top bar, scope bar, then the views (tabs, scrolling on their own) beside the map + detail panel.
+   the map takes whatever width the views leave, so a bigger monitor means a bigger map */
+#pt .pt-app{position:absolute;inset:0;display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:12px;padding:16px 16px 16px}
+#pt .pt-body{display:grid;grid-template-columns:clamp(440px,36vw,640px) minmax(0,1fr);gap:12px;min-height:0}
+#pt .pt-views{position:relative;display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0;container:views/inline-size}
+#pt .pt-scroller{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;outline:none;container-type:inline-size;margin-right:-6px;padding-right:2px}
+#pt .pt-panel{display:flex;flex-direction:column;gap:12px;padding-bottom:8px}
 
 #pt .pt-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 #pt .pt-base{align-items:baseline;gap:12px}
@@ -2234,18 +2301,29 @@ const CSS = `
 #pt .pt-field{display:flex;align-items:center;gap:8px}
 
 /* header + filter bar */
-#pt .pt-top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px 16px;margin-bottom:-16px;position:relative;z-index:25}
+#pt .pt-top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px 16px;position:relative;z-index:25}
 #pt .pt-syncwrap{position:relative}
 #pt .pt-pop{position:absolute;top:calc(100% + 8px);right:0;width:min(340px,calc(100vw - 32px));display:flex;flex-direction:column;gap:12px;padding:16px;border-radius:var(--r-card);
   background:var(--surface);border:1px solid var(--line-strong);box-shadow:var(--sh)}
 #pt .pt-brand{display:flex;align-items:baseline;gap:8px;min-width:0;font-size:20px;font-weight:600;letter-spacing:-.03em}
 #pt .pt-slash{color:var(--subtle);font-weight:400}
 #pt #pt-nick{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:500}
-#pt .pt-filterbar{position:sticky;top:0;z-index:20;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
-  padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
-#pt .pt-filterbar .pt-meta{padding:0 4px}
-/* once it sticks, the bar turns into a solid full-width strip instead of a card floating over the cards below */
-#pt .pt-filterbar.pt-stuck{border-radius:0;border-color:transparent;box-shadow:0 0 0 100vmax var(--surface),0 1px 0 100vmax var(--line);clip-path:inset(0 -100vmax -1px)}
+/* the scope bar: everything that decides what gets counted, in one place */
+#pt .pt-scope{position:relative;z-index:20;display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
+#pt .pt-period,#pt .pt-dfilters{gap:6px;flex-wrap:nowrap}
+#pt .pt-tabbar{display:flex;align-items:center;gap:12px;flex:none;border-bottom:1px solid var(--line)}
+#pt .pt-stat{margin-left:auto;padding-right:4px;white-space:nowrap}
+#pt .pt-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;border:1px dashed var(--line-strong);font-size:11px;font-weight:500;color:var(--subtle);white-space:nowrap} /* this card ignores part of the scope */
+/* tabs */
+#pt .pt-tabs{display:flex;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:none}
+#pt .pt-tabs [role=tab]{flex:none;height:34px;padding:0 9px;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;background:none;color:var(--subtle);font-size:13px;font-weight:500;cursor:pointer}
+#pt .pt-tabs [role=tab]:hover{color:var(--fg)}
+#pt .pt-tabs [aria-selected=true]{color:var(--fg);border-bottom-color:var(--accent)}
+/* options: a sheet over the views */
+#pt .pt-opts{position:absolute;inset:0;z-index:15;display:flex;flex-direction:column;gap:12px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:16px;
+  border-radius:var(--r-card);background:var(--bg-solid);border:1px solid var(--line-strong);box-shadow:var(--sh)}
+#pt .pt-opts>.pt-ch{position:relative;min-height:30px}#pt .pt-opts>.pt-ch h3{font-size:15px;color:var(--fg)}#pt .pt-opts .pt-pclose{top:0;right:0}
+#pt #pt-gear.pt-on{background:var(--hover);color:var(--fg)}
 
 
 /* card */
@@ -2259,15 +2337,14 @@ const CSS = `
 #pt .pt-md{font-size:18px;font-weight:600;letter-spacing:-.02em;line-height:1.3}
 #pt .pt-label{font-size:12px;font-weight:500;color:var(--subtle)}
 #pt .pt-meta{font-size:12px;color:var(--subtle)}
-#pt .pt-bw{display:grid;grid-template-columns:1fr 1fr;gap:32px}
+#pt .pt-bw{display:grid;gap:32px}
 #pt .pt-bwh{margin-bottom:4px}
 #pt #pt-minn{margin-top:-8px}
 #pt .pt-btn.pt-mono{font-family:ui-monospace,monospace;min-width:64px}#pt .pt-btn.pt-mono.pt-on{border-color:var(--accent);color:var(--muted)} /* waiting for a key */
-#pt .pt-foot{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--subtle);text-align:center}#pt .pt-foot a{color:var(--muted)}
+#pt .pt-foot{display:flex;flex-direction:column;gap:4px;padding:8px 0;font-size:12px;color:var(--subtle);text-align:center}#pt .pt-foot a{color:var(--muted)}
 #pt .pt-settings{gap:0;padding:4px 20px}
 #pt .pt-set{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:16px 0;border-top:1px solid var(--line)}
 #pt .pt-set:first-child{border-top:0}
-#pt .pt-optcol{display:flex;flex-direction:column;gap:12px;min-width:0}#pt .pt-optcol>.pt-card:last-child{flex:1} /* both columns end on the same line */
 #pt .pt-sh{padding:16px 0 4px}
 #pt .pt-sh+.pt-set{border-top:0}
 #pt .pt-emptybox{display:grid;place-items:center;min-height:72px;padding:16px;border:1px solid var(--line);border-radius:var(--r-inner);background:var(--wash);font-size:13px;color:var(--subtle);text-align:center}
@@ -2298,9 +2375,6 @@ const CSS = `
 #pt .pt-chip::before{content:"";position:absolute;left:12px;top:50%;width:8px;height:8px;margin-top:-4px;border-radius:50%;background:var(--pos)}
 #pt .pt-chip.pt-off::before{background:var(--subtle)}
 #pt .pt-chip:hover,#pt .pt-iconbtn:hover{background:var(--hover);color:var(--fg)}
-#pt .pt-ccchip{padding:0 12px}
-#pt .pt-ccchip::before{display:none}
-#pt .pt-ccchip span{color:var(--subtle);font-size:11px}
 #pt .pt-iconbtn{width:var(--h);height:var(--h);border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--muted);cursor:pointer;font-size:13px}
 #pt .pt-seg{display:flex;align-items:center;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;height:var(--h);padding:3px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-seg button{flex:none;white-space:nowrap;height:28px;padding:0 12px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:13px;font-weight:500;cursor:pointer}
@@ -2313,20 +2387,16 @@ const CSS = `
 #pt .pt-input:focus,#pt input:focus{border-color:var(--accent)}
 #pt .pt-link{border:0;background:none;padding:0;font-size:12px;font-weight:500;color:var(--subtle);cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 #pt .pt-danger:hover{color:var(--wrong)}
-#pt :is(.pt-btn,.pt-seg button,.pt-chip,.pt-iconbtn,.pt-link,.pt-pill,.pt-pager button,.pt-pclose,.pt-drow,th,summary):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
+#pt :is(.pt-btn,.pt-seg button,.pt-chip,.pt-iconbtn,.pt-link,.pt-pill,.pt-pager button,.pt-pclose,.pt-drow,.pt-crow,th,summary,[role=tab]):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
+#pt :is(tr,i)[role=button]:focus-visible{outline:2px solid var(--p-lav);outline-offset:-2px}
 
 /* overview */
-#pt .pt-modes{display:flex;gap:4px}
-#pt .pt-pill{display:flex;gap:5px;align-items:center;height:24px;padding:0 7px;border-radius:var(--r-in);background:var(--raised);border:1px solid var(--line);font-size:12px;color:var(--subtle)}
-#pt .pt-pill::before{content:"";width:6px;height:6px;border-radius:2px;background:var(--k)}
-#pt .pt-pill b{color:var(--fg);font-weight:600}
+#pt .pt-modes{display:flex;gap:4px;flex-wrap:wrap}
+#pt .pt-pill{display:flex;gap:6px;align-items:center;height:var(--h);padding:0 11px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);font-size:13px;color:var(--subtle)}
+#pt .pt-pill::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--k)}
+#pt .pt-pill b{color:var(--fg);font-weight:600}#pt .pt-pill small{font-size:11px;font-weight:600}
 #pt button.pt-pill{font-family:inherit;cursor:pointer}#pt button.pt-pill:hover{background:var(--hover)}
-#pt .pt-pill.pt-on{border-color:var(--k);color:var(--fg)}
-#pt .pt-ov{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);gap:12px}
-#pt .pt-actgrid{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:24px 32px}
-#pt .pt-actcal{display:flex;flex-direction:column;gap:14px;min-width:0}
-#pt .pt-dayside{display:flex;flex-direction:column;min-width:0;padding-left:32px;border-left:1px solid var(--line)}
-#pt .pt-dayhead{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding-bottom:8px;font-size:13px}#pt .pt-dayhead b{font-weight:600}
+#pt .pt-pill.pt-on{background:var(--wash-2);border-color:var(--k);color:var(--fg)}
 #pt .pt-duo{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line)}
 #pt .pt-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:0;padding:4px 0}
 #pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
@@ -2336,52 +2406,32 @@ const CSS = `
 #pt .pt-seg.pt-sm{height:30px;padding:2px}#pt .pt-seg.pt-sm button{height:24px;padding:0 10px;font-size:12px}
 
 /* activity */
-#pt .pt-calm{display:grid;grid-template-columns:repeat(53,1fr);gap:3px;font-size:11px;color:var(--subtle);height:16px}
+#pt .pt-calm{display:grid;grid-template-columns:repeat(53,1fr);gap:2px;font-size:11px;color:var(--subtle);height:16px}
 #pt .pt-calm span{white-space:nowrap}
-#pt .pt-cal{display:grid;grid-template-rows:repeat(7,auto);grid-auto-flow:column;grid-auto-columns:1fr;gap:3px}
-#pt .pt-cal i{position:relative;display:block;aspect-ratio:1;border-radius:3px;background:var(--wash)}
+#pt .pt-cal{display:grid;grid-template-rows:repeat(7,auto);grid-auto-flow:column;grid-auto-columns:1fr;gap:2px}
+#pt .pt-cal i{position:relative;display:block;aspect-ratio:1;border-radius:2px;background:var(--wash)}
 #pt .pt-cal i.pt-ml::before,#pt .pt-cal i.pt-mt::after{content:'';position:absolute;background:var(--subtle);pointer-events:none} /* a line in the gap */
-#pt .pt-cal i.pt-ml::before{left:-2px;top:-2px;bottom:-2px;width:1px}
-#pt .pt-cal i.pt-mt::after{top:-2px;left:-2px;right:-2px;height:1px}
-#pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover,#pt .pt-cal i.pt-on{outline:1px solid var(--fg);outline-offset:1px}
-#pt .pt-modebar{display:flex;gap:2px;height:4px;margin:12px 0 4px;border-radius:2px;overflow:hidden;background:var(--wash)}#pt .pt-modebar span{min-width:4px}
-#pt .pt-dayrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;font-size:13px;border-top:1px solid var(--line)}
-#pt .pt-modebar+.pt-dayrow{border-top:0}
-#pt .pt-dayrow>span{display:flex;align-items:center;gap:8px;color:var(--muted)}#pt .pt-dayrow b{font-weight:600;white-space:nowrap}
+#pt .pt-cal i.pt-ml::before{left:-1.5px;top:-1.5px;bottom:-1.5px;width:1px}
+#pt .pt-cal i.pt-mt::after{top:-1.5px;left:-1.5px;right:-1.5px;height:1px}
+#pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover{outline:1px solid var(--fg);outline-offset:1px}
 #pt .pt-cal .pt-today{outline:1px solid var(--subtle);outline-offset:1px}
-#pt .pt-l1{background:color-mix(in srgb,var(--p-lav) 34%,transparent)!important}#pt .pt-l2{background:color-mix(in srgb,var(--p-lav) 58%,transparent)!important}#pt .pt-l3{background:color-mix(in srgb,var(--p-lav) 80%,transparent)!important}
-#pt .pt-l4{background:var(--p-lav)!important}
+#pt .pt-cal i.pt-in{box-shadow:0 0 0 1.5px var(--accent);z-index:1} /* the days in the period */
+/* how much you played: one neutral ramp, so it never reads as good / bad or as a mode */
+#pt .pt-l1{background:rgb(244 244 246/.16)!important}#pt .pt-l2{background:rgb(244 244 246/.32)!important}#pt .pt-l3{background:rgb(244 244 246/.54)!important}
+#pt .pt-l4{background:rgb(244 244 246/.82)!important}
 #pt #pt-cal-sum b{color:var(--fg);font-weight:600}
 
 /* lists: duels + countries share one row rhythm */
 #pt .pt-drow,#pt .pt-crow{display:grid;align-items:center;gap:12px;padding:8px;margin:0 -8px;border-radius:var(--r-inner);border-top:1px solid var(--line)}
 #pt .pt-drow:first-child,#pt .pt-crow:first-child{border-top-color:transparent}
-#pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 132px 48px;gap:24px;height:var(--drow-h);cursor:pointer}
+#pt .pt-drow{grid-template-columns:minmax(0,1fr) 120px auto 44px;gap:16px;height:var(--drow-h);cursor:pointer}
+#pt :is(.pt-crow,tr)[data-country],#pt [data-key]{cursor:pointer}
 #pt #pt-duels{display:flex;flex-direction:column;min-height:calc(var(--rows,0) * var(--drow-h))} /* a full page tall whatever the filters in the card pick (see renderDuelPage) */
 #pt #pt-duels>.pt-emptybox,#pt :is(#pt-best,#pt-worst)>.pt-emptybox{flex:1}
 #pt :is(#pt-best,#pt-worst){display:flex;flex-direction:column;min-height:calc(5 * 50px)}#pt .pt-bw .pt-crow{height:50px} /* five rows each, whichever stat is picked */
-#pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 96px 72px}
+#pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 72px 60px}
+#pt .pt-crow.pt-rrow{grid-template-columns:28px minmax(0,1fr) auto 64px;height:50px}
 #pt .pt-crow.pt-xrow{grid-template-columns:minmax(0,1fr) 96px 64px}
-#pt .pt-datewrap{position:relative;display:inline-flex;align-items:center;gap:2px}
-#pt .pt-datebtn{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 12px 0 10px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--muted);font-size:12px;font-weight:500;cursor:pointer}
-#pt .pt-datebtn::before{content:"";width:12px;height:12px;flex:none;background:currentColor;opacity:.8;
-  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='black' stroke-width='1.3' d='M1.5 3h9v7.5h-9zM1.5 5.2h9M4 1.5v2.5M8 1.5v2.5'/%3E%3C/svg%3E") center/contain no-repeat;
-  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='black' stroke-width='1.3' d='M1.5 3h9v7.5h-9zM1.5 5.2h9M4 1.5v2.5M8 1.5v2.5'/%3E%3C/svg%3E") center/contain no-repeat}
-#pt .pt-datebtn:hover{background:var(--hover);color:var(--fg)}#pt .pt-datebtn.pt-on{color:var(--fg);border-color:color-mix(in srgb,var(--p-lav) 55%,transparent)}
-#pt .pt-calpop{width:264px;gap:10px;padding:14px;z-index:30}#pt .pt-calpop.pt-up{top:auto;bottom:calc(100% + 8px)}
-#pt .pt-calhead{display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:500}
-#pt .pt-calnav{width:28px;height:28px;border:0;border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:16px;line-height:1;cursor:pointer}
-#pt .pt-calnav:hover:not(:disabled){background:var(--wash-2);color:var(--fg)}#pt .pt-calnav:disabled{opacity:.25;cursor:default}
-#pt .pt-calgrid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px}
-#pt .pt-calwd span{text-align:center;font-size:11px;color:var(--subtle)}
-#pt .pt-calgrid button{height:32px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;font-variant-numeric:tabular-nums;cursor:pointer}
-#pt .pt-calgrid button:disabled{opacity:.35;cursor:default}
-#pt .pt-calgrid .pt-has{background:color-mix(in srgb,var(--p-lav) calc(var(--a) * 100%),transparent);color:var(--fg);font-weight:500}
-#pt .pt-calgrid .pt-has:hover{outline:1px solid var(--fg);outline-offset:-1px}
-#pt .pt-calgrid .pt-out{opacity:.4}
-#pt .pt-calgrid .pt-today{box-shadow:inset 0 0 0 1px var(--subtle)}
-#pt .pt-calgrid .pt-on{background:var(--accent);color:var(--accent-fg);opacity:1}
-#pt .pt-dclear{width:24px;height:24px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:11px;cursor:pointer}#pt .pt-dclear:hover{background:var(--wash);color:var(--fg)}
 #pt .pt-gold{display:inline-flex;align-items:center;gap:4px;padding-left:6px;border-left:1px solid var(--line)}#pt .pt-gold .pt-star{width:13px;height:13px;margin:0}
 #pt .pt-kbd{display:inline-block;min-width:18px;padding:0 5px;border-radius:4px;background:var(--wash-2);border:1px solid var(--line);font:500 11px/16px ui-monospace,monospace;color:var(--muted);text-align:center}
 #pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2389,7 +2439,9 @@ const CSS = `
 #pt .pt-titled{flex-wrap:nowrap;gap:8px}
 #pt .pt-overlay>span{padding:8px 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);box-shadow:var(--sh)}
 #pt input[type=number]:disabled{opacity:.45}
-#pt .pt-drow:hover,#pt .pt-drow.pt-on,#pt .pt-crow:hover{background:var(--wash)}
+#pt :is(.pt-drow,.pt-crow):hover,#pt :is(.pt-drow,.pt-crow).pt-lit{background:var(--wash)}
+#pt :is(.pt-drow,.pt-crow).pt-on{background:var(--wash-2);box-shadow:inset 2px 0 0 var(--accent)} /* the selection, in every list */
+#pt tbody tr.pt-lit td{background:var(--wash)}#pt tbody tr.pt-on td{background:var(--wash-2)}#pt tbody tr.pt-on td:first-child{box-shadow:inset 2px 0 0 var(--accent)}
 #pt .pt-drow b,#pt .pt-crow b{text-align:right;font-weight:600;font-size:14px;white-space:nowrap}
 #pt .pt-cname{display:flex;flex-direction:column;font-size:14px;font-weight:500;line-height:1.25;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cname small{font-size:12px;font-weight:400;color:var(--subtle)}
@@ -2403,14 +2455,14 @@ const CSS = `
 #pt .pt-rank{font-size:12px;color:var(--subtle);font-variant-numeric:tabular-nums}
 #pt .pt-meter{height:6px;border-radius:3px;background:var(--wash-2);overflow:hidden}
 #pt .pt-meter span{display:block;height:100%;border-radius:3px}
-#pt .pt-hp{width:160px;height:32px;overflow:visible}
+#pt .pt-hp{width:120px;height:32px;overflow:visible}
 #pt .pt-hp0{stroke:var(--line-strong);stroke-width:1}
 #pt .pt-hptick{stroke:var(--line);stroke-width:1}
 #pt .pt-hp polyline{fill:none;stroke-width:1.75;vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}
 #pt .pt-opp{display:inline-flex;align-items:center;gap:8px;justify-content:flex-end}
 #pt .pt-opp .pt-dim{font-size:12px;font-weight:500}
 #pt .pt-opp .pt-flag{width:20px;height:14px}
-#pt .pt-key{gap:6px}#pt .pt-ch .pt-key+.pt-pager{margin-left:16px} /* room between a legend and the page arrows (none when there's one page) */#pt .pt-key i{width:8px;height:8px;border-radius:2px}
+#pt .pt-key{gap:6px}#pt .pt-ch .pt-key+.pt-pager{margin-left:16px} /* room between a legend and the page arrows (none when there's one page) */#pt .pt-key i{width:8px;height:8px;border-radius:2px}#pt .pt-key .pt-pin{border-radius:50%}
 #pt .pt-flag{width:28px;height:20px;object-fit:contain;object-position:center;display:inline-block;flex:none} /* contain: nepal etc. keep their shape */
 #pt .pt-cell{display:flex;align-items:center;gap:10px}
 #pt .pt-cell .pt-flag{width:22px;height:16px}
@@ -2418,8 +2470,8 @@ const CSS = `
 /* points lost: wrong country in soft orange, wrong region in yellow; they differ in lightness too, not just hue. orange is its own token, not the pink that means "bad" */
 #pt .pt-split{display:inline-flex;gap:2px;height:8px;vertical-align:middle}#pt .pt-split span{border-radius:2px;min-width:2px}
 #pt .pt-sw-wrong{background:var(--miss-country)}#pt .pt-sw-right{background:var(--p-yellow)}
-#pt .pt-losttd{width:1%;padding-left:24px!important;padding-right:24px!important}#pt .pt-lostth{padding-left:24px!important}
-#pt .pt-lost{display:inline-flex;width:160px;height:8px;margin-right:12px;border-radius:2px;background:var(--wash);vertical-align:middle}
+#pt .pt-losttd{width:1%;padding-left:16px!important;padding-right:16px!important}#pt .pt-lostth{padding-left:16px!important}
+#pt .pt-lost{display:inline-flex;width:88px;height:8px;margin-right:10px;border-radius:2px;background:var(--wash);vertical-align:middle}
 #pt .pt-losttd .pt-w{min-width:64px;text-align:right}
 #pt .pt-info{position:relative}
 #pt .pt-info summary{list-style:none;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--subtle);color:var(--surface);font:700 12px/1 system-ui,sans-serif;cursor:pointer;user-select:none}
@@ -2453,9 +2505,9 @@ const CSS = `
 #pt .pt-mapnote{top:60px;bottom:auto;height:calc(100% - 60px)}
 
 /* map */
-#pt .pt-mapcard{--map-h:clamp(420px,62vh,680px);display:grid;grid-template-columns:minmax(0,1fr) 380px;padding:0;gap:0;overflow:hidden;background:var(--map-water)}
-#pt #pt-mapbox{position:relative}
-#pt #pt-gmap{position:relative;height:var(--map-h);background:var(--map-water)}
+#pt .pt-mapcard{display:grid;grid-template-columns:minmax(0,1fr) 360px;min-width:0;min-height:0;border-radius:var(--r-card);border:1px solid var(--line);overflow:hidden;background:var(--map-water)}
+#pt #pt-mapbox{position:relative;min-height:0}
+#pt #pt-gmap{position:absolute;inset:0;background:var(--map-water)}
 #pt .maplibregl-ctrl-attrib{background:rgb(20 20 24/.75)!important;color:var(--subtle);font-size:10px}
 #pt .maplibregl-ctrl-attrib a{color:var(--subtle)}
 #pt .maplibregl-ctrl-attrib-button{filter:invert(1);opacity:.6}
@@ -2465,10 +2517,11 @@ const CSS = `
 #pt .pt-legend{box-shadow:var(--sh);display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
-#pt .pt-detail{height:var(--map-h);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;border-left:1px solid var(--line);background:var(--surface)} /* the summary sits beside the map, scrolling on its own (a long duel's table doesn't nudge it sideways) */
+#pt .pt-detail{min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;border-left:1px solid var(--line);background:var(--surface)} /* the summary sits beside the map, scrolling on its own (a long duel's table doesn't nudge it sideways) */
 #pt .pt-dempty{display:none;height:100%;align-items:center;justify-content:center;padding:24px}
 #pt .pt-hint{display:flex;flex-direction:column;gap:8px;max-width:260px;font-size:13px;color:var(--subtle)}
 #pt .pt-hint b{font-size:14px;font-weight:600;color:var(--muted)}#pt .pt-hint p{line-height:1.5}
+#pt .pt-dnote{padding:8px 12px;margin-bottom:8px;border-radius:var(--r-inner);background:var(--wash);color:var(--muted)}
 #pt .pt-keys{display:grid;grid-template-columns:auto 1fr;align-items:center;gap:8px 12px;margin-top:8px;padding-top:16px;border-top:1px solid var(--line)}
 #pt .pt-keys>span{display:flex;gap:4px}
 #pt .pt-idle .pt-pinfo{display:none}
@@ -2483,7 +2536,6 @@ const CSS = `
 #pt .pt-pstats .pt-md{display:flex;align-items:center;gap:8px}
 #pt .pt-pstats .pt-opp{justify-content:flex-start}
 #pt .pt-btn.pt-marked{color:var(--p-yellow)}
-#pt .pt-todayline{margin-top:-6px}#pt .pt-todayline b{color:var(--muted);font-weight:500}
 /* a round: one card per player, what it did to the duel underneath */
 #pt .pt-vs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 #pt .pt-vs.pt-solo{grid-template-columns:1fr}
@@ -2510,9 +2562,9 @@ const CSS = `
 #pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{width:.8em;height:.8em;margin-right:.3em;vertical-align:-.04em;fill:var(--p-gold);stroke:var(--p-gold);stroke-width:1.6;stroke-linejoin:round}
-#pt .pt-stepper .pt-mname{padding:0 4px;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
-#pt .pt-months{max-height:340px;overflow-y:auto}#pt .pt-months thead th{position:sticky;top:0;background:var(--surface)}
-#pt .pt-months tbody tr{cursor:pointer}#pt .pt-months tbody tr:is(:hover,.pt-on) td{background:var(--wash)}#pt .pt-months tbody tr:focus-visible{outline:2px solid var(--p-lav);outline-offset:-2px}
+#pt .pt-stepper .pt-mname{min-width:104px;padding:0 4px;text-align:center;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
+#pt .pt-months thead th{position:sticky;top:0;background:var(--surface)}#pt .pt-months tr.pt-on td{color:var(--fg)}
+#pt .pt-months tbody tr{cursor:pointer}#pt .pt-months tbody tr.pt-on td{background:var(--wash-2)}#pt .pt-months tbody tr.pt-on td:first-child{box-shadow:inset 2px 0 0 var(--accent)}
 #pt .pt-pclose{position:absolute;top:14px;right:14px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
 #pt .pt-pclose:hover{background:var(--wash);color:var(--fg)}
 
@@ -2520,22 +2572,18 @@ const CSS = `
 #pt .pt-syncbox{display:flex;flex-direction:column;gap:12px;flex:1}
 #pt .pt-form{display:flex;flex-direction:column;gap:8px}
 
-@media (max-width:1000px){#pt .pt-mapcard{grid-template-columns:1fr}#pt .pt-detail{height:auto;max-height:none;border-left:0;border-top:1px solid var(--line)}#pt .pt-idle .pt-dempty{height:auto}#pt .pt-ov{grid-template-columns:1fr}#pt .pt-grid.pt-three{grid-template-columns:repeat(2,minmax(0,1fr))}#pt .pt-three>:last-child{grid-column:1/-1}}
-@media (max-width:920px){#pt .pt-actgrid{grid-template-columns:1fr}#pt .pt-dayside{padding:16px 0 0;border-left:0;border-top:1px solid var(--line)}}
-@media (max-width:560px){#pt .pt-vs{grid-template-columns:1fr}}
-@media (max-width:760px){#pt .pt-grid,#pt .pt-grid.pt-three,#pt .pt-bw{grid-template-columns:1fr}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}
-  #pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
-  #pt .pt-kpis{grid-template-columns:1fr 1fr}
-  #pt .pt-wrap{padding:16px 12px 48px;gap:24px}#pt .pt-card:not(.pt-kpis,.pt-mapcard,.pt-settings){padding:16px}#pt .pt-settings{padding:4px 16px}
-  #pt .pt-brand{padding-right:48px}#pt #pt-close{position:absolute;top:0;right:0} /* close stays on the brand line */
-  #pt .pt-syncwrap{position:static}#pt #pt-syncpop{left:0;right:auto;width:100%} /* the chip sits at the left here: open across the header, not off screen */
-  /* the sticky bar takes less of a small screen: compact controls, and the counts drop out once it sticks */
-  #pt .pt-filterbar{gap:6px;padding:4px}#pt .pt-filterbar .pt-row{gap:6px}
-  #pt .pt-filterbar .pt-seg{height:30px;padding:2px}#pt .pt-filterbar .pt-seg button{height:24px;padding:0 9px;font-size:12px}
-  #pt .pt-filterbar .pt-ccchip{height:30px;font-size:12px}#pt .pt-filterbar.pt-stuck #pt-stat{display:none}
-  /* a duel row becomes two lines: when + rating change, then hp + ratings */
-  #pt{--drow-h:84px}#pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";height:auto;min-height:var(--drow-h);gap:6px 12px}
-  #pt .pt-drow>.pt-cname{grid-area:when}#pt .pt-drow>b{grid-area:change}#pt .pt-drow>.pt-hp{grid-area:hp;width:100%;max-width:200px}#pt .pt-drow>.pt-opp{grid-area:ratings}
-  #pt .pt-bw{gap:16px}#pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 56px 48px;gap:10px}#pt .pt-cell .pt-clip{max-width:140px}}
+/* the views' own width, not the window's, decides how their cards lay out */
+@container (max-width:560px){#pt .pt-kpis{grid-template-columns:1fr 1fr}#pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
+  #pt .pt-bw{grid-template-columns:1fr;gap:16px}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}#pt .pt-vs{grid-template-columns:1fr}}
+@container (min-width:561px){#pt .pt-bw{grid-template-columns:1fr 1fr}}
+/* a narrow panel: a duel row takes two lines (when + rating change, then hp + ratings), and the count steps aside for the tabs */
+@container (max-width:500px){#pt #pt-duels{--drow-h:72px}#pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";gap:4px 12px}
+  #pt .pt-drow>.pt-cname{grid-area:when}#pt .pt-drow>b{grid-area:change}#pt .pt-drow>.pt-hp{grid-area:hp;height:24px}#pt .pt-drow>.pt-opp{grid-area:ratings}}
+@container views (max-width:560px){#pt .pt-stat{display:none}}
+/* a narrower window: the detail panel goes under the map */
+@media (max-width:1240px){#pt .pt-mapcard{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,42%)}#pt .pt-detail{border-left:0;border-top:1px solid var(--line)}}
+/* narrower still: the map goes on top and the views below it */
+@media (max-width:960px){#pt .pt-body{grid-template-columns:1fr;grid-template-rows:minmax(260px,48%) minmax(0,1fr)}#pt .pt-mapcard{grid-row:1;grid-template-columns:minmax(0,1fr) 300px;grid-template-rows:none}
+  #pt .pt-detail{border-top:0;border-left:1px solid var(--line)}}
 @media (prefers-reduced-motion:reduce){#pt *{transition:none!important;animation:none!important}}
 `;
