@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.29.1
+// @version      1.29.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -888,8 +888,10 @@ const ago = t => { const days = Math.floor((Date.now() / 1e3 - t) / 86400); retu
 const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:260px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);
   box-shadow:0 8px 24px -12px rgb(0 0 0/.6);pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
 #pt-seen .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}#pt-seen .dim{color:#8e909a;font-weight:400}
-#pt-seen svg{display:block;margin:8px auto 4px}#pt-seen .r{display:flex;justify-content:space-between;gap:12px;font-size:12px}
+#pt-seen .r{margin-top:4px;display:flex;justify-content:space-between;gap:12px;font-size:12px}
 #pt-seen .tab{font-variant-numeric:tabular-nums;text-align:right}#pt-seen .pos{color:#5fe8b0}#pt-seen .neg{color:#ff8ab4}
+#pt-seen .x{pointer-events:auto;padding:0 8px;border-radius:6px;border:1px solid rgb(255 255 255/.16);background:rgb(255 255 255/.06);color:inherit;font:inherit;cursor:pointer}#pt-seen .x:hover{background:rgb(255 255 255/.12)}
+#pt-seen a{pointer-events:auto;color:#b49bff;text-decoration:none}#pt-seen a:hover{text-decoration:underline}
 #pt-seen.cb .pos{color:#3fa9ff}#pt-seen.cb .neg{color:#ff9330}`;
 const hidePracticeOverlay = () => { document.getElementById('pt-seen')?.remove(); practiceShown = ''; };
 
@@ -909,28 +911,19 @@ function spotHistory(lat, lng) {
   return found.sort((a, b) => b.time - a.time);
 }
 function drawPracticeOverlay(spot, guess, past) {
-  const SIZE = 150, CENTER = SIZE / 2, RADIUS = 64, scale = km => 8 + (RADIUS - 8) * Math.min(1, Math.log10(1 + km) / Math.log10(1 + 20000));
-  const dot = (point, fill, size, opacity) => {
-    const angle = bearingTo(spot.lat, spot.lng, point.lat, point.lng) * Math.PI / 180, r = scale(kmApart(spot.lat, spot.lng, point.lat, point.lng));
-    return `<circle cx="${(CENTER + r * Math.sin(angle)).toFixed(1)}" cy="${(CENTER - r * Math.cos(angle)).toFixed(1)}" r="${size}" fill="${fill}" opacity="${opacity}"/>`;
-  };
-  const rings = [10, 100, 1000, 10000].map(km => `<circle cx="${CENTER}" cy="${CENTER}" r="${scale(km).toFixed(1)}" fill="none" stroke="rgb(255 255 255/.09)"/>`).join('');
-  const shown = past.slice(0, 4), last = shown[0];
-  const lastCode = countryAt(last.lng, last.lat), lastName = lastCode ? new Intl.DisplayNames(['en'], { type: 'region' }).of(lastCode.toUpperCase()) : 'the sea';
+  const last = past[0], lastCode = countryAt(last.lng, last.lat), lastName = lastCode ? new Intl.DisplayNames(['en'], { type: 'region' }).of(lastCode.toUpperCase()) : 'the sea';
   const delta = guess.score - last.score, tone = delta > 0 ? 'pos' : delta < 0 ? 'neg' : '';
   const card = document.getElementById('pt-seen') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-seen' }));
   if (!document.getElementById('pt-seen-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-seen-css', textContent: PRACTICE_CSS }));
   card.classList.toggle('cb', colorblind());
-  card.innerHTML = `<div class="h"><span>you've been here</span><span class="dim">${past.length}×</span></div>
-    <svg width="${SIZE}" height="${SIZE}" viewBox="0 0 ${SIZE} ${SIZE}" aria-label="where you guessed before, around the real spot">${rings}
-      ${shown.slice(1).reverse().map(point => dot(point, '#b49bff', 4, .45)).join('')}${dot(last, '#b49bff', 5, 1)}${dot(guess, '#5fe8b0', 5.5, 1)}
-      <circle cx="${CENTER}" cy="${CENTER}" r="3.5" fill="#fff"/></svg>
-    <div class="r"><span class="dim">last time</span><span class="tab">${escapeHtml(lastName)}, ${formatKm(last.km)} ${COMPASS[Math.round(bearingTo(spot.lat, spot.lng, last.lat, last.lng) / 45) % 8]} · ${last.score.toLocaleString()}</span></div>
+  const where = `${last.lat.toFixed(3)}, ${last.lng.toFixed(3)}`;
+  card.innerHTML = `<div class="h"><span>your guess in a duel</span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
+    <div class="r"><span class="dim">then</span><span class="tab">${escapeHtml(lastName)}, ${formatKm(last.km)} ${COMPASS[Math.round(bearingTo(spot.lat, spot.lng, last.lat, last.lng) / 45) % 8]} · ${last.score.toLocaleString()}</span></div>
     <div class="r"><span class="dim">now</span><span class="tab">${formatKm(guess.km)} · ${guess.score.toLocaleString()} <span class="${tone}">${delta > 0 ? '+' : delta < 0 ? '−' : '±'}${Math.abs(delta).toLocaleString()}</span></span></div>
+    <div class="r"><span class="dim">exactly</span><a class="tab" href="https://www.google.com/maps/search/?api=1&query=${last.lat},${last.lng}" target="_blank" rel="noopener" title="open where you guessed in google maps">${where}</a></div>
     <div class="r"><span class="dim">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}</span><span class="tab">${last.seconds ? `took ${Math.max(1, Math.round(last.seconds - 4))}s` : ''}</span></div>
     ${last.theirScore != null ? `<div class="r"><span class="dim">that duel</span><span class="tab">${last.won ? 'won' : 'lost'} · they got ${last.theirScore.toLocaleString()}${last.first === 1 ? ' · you were first' : last.first === 0 ? ' · they were first' : ''}</span></div>` : ''}
-    ${past.length > 1 ? `<div class="r"><span class="dim">avg of ${past.length}</span><span class="tab">${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()} · best ${Math.max(...past.map(point => point.score)).toLocaleString()}</span></div>` : ''}
-    <div class="r dim"><span>white = the spot · mint = now · purple = before</span></div>`;
+    ${past.length > 1 ? `<div class="r"><span class="dim">all ${past.length} duel guesses here</span><span class="tab">avg ${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()} · best ${Math.max(...past.map(point => point.score)).toLocaleString()}</span></div>` : ''}`;
 }
 
 // a game as geoguessr sends it (the page's own request, read in passing)
@@ -938,7 +931,7 @@ function onGameResponse(game) {
   if (game?.token) gamesSeen.add(game.token);
   if (!account || !game || !Array.isArray(game.rounds) || !PRACTICE_NAME.test(game.mapName || game.map?.name || '')) return hidePracticeOverlay();
   const guesses = game.player?.guesses || [], index = guesses.length - 1, spot = game.rounds[index], raw = guesses[index];
-  if (!spot || !raw || raw.lat == null) return hidePracticeOverlay(); // not guessed yet: nothing shown
+  if (!spot || !raw || raw.lat == null || guesses.length < (game.round || 0)) return hidePracticeOverlay(); // this round isn't guessed yet: nothing shown
   const past = spotHistory(spot.lat, spot.lng);
   if (!past.length) return hidePracticeOverlay();
   const guess = { lat: raw.lat, lng: raw.lng, km: kmApart(spot.lat, spot.lng, raw.lat, raw.lng), score: raw.roundScoreInPoints ?? raw.roundScore?.amount ?? 0 };
@@ -963,6 +956,13 @@ function watchGameResponses() {
   } catch {}
 }
 watchGameResponses();
+// the card goes away with the round: its × button, the next-round button, space / enter (geoguessr's next-round keys), or leaving the game
+document.addEventListener('click', event => {
+  const button = event.target.closest?.('button,a');
+  if (!document.getElementById('pt-seen') || !button) return;
+  if (button.matches('#pt-seen [data-close]') || /next|summary|results|play again|continue/i.test(button.textContent)) hidePracticeOverlay();
+}, true);
+document.addEventListener('keydown', event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat && !event.target.closest?.('input,textarea')) hidePracticeOverlay(); }, true);
 // if the page's own request went by before pinsight was watching (a reload mid-game), ask for the game once
 let practiceAsked = '', pageSince = Date.now(), pageHref = '';
 function practiceFallback() {
