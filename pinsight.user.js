@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.31.1
+// @version      1.31.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1000,7 +1000,6 @@ function drawPracticeOverlay(spot, guess, past) {
   const card = document.getElementById('pt-seen') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-seen' }));
   if (!document.getElementById('pt-seen-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-seen-css', textContent: PRACTICE_CSS }));
   card.classList.toggle('cb', colorblind());
-  const duelLine = point => `${point.won == null ? '' : point.won ? 'won' : 'lost'}${point.theirScore != null ? ` · they got ${point.theirScore.toLocaleString()}` : ''}${point.first === 1 ? ' · you first' : point.first === 0 ? ' · they first' : ''}`;
   card.innerHTML = `<div class="h"><span>you've been here · <span class="dim">${escapeHtml(answer)}</span></span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
     <div class="big"><b class="${tone}">${sign}${Math.abs(delta).toLocaleString()}</b><span>points vs last time</span></div>
     <div class="g">
@@ -1011,11 +1010,10 @@ function drawPracticeOverlay(spot, guess, past) {
       <span class="dim">direction</span><span>${direction(last)}</span><span>${direction(guess)}</span>
       <span class="dim">country</span><span>${escapeHtml(nameAt(last.lat, last.lng))}</span><span>${escapeHtml(nameAt(guess.lat, guess.lng))}</span>
       <span class="dim">took</span><span>${last.seconds ? `${Math.max(1, Math.round(last.seconds - 4))}s` : '–'}</span><span class="dim">–</span>
-      <span class="dim">where</span><span><a href="https://www.google.com/maps/search/?api=1&query=${last.lat},${last.lng}" target="_blank" rel="noopener" title="where you guessed last time, in google maps">${last.lat.toFixed(2)}, ${last.lng.toFixed(2)}</a></span><span class="dim">–</span>
     </div>
-    <div class="r dim" style="margin-top:8px;font-size:12px">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}${duelLine(last) ? ` · ${duelLine(last)}` : ''}</div>
+    <div class="r dim" style="margin-top:8px;font-size:12px">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}</div>
     ${past.length > 1 ? `<div class="hist"><div class="h dim" style="font-size:12px"><span>all ${past.length} duel guesses on this spot</span><span>avg ${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()} · best ${Math.max(...past.map(point => point.score)).toLocaleString()}</span></div>
-      ${past.slice(0, 6).map(point => `<div class="r"><span class="dim">${ago(point.time)} · ${escapeHtml(point.mode || '')}</span><span>${point.score.toLocaleString()} · ${formatKm(point.km)}${point.won == null ? '' : ` · ${point.won ? 'won' : 'lost'}`}</span></div>`).join('')}</div>` : ''}`;
+      ${past.slice(0, 6).map(point => `<div class="r"><span class="dim">${ago(point.time)} · ${escapeHtml(point.mode || '')}</span><span>${point.score.toLocaleString()} · ${formatKm(point.km)}</span></div>`).join('')}</div>` : ''}`;
 }
 
 // a game as geoguessr sends it (the page's own request, read in passing)
@@ -2477,7 +2475,7 @@ const HTML = `
           <details class="pt-note pt-howto"><summary>how it works</summary>
             <p>1. <b>create on geoguessr</b> makes and publishes the map in your account for you (a new map each time; delete old ones in your map maker). or <b>export map</b> and import the file in the geoguessr map maker yourself. the map is named like <code>NMPZ Worst 50 (11/01/26 - 11/30/26)</code>: mode, source, rounds, then the dates of its first and last round (utc). the date order is a setting in options.</p>
             <p>2. maps pinsight creates are recognized by their id, so renaming them is fine. a map you import yourself is recognized by its name, so keep that name.</p>
-            <p>3. play it as a normal solo game or challenge. after each guess, a card shows where you guessed on that same spot in your duels, with the time, the score and how that duel went. nothing shows before you guess.</p>
+            <p>3. play it as a normal solo game or challenge. after each guess, a card shows where you guessed on that same spot in your duels, with the score, the distance and how long it took. nothing shows before you guess.</p>
             <p>nothing is stored or uploaded for practice: it uses the duels already saved here, and the game data geoguessr already sends your browser (read as it arrives, like learnable meta does). a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
           </details>
         </article>
