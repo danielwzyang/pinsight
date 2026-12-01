@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.4
+// @version      1.30.5
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -516,7 +516,7 @@ function showDuelResult(game) {
 // styled like the dashboard. pointer-events:none, so a notice never takes a click from the game.
 const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;
   pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
-#pt-notes .n{width:320px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);box-shadow:0 8px 24px -12px rgb(0 0 0/.6)}
+#pt-notes .n{width:fit-content;min-width:200px;max-width:320px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);box-shadow:0 8px 24px -12px rgb(0 0 0/.6)}
 #pt-notes .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}
 #pt-notes .m{margin-top:2px;font-size:12px;color:#8e909a}
 #pt-notes .t{margin-top:10px;height:2px;border-radius:1px;background:rgb(255 255 255/.1);overflow:hidden}#pt-notes .t i{display:block;height:100%;background:#b49bff}
@@ -809,7 +809,8 @@ async function makePracticeMap(name, coordinates) {
     showNote('publishing…', escapeHtml(name), { id: 'mk', ms: 0 });
     await geoguessrWrite('PUT', `${draftPath}/publish/`, {});
     setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
-    showNote(`<span>map ready ✓</span><a href="https://www.geoguessr.com/maps/${slug}" target="_blank" rel="noopener">open it</a>`, escapeHtml(name), { id: 'mk', ms: 20000 });
+    showNote('map ready ✓', escapeHtml(name), { id: 'mk', ms: 6000 });
+    GM_openInTab(`https://www.geoguessr.com/maps/${slug}`, { active: true });
   } catch (error) {
     // a map that got as far as the draft is in your map maker: the overlay knows it too, so it can still be finished there
     if (slug) setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
