@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.28.3
+// @version      1.29.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -864,12 +864,12 @@ loadAccount(problem => {
   }, 4000);
 });
 // ---------- practice overlay ----------
-// playing a map exported from the practice tab (named like pinsight_nmpz_worst_50_110126_113026, see the export button): after you
+// playing a map exported from the practice tab (named like NMPZ Worst 50 (11/01/26 - 11/30/26), see the export button): after you
 // guess a round, a card shows where you guessed on that same spot in your duels, as dots around the real location, with how long
 // it took and how the duel went. nothing shows before you guess, so it never gives the spot away.
 // nothing about practice is stored or sent anywhere: the card is built from your saved duels (already in this browser) and from
 // the game responses geoguessr sends the page anyway, which are read as they pass by (no extra requests).
-const PRACTICE_NAME = /^pinsight_\w+_(worst|bookmarked|under\d+)_\d+_\d{6}_\d{6}$/;
+const PRACTICE_NAME = /^(?:moving|nm|nmpz|all modes) (?:worst|bookmarked|under \d+) \d+ \([\d\/.-]+ - [\d\/.-]+\)$/i; // e.g. NMPZ Worst 50 (11/01/26 - 11/30/26)
 let practiceShown = '';
 const gamesSeen = new Set(); // game tokens whose response went by
 const spotKey = (lat, lng) => `${lat.toFixed(3)},${lng.toFixed(3)}`; // ~100 m: the 5-decimal rows and the game's own coordinates agree
@@ -1089,6 +1089,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked', 'below'], 'worst');
   let practiceBelow = Number.isInteger(prefs.below) && prefs.below > 0 ? prefs.below : 2000; // 'below' source: every round under this score
   let practiceCount = Number.isInteger(prefs.n) && prefs.n > 0 ? prefs.n : 50; // what you asked for; a smaller pool shows fewer without changing it
+  let dateFmt = oneOf(prefs.dateFormat, ['auto', 'mdy', 'dmy', 'ymd'], 'auto'); // how dates read in practice map names
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games'); // shade days by how much you played, or by how they went
   // what you were doing when the dashboard was last rebuilt (a duel came in, a sync, a restore), so a rebuild doesn't
   // throw you back: the period, the tab, scroll, the selection, and the pages. closeApp saves it. a reload starts fresh
@@ -1099,7 +1100,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   if (Number.isInteger(kept.period?.back) && kept.period.back >= 0) period.back = kept.period.back;
   let tab = oneOf(kept.tab ?? prefs.tab, TABS, 'overview');
   let selectedGame = duelOf[kept.selectedGame] ? kept.selectedGame : '', selectedCountry = typeof kept.selectedCountry === 'string' ? kept.selectedCountry : '', selectedRound = null; // a duel deleted since: gone
-  const savePrefs = () => send({ pt: 'prefs', prefs: { period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric, progressView: progressViewPicked, practiceSource, calendarColors, n: practiceCount, below: practiceBelow } });
+  const savePrefs = () => send({ pt: 'prefs', prefs: { period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric, progressView: progressViewPicked, practiceSource, calendarColors, dateFormat: dateFmt, n: practiceCount, below: practiceBelow } });
   // periods are in utc like geoguessr's own days and weeks: a day from 00:00 utc, a week from monday, a month from the 1st.
   // not geoguessr's ranked seasons (pinsight doesn't know their dates): a calendar month is the stand-in.
   // only the labels on duels and rounds are in your own time zone
@@ -2047,6 +2048,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   el('clear').onclick = clearFilters;
   // the duel filters sit behind one button, so the bar stays one row; its label says what's on
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
+  segmented('data-datefmt', dateFmt, value => { dateFmt = value; savePrefs(); });
   segmented('data-calcolor', calendarColors, value => { calendarColors = value; renderActivity(); savePrefs(); });
   segmented('data-practice', practiceSource, value => { practiceSource = value; practicePage = 0; renderPractice(); savePrefs(); });
   segmented('data-ccm', countryMetric, value => { countryMetric = value; renderBestWorst(); savePrefs(); });
@@ -2127,11 +2129,16 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     renderPractice(); // shows what's actually exported (a typo or 0 snaps back)
   };
 
-  el('export').onclick = () => { // map name: pinsight_<mode>_<source>_<count>_<first>_<last>, e.g. pinsight_nmpz_worst_50_110126_113026 (dates mm dd yy, utc, of the rounds in it). the practice overlay recognizes it
-    const stamp = seconds => { const d = new Date(seconds * 1e3), two = x => String(x).padStart(2, '0'); return two(d.getUTCMonth() + 1) + two(d.getUTCDate()) + two(d.getUTCFullYear() % 100); };
-    const times = worst.map(round => round.time), source = practiceSource === 'below' ? 'under' + practiceBelow : practiceSource;
-    const name = ['pinsight', mode, source, worst.length, times.length ? stamp(Math.min(...times)) : '000000', times.length ? stamp(Math.max(...times)) : '000000'].join('_');
-    download(`${name}.json`, { name,
+  el('export').onclick = () => { // map name: "NMPZ Worst 50 (11/01/26 - 11/30/26)": mode, source, rounds, then the dates of the first and last round in it (utc, in the format from options). the practice overlay recognizes it
+    const order = dateFmt === 'auto' ? new Intl.DateTimeFormat(undefined).formatToParts(new Date(2026, 10, 30)).map(part => part.type).filter(type => ['day', 'month', 'year'].includes(type)) : dateFmt === 'dmy' ? ['day', 'month', 'year'] : dateFmt === 'ymd' ? ['year', 'month', 'day'] : ['month', 'day', 'year'];
+    const stamp = seconds => {
+      const d = new Date(seconds * 1e3), two = x => String(x).padStart(2, '0'), part = { day: two(d.getUTCDate()), month: two(d.getUTCMonth() + 1), year: order[0] === 'year' ? d.getUTCFullYear() : two(d.getUTCFullYear() % 100) };
+      return order.map(type => part[type]).join(order[0] === 'year' ? '-' : '/');
+    };
+    const times = worst.map(round => round.time), source = practiceSource === 'below' ? 'Under ' + practiceBelow : practiceSource === 'bookmarked' ? 'Bookmarked' : 'Worst';
+    const label = { moving: 'Moving', nm: 'NM', nmpz: 'NMPZ' }[mode] || 'All modes', dates = times.length ? `${stamp(Math.min(...times))} - ${stamp(Math.max(...times))}` : 'no rounds';
+    const name = `${label} ${source} ${worst.length} (${dates})`;
+    download(`${name.replace(/\//g, '-')}.json`, { name,
     customCoordinates: worst.map(round => ({ lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano })) });
   };
   el('backup').onclick = () => download(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, { ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks] });
@@ -2390,7 +2397,7 @@ const HTML = `
             <button class="pt-btn pt-sm" type="button" id="pt-export">export map</button><div class="pt-pager" id="pt-pr-pages" hidden></div></div>
           <div id="pt-practice" data-list></div>
           <details class="pt-note pt-howto"><summary>how it works</summary>
-            <p>1. <b>export map</b>, then import the file in the geoguessr map maker. the file names the map like <code>pinsight_nmpz_worst_50_110126_113026</code> (mode, source, rounds, first and last round date as mmddyy, utc).</p>
+            <p>1. <b>export map</b>, then import the file in the geoguessr map maker. the map is named like <code>NMPZ Worst 50 (11/01/26 - 11/30/26)</code>: mode, source, rounds, then the dates of its first and last round (utc). the date order is a setting in options.</p>
             <p>2. <b>keep that name</b> when you save the map. pinsight only recognizes a map by its name, so a renamed map plays normally with no overlay.</p>
             <p>3. play it as a normal solo game or challenge. after each guess, a card shows where you guessed on that same spot in your duels, with the time, the score and how that duel went. nothing shows before you guess.</p>
             <p>nothing is stored or uploaded for practice: it uses the duels already saved here and the game data geoguessr already sends your browser. a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
@@ -2424,6 +2431,8 @@ const HTML = `
             <button class="pt-btn pt-sm pt-sec pt-mono" type="button" id="pt-hotkey">\`</button></div>
           <div class="pt-set"><div><h3>colors</h3><p class="pt-note">colorblind swaps green and pink for blue and orange.</p></div>
             <div class="pt-seg pt-sm"><button type="button" data-cb="0">default</button><button type="button" data-cb="1">colorblind</button></div></div>
+          <div class="pt-set"><div><h3>date format</h3><p class="pt-note">for the dates in exported practice map names. auto follows your browser.</p></div>
+            <div class="pt-seg pt-sm"><button type="button" data-datefmt="auto">auto</button><button type="button" data-datefmt="mdy">m/d/y</button><button type="button" data-datefmt="dmy">d/m/y</button><button type="button" data-datefmt="ymd">y-m-d</button></div></div>
         </article>
         <footer class="pt-foot">
           <p>made by <a href="https://www.geoguessr.com/user/62d815a0ed3393823c148f6b" target="_blank" rel="noopener">wz</a> with claude · questions or issues: wenzhong on discord</p>
