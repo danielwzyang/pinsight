@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.8
+// @version      1.31.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -15,6 +15,7 @@
 // @grant        GM_getResourceText
 // @grant        GM_openInTab
 // @grant        unsafeWindow
+// @run-at       document-start
 // @require      https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js
 // @resource     chartjs https://cdn.jsdelivr.net/npm/chart.js@4.6.2/dist/chart.umd.min.js
 // @resource     maplibre https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.js
@@ -29,6 +30,32 @@
 // 1. the userscript (this scope): finds your duels, stores them in tampermonkey, syncs them, shows notices.
 // 2. the dashboard app (dashboardApp, at the bottom): runs inside the page, where charts and the map need the real window.
 //    it gets a copy of the data and talks back with window.postMessage.
+
+// ---------- reading the game as the page does (starts first: it has to be in place before geoguessr's own scripts run) ----------
+// geoguessr answers every guess with the whole game (/api/v3/games/<id>), and a game page has it: that's how a round's end is known
+// (a round is over when the game holds as many guesses as the round number). the same way the "geoguessr event framework" that
+// learnable meta uses does it: wrap the page's fetch, hand a copy of those answers to onGameResponse, change nothing else.
+let gameHookSeen = false;
+(function hookGameResponses() {
+  try {
+    const page = unsafeWindow, original = page.fetch;
+    if (original.isPinsightFetch) return;
+    page.fetch = function (...args) {
+      const result = original.apply(this, args);
+      try {
+        const url = String(args[0]?.url || args[0]);
+        if (/\/api\/v3\/(?:games|challenges)(?:\/|$)/.test(url) && !url.includes('daily-challenge')) {
+          result.then(response => response.clone().json()).then(game => { if (game?.round) { gameHookSeen = true; onGameResponse(game); } }).catch(() => {});
+        }
+      } catch {}
+      return result;
+    };
+    page.fetch.isPinsightFetch = true;
+  } catch {}
+})();
+addEventListener('load', () => { // a challenge page already holds its game when it loads
+  try { const game = unsafeWindow.__NEXT_DATA__?.props?.pageProps?.gameSnapshot; if (game?.round) { gameHookSeen = true; onGameResponse(JSON.parse(JSON.stringify(game))); } } catch {}
+});
 
 // ---------- stored rows ----------
 // three tables, each a list of plain arrays: compact in storage, and the format of backups and the cloud copy.
@@ -582,6 +609,7 @@ function openDashboard() {
 // stored data changed: rebuild (in place if it's open, keeping scroll and selection), or in the background if it's closed
 const refreshDashboard = () => !dashboardStale ? null : dashboardOpen() ? buildDashboard() : prebuildDashboard();
 function buildDashboard(hidden = false) {
+  if (!document.body) return addEventListener('DOMContentLoaded', () => buildDashboard(hidden), { once: true }); // the script starts before the page has a body
   // a rebuild of one already on screen keeps what you were doing: the app restores scroll, selection and pages, and
   // the sync panel stays open. the libraries are already in the page then, so it draws in this same task: no loading flash
   const rebuilding = !!dashboard(), syncWasOpen = document.getElementById('pt-syncpop')?.hidden === false;
@@ -920,7 +948,7 @@ loadAccount(problem => {
 // guess a round, a card shows where you guessed on that same spot in your duels, as dots around the real location, with how long
 // it took and how the duel went. nothing shows before you guess, so it never gives the spot away.
 // nothing about practice is stored or sent anywhere: the card is built from your saved duels (already in this browser) and from
-// your own game, read from geoguessr the way the page reads it.
+// the game data geoguessr already sends the page (see the top of the file), plus one read of your game if that hook was missed.
 const PRACTICE_NAME = /^(?:moving|nm|nmpz|all modes) (?:worst|bookmarked|under \d+) \d+ \([\d\/.-]+ - [\d\/.-]+\)$/i; // e.g. NMPZ Worst 50 (11/01/26 - 11/30/26)
 let practiceShown = '';
 const kmApart = (lat1, lng1, lat2, lng2) => {
@@ -983,8 +1011,7 @@ function onGameResponse(game) {
   if (!account || !game || !Array.isArray(game.rounds)) return skip('not a game response');
   if (!(PRACTICE_NAME.test(game.mapName || game.map?.name || '') || getSaved('maps', {})[mapId])) return skip(`not a practice map (${game.mapName || mapId})`);
   const guesses = game.player?.guesses || [], index = guesses.length - 1, spot = game.rounds[index], raw = guesses[index];
-  // game.rounds has every round started so far: while the latest one has no guess yet, nothing is shown
-  if (!spot || !raw || raw.lat == null || guesses.length < game.rounds.length) return skip('this round is not guessed yet');
+  if (!spot || !raw || raw.lat == null || guesses.length < (game.round || game.rounds.length)) return skip('this round is not guessed yet'); // the framework's rule: over when guesses = round number
   const past = spotHistory(spot);
   if (!past.length) return skip('no duel guess saved for this spot');
   const guess = { lat: raw.lat, lng: raw.lng, km: kmApart(spot.lat, spot.lng, raw.lat, raw.lng), score: raw.roundScoreInPoints ?? raw.roundScore?.amount ?? 0 };
@@ -999,7 +1026,7 @@ let practiceGame = '', practiceCursor = 0, practiceAsking = false;
 function practiceTick() {
   const page = location.pathname.match(/^\/(game|challenge)\/([\w-]+)/);
   if (!page) { practiceGame = ''; return hidePracticeOverlay(); }
-  if (!account || practiceAsking) return;
+  if (!account || practiceAsking || gameHookSeen) return; // the fetch hook (top of the file) normally does this; this is the backup
   let touched = practiceGame !== page[2]; // arriving on a game counts
   for (const entry of unsafeWindow.performance.getEntriesByType('resource')) if (entry.responseEnd > practiceCursor && GAME_URL.test(entry.name) && entry.name.includes(page[2])) touched = true;
   practiceCursor = unsafeWindow.performance.now();
@@ -2437,7 +2464,7 @@ const HTML = `
             <p>1. <b>create on geoguessr</b> makes and publishes the map in your account for you (a new map each time; delete old ones in your map maker). or <b>export map</b> and import the file in the geoguessr map maker yourself. the map is named like <code>NMPZ Worst 50 (11/01/26 - 11/30/26)</code>: mode, source, rounds, then the dates of its first and last round (utc). the date order is a setting in options.</p>
             <p>2. maps pinsight creates are recognized by their id, so renaming them is fine. a map you import yourself is recognized by its name, so keep that name.</p>
             <p>3. play it as a normal solo game or challenge. after each guess, a card shows where you guessed on that same spot in your duels, with the time, the score and how that duel went. nothing shows before you guess.</p>
-            <p>nothing is stored or uploaded for practice: it uses the duels already saved here, and reads your current game from geoguessr after each guess, the way the page itself does. a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
+            <p>nothing is stored or uploaded for practice: it uses the duels already saved here, and the game data geoguessr already sends your browser (read as it arrives, like learnable meta does). a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
           </details>
         </article>
       </div>
