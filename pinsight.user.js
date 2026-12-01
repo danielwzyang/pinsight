@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.23.3
+// @version      1.24.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -652,6 +652,8 @@ const LUCIDE = {
   settings: '<path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   'chevron-left': '<path d="m15 18-6-6 6-6"/>',
+  'chevrons-left': '<path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/>',
+  'chevrons-right': '<path d="m6 17 5-5-5-5"/><path d="m13 17 5-5-5-5"/>',
   'chevron-right': '<path d="m9 18 6-6-6-6"/>',
   'chevron-down': '<path d="m6 9 6 6 6-6"/>',
   'arrow-up-right': '<path d="M7 7h10v10"/><path d="M7 17 17 7"/>',
@@ -1446,10 +1448,11 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     const pages = Math.max(1, Math.ceil(count / perPage)), box = el(id), focused = box.contains(document.activeElement) && document.activeElement.dataset.p;
     box.hidden = pages < 2;
     page = Math.max(0, Math.min(page, pages - 1)); // filters can shrink the list under you
-    box.innerHTML = `<button data-p="-1" aria-label="previous page"${page ? '' : ' disabled'}>${ICON['chevron-left']}</button><span class="pt-meta tabular">${page + 1} / ${pages}</span>` +
-      `<button data-p="1" aria-label="next page"${page < pages - 1 ? '' : ' disabled'}>${ICON['chevron-right']}</button>`;
+    const nav = (to, label, icon, off) => `<button data-p="${to}" aria-label="${label}"${off ? ' disabled' : ''}>${ICON[icon]}</button>`;
+    box.innerHTML = nav('first', 'first page', 'chevrons-left', !page) + nav('prev', 'previous page', 'chevron-left', !page) + `<span class="pt-meta tabular">${page + 1} / ${pages}</span>` +
+      nav('next', 'next page', 'chevron-right', page >= pages - 1) + nav('last', 'last page', 'chevrons-right', page >= pages - 1);
     if (focused) (box.querySelector(`[data-p="${focused}"]:not(:disabled)`) || box.querySelector('button:not(:disabled)'))?.focus(); // flipping by keyboard keeps working
-    box.onclick = event => { const button = event.target.closest('[data-p]'); if (button && !button.disabled) goTo(page + +button.dataset.p); };
+    box.onclick = event => { const button = event.target.closest('[data-p]'); if (button && !button.disabled) goTo({ first: 0, prev: page - 1, next: page + 1, last: pages - 1 }[button.dataset.p]); };
     return page;
   }
   function renderTablePage() {
@@ -2193,11 +2196,11 @@ const HTML = `
     </div>
     <div class="pt-filterwrap"><button class="pt-chip pt-filterbtn" type="button" id="pt-filter" aria-haspopup="dialog" aria-expanded="false" aria-controls="pt-filterpop"><span id="pt-filter-label">all duels</span>${icon('chevron-down')}</button>
       <div class="pt-pop pt-filterpop" id="pt-filterpop" role="dialog" aria-label="filter duels" hidden>
-        <div class="pt-label">result</div>
-        <div class="pt-seg" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div>
-        <div class="pt-label">opponent</div>
-        <div class="pt-seg" role="group" aria-label="opponent"><button type="button" data-opp="any">any</button><button type="button" data-opp="higher" title="opponents rated above you">higher rated</button><button type="button" data-opp="lower" title="opponents rated below you">lower rated</button></div>
-        <button class="pt-link" type="button" id="pt-clear">clear filters</button>
+        <div class="pt-fgroup"><div class="pt-label">result</div>
+          <div class="pt-fopts" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div></div>
+        <div class="pt-fgroup"><div class="pt-label">opponent</div>
+          <div class="pt-fopts" role="group" aria-label="opponent"><button type="button" data-opp="any">any</button><button type="button" data-opp="higher" title="opponents rated above you">higher rated</button><button type="button" data-opp="lower" title="opponents rated below you">lower rated</button></div></div>
+        <div class="pt-ffoot"><span class="pt-meta">applies to every view</span><button class="pt-link" type="button" id="pt-clear">clear</button></div>
       </div></div>
   </div>
 
@@ -2242,7 +2245,7 @@ const HTML = `
         </article>
         <article class="pt-card">
           <header class="pt-ch"><h3>every country</h3><div class="pt-row"><span class="pt-row pt-key"><i class="pt-sw-wrong"></i><span class="pt-meta">wrong country</span><i class="pt-sw-right"></i><span class="pt-meta">wrong region</span></span><div class="pt-pager" id="pt-cc-pages" hidden></div></div></header>
-          <div class="pt-tablewrap"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="all the points you didn't get in this country, split into wrong country and wrong region">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="how often you beat your opponent's score">won</th><th data-s="hit" class="pt-num" title="right country">country</th><th data-s="region" class="pt-num" title="how far off you usually are when you get the country right">region</th></tr></thead><tbody id="pt-cc" data-list></tbody></table></div>
+          <div class="pt-tablewrap pt-ctable"><table><thead><tr><th data-s="name">country</th><th data-s="n" class="pt-num">rounds</th><th data-s="lost" class="pt-lostth" title="all the points you didn't get in this country, split into wrong country and wrong region">points lost</th><th data-s="s" class="pt-num">avg</th><th data-s="good" class="pt-num">4,500+</th><th data-s="won" class="pt-num" title="how often you beat your opponent's score">won</th><th data-s="hit" class="pt-num" title="right country">country</th><th data-s="region" class="pt-num" title="how far off you usually are when you get the country right">region</th></tr></thead><tbody id="pt-cc" data-list></tbody></table></div>
         </article>
       </div>
 
@@ -2372,7 +2375,7 @@ const CSS = `
 /* one screen, no page scroll: top bar, scope bar, then the views (tabs, scrolling on their own) beside the map + detail panel.
    the stats column has a fixed range of widths and scrolls; the map and its panel take the rest */
 #pt .pt-app{position:absolute;inset:0;display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:12px;padding:16px 16px 16px}
-#pt .pt-body{display:grid;grid-template-columns:clamp(460px,36vw,620px) minmax(0,1fr);gap:12px;min-height:0}
+#pt .pt-body{display:grid;grid-template-columns:clamp(540px,44vw,740px) minmax(0,1fr);gap:12px;min-height:0}
 #pt .pt-views{position:relative;display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0;container:views/inline-size}
 #pt .pt-scroller{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;outline:none;container-type:inline-size;margin-right:-6px;padding-right:2px}
 #pt .pt-panel{display:flex;flex-direction:column;gap:12px;padding-bottom:8px}
@@ -2396,7 +2399,13 @@ const CSS = `
 #pt .pt-filterwrap{position:relative}
 #pt .pt-filterbtn{gap:6px;padding:0 12px}#pt .pt-filterbtn::before{display:none}#pt .pt-filterbtn.pt-on{border-color:var(--accent)}
 #pt .pt-filterbtn #pt-filter-label{display:inline-block;width:148px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left} /* one width for every label, so the bar never shifts */
-#pt .pt-filterpop{left:0;right:auto;width:auto;gap:8px;z-index:30}#pt .pt-filterpop .pt-seg{align-self:flex-start}#pt .pt-filterpop .pt-link{align-self:flex-start;margin-top:4px}
+#pt .pt-filterpop{left:0;right:auto;width:300px;gap:14px;padding:14px;z-index:30}
+#pt .pt-fgroup{display:flex;flex-direction:column;gap:6px}
+#pt .pt-fopts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+#pt .pt-fopts button{height:32px;padding:0 6px;border:1px solid var(--line);border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:13px;font-weight:500;white-space:nowrap;cursor:pointer}
+#pt .pt-fopts button:hover{background:var(--hover);color:var(--fg)}
+#pt .pt-fopts button.pt-on{background:var(--wash-2);border-color:var(--accent);color:var(--fg)}
+#pt .pt-ffoot{display:flex;align-items:center;justify-content:space-between;padding-top:10px;border-top:1px solid var(--line)}
 #pt .pt-tabbar{display:flex;align-items:center;gap:12px;flex:none;border-bottom:1px solid var(--line)}
 #pt .pt-stat{margin-left:auto;padding-right:4px;white-space:nowrap}
 #pt .pt-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;border:1px dashed var(--line-strong);font-size:11px;font-weight:500;color:var(--subtle);white-space:nowrap} /* this card ignores part of the scope */
@@ -2479,7 +2488,7 @@ const CSS = `
 #pt .pt-input:focus,#pt input:focus{border-color:var(--accent)}
 #pt .pt-link{display:inline-flex;align-items:center;gap:2px;border:0;background:none;padding:0;font-size:12px;font-weight:500;color:var(--subtle);cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 #pt .pt-danger:hover{color:var(--wrong)}
-#pt :is(.pt-btn,.pt-seg button,.pt-chip,.pt-iconbtn,.pt-link,.pt-pill,.pt-pager button,.pt-pclose,.pt-drow,.pt-crow,th,summary,[role=tab]):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
+#pt :is(.pt-btn,.pt-seg button,.pt-fopts button,.pt-chip,.pt-iconbtn,.pt-link,.pt-pill,.pt-pager button,.pt-pclose,.pt-drow,.pt-crow,th,summary,[role=tab]):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
 #pt :is(tr,i)[role=button]:focus-visible{outline:2px solid var(--p-lav);outline-offset:-2px}
 
 /* overview */
@@ -2506,12 +2515,12 @@ const CSS = `
 #pt .pt-cal i.pt-ml::before,#pt .pt-cal i.pt-mt::after{content:'';position:absolute;background:var(--subtle);pointer-events:none} /* a line in the gap */
 #pt .pt-cal i.pt-ml::before{left:-1.5px;top:-1.5px;bottom:-1.5px;width:1px}
 #pt .pt-cal i.pt-mt::after{top:-1.5px;left:-1.5px;right:-1.5px;height:1px}
-#pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover{outline:1px solid var(--fg);outline-offset:1px}
+#pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover{filter:brightness(1.5) saturate(1.2)}
 #pt .pt-cal .pt-today{outline:1px solid var(--subtle);outline-offset:1px}
-#pt .pt-cal i.pt-out{opacity:.3;filter:grayscale(1)} /* outside the period: faded, so the period stands out without a frame */
-/* how much you played: one neutral ramp, so it never reads as good / bad or as a mode */
-#pt .pt-l1{background:rgb(244 244 246/.16)!important}#pt .pt-l2{background:rgb(244 244 246/.32)!important}#pt .pt-l3{background:rgb(244 244 246/.54)!important}
-#pt .pt-l4{background:rgb(244 244 246/.82)!important}
+#pt .pt-cal i.pt-out{opacity:.3;filter:grayscale(1)}#pt .pt-cal i.pt-out[data-day]:hover{opacity:.6;filter:none} /* outside the period: faded, so the period stands out without a frame */
+/* how much you played: one blue ramp: color, but neither the player colors nor good / bad */
+#pt .pt-l1{background:rgb(126 166 255/.22)!important}#pt .pt-l2{background:rgb(126 166 255/.42)!important}#pt .pt-l3{background:rgb(126 166 255/.68)!important}
+#pt .pt-l4{background:rgb(126 166 255)!important}
 #pt #pt-cal-sum b{color:var(--fg);font-weight:600}
 
 /* lists: duels + countries share one row rhythm */
@@ -2529,6 +2538,8 @@ const CSS = `
 #pt .pt-kbd{display:inline-block;min-width:18px;padding:0 5px;border-radius:4px;background:var(--wash-2);border:1px solid var(--line);font:500 11px/16px ui-monospace,monospace;color:var(--muted);text-align:center}
 #pt .pt-clip{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #pt .pt-cell .pt-clip{max-width:200px}
+#pt #pt-cc td,#pt #pt-cc-head th,#pt .pt-ctable th,#pt .pt-ctable td{padding-left:6px;padding-right:6px} /* the country table has 8 columns: tighter cells so it fits the stats column */
+#pt .pt-ctable .pt-cell{gap:8px}#pt .pt-ctable .pt-cell .pt-clip{max-width:120px}#pt .pt-ctable .pt-bar{width:32px;margin-right:6px}
 #pt .pt-titled{flex-wrap:nowrap;gap:8px}
 #pt .pt-overlay>span{padding:8px 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);box-shadow:var(--sh)}
 #pt input[type=number]:disabled{opacity:.45}
@@ -2563,9 +2574,9 @@ const CSS = `
 /* points lost: wrong country in soft orange, wrong region in yellow; they differ in lightness too, not just hue. orange is its own token, not the pink that means "bad" */
 #pt .pt-split{display:inline-flex;gap:2px;height:8px;vertical-align:middle}#pt .pt-split span{border-radius:2px;min-width:2px}
 #pt .pt-sw-wrong{background:var(--miss-country)}#pt .pt-sw-right{background:var(--p-yellow)}
-#pt .pt-losttd{width:1%;padding-left:16px!important;padding-right:16px!important}#pt .pt-lostth{padding-left:16px!important}
-#pt .pt-lost{display:inline-flex;width:88px;height:8px;margin-right:10px;border-radius:2px;background:var(--wash);vertical-align:middle}
-#pt .pt-losttd .pt-w{min-width:64px;text-align:right}
+#pt .pt-losttd{width:1%;padding-left:6px!important;padding-right:6px!important}#pt .pt-lostth{padding-left:6px!important}
+#pt .pt-lost{display:inline-flex;width:44px;height:8px;margin-right:8px;border-radius:2px;background:var(--wash);vertical-align:middle}
+#pt .pt-losttd .pt-w{min-width:48px;text-align:right}
 #pt .pt-info{position:relative}
 #pt .pt-info summary{list-style:none;display:grid;place-items:center;width:20px;height:20px;border-radius:50%;color:var(--subtle);cursor:pointer;user-select:none}
 #pt .pt-info summary::-webkit-details-marker{display:none}#pt .pt-info summary:hover,#pt .pt-info[open] summary{color:var(--fg)}
@@ -2660,6 +2671,7 @@ const CSS = `
 /* the views' own width, not the window's, decides how their cards lay out */
 @container (max-width:560px){#pt .pt-kpis{grid-template-columns:1fr 1fr}#pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
   #pt .pt-bw{grid-template-columns:1fr;gap:16px}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}}
+@container (max-width:640px){#pt .pt-ctable td,#pt .pt-ctable th{font-size:12px}#pt .pt-ctable .pt-bar{display:none}#pt .pt-ctable .pt-lost{width:24px;margin-right:4px}#pt .pt-ctable .pt-cell{gap:6px}#pt .pt-ctable .pt-cell .pt-flag{width:18px;height:13px}#pt .pt-ctable .pt-cell .pt-clip{max-width:76px}#pt #pt-cc td,#pt .pt-ctable th{padding-left:4px;padding-right:4px}}
 @container (min-width:561px){#pt .pt-bw{grid-template-columns:1fr 1fr}}
 /* a narrow panel: a duel row takes two lines (when + rating change, then hp + ratings), and the count steps aside for the tabs */
 @container (max-width:500px){#pt #pt-duels{--drow-h:72px}#pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";gap:4px 12px}
