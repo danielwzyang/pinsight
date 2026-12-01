@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.5
+// @version      1.30.6
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -924,7 +924,6 @@ loadAccount(problem => {
 const PRACTICE_NAME = /^(?:moving|nm|nmpz|all modes) (?:worst|bookmarked|under \d+) \d+ \([\d\/.-]+ - [\d\/.-]+\)$/i; // e.g. NMPZ Worst 50 (11/01/26 - 11/30/26)
 let practiceShown = '';
 const gamesSeen = new Set(); // game tokens whose response went by
-const spotKey = (lat, lng) => `${lat.toFixed(3)},${lng.toFixed(3)}`; // ~100 m: the 5-decimal rows and the game's own coordinates agree
 const kmApart = (lat1, lng1, lat2, lng2) => {
   const rad = Math.PI / 180, a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lng2 - lng1) * rad / 2) ** 2;
   return 12742 * Math.asin(Math.sqrt(a));
@@ -948,11 +947,11 @@ const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-i
 const hidePracticeOverlay = () => { document.getElementById('pt-seen')?.remove(); practiceShown = ''; };
 
 // every duel round you played on this spot, newest first, with what the duel row knows about it
-function spotHistory(lat, lng) {
-  const key = spotKey(lat, lng), rows = getSaved('R', []), found = [];
+function spotHistory(spot) { // the same street view: the same pano, or (when the game's pano id reads differently) within 150 m
+  const rows = getSaved('R', []), found = [], pano = spot.panoId ? decodePanoId(spot.panoId) : null;
   let duels;
   for (const row of rows) {
-    if (row[ROUND.guessLat] == null || spotKey(row[ROUND.lat], row[ROUND.lng]) !== key) continue;
+    if (row[ROUND.guessLat] == null || !((pano && row[ROUND.pano] === pano) || kmApart(spot.lat, spot.lng, row[ROUND.lat], row[ROUND.lng]) < 0.15)) continue;
     duels ||= new Map(getSaved('U', []).map(duel => [duel[DUEL.gameId], duel]));
     const gameId = row[ROUND.gameId], duel = duels.get(gameId);
     // the duel's rounds are in the order of its saved round rows, so this round's place among them finds its duel round
@@ -981,12 +980,15 @@ function drawPracticeOverlay(spot, guess, past) {
 // a game as geoguessr sends it (the page's own request, read in passing)
 function onGameResponse(game) {
   if (game?.token) gamesSeen.add(game.token);
+  const skip = reason => { console.debug('[pinsight] practice card: no card,', reason); return hidePracticeOverlay(); }; // the console says why, if a card is missing
   const mapId = typeof game?.map === 'string' ? game.map : game?.map?.id; // maps made by pinsight are known by id; others by their name
-  if (!account || !game || !Array.isArray(game.rounds) || !(PRACTICE_NAME.test(game.mapName || game.map?.name || '') || getSaved('maps', {})[mapId])) return hidePracticeOverlay();
+  if (!account || !game || !Array.isArray(game.rounds)) return skip('not a game response');
+  if (!(PRACTICE_NAME.test(game.mapName || game.map?.name || '') || getSaved('maps', {})[mapId])) return skip(`not a practice map (${game.mapName || mapId})`);
   const guesses = game.player?.guesses || [], index = guesses.length - 1, spot = game.rounds[index], raw = guesses[index];
-  if (!spot || !raw || raw.lat == null || guesses.length < (game.round || 0)) return hidePracticeOverlay(); // this round isn't guessed yet: nothing shown
-  const past = spotHistory(spot.lat, spot.lng);
-  if (!past.length) return hidePracticeOverlay();
+  // game.rounds has every round started so far: while the latest one has no guess yet, nothing is shown
+  if (!spot || !raw || raw.lat == null || guesses.length < game.rounds.length) return skip('this round is not guessed yet');
+  const past = spotHistory(spot);
+  if (!past.length) return skip('no duel guess saved for this spot');
   const guess = { lat: raw.lat, lng: raw.lng, km: kmApart(spot.lat, spot.lng, raw.lat, raw.lng), score: raw.roundScoreInPoints ?? raw.roundScore?.amount ?? 0 };
   const key = `${game.token}:${index}`;
   if (practiceShown !== key || !document.getElementById('pt-seen')) { practiceShown = key; drawPracticeOverlay(spot, guess, past); }
