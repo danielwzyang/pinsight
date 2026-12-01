@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.23.2
+// @version      1.23.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -966,7 +966,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   // filters and views stick between opens (saved by the userscript); anything unknown falls back to the default
   const prefs = data.prefs && typeof data.prefs === 'object' ? data.prefs : {};
   const oneOf = (value, options, fallback) => options.includes(value) ? value : fallback;
-  const UNITS = ['day', 'week', 'month', '90', 'all'], TABS = ['overview', 'duels', 'countries', 'calendar', 'patterns', 'practice'];
+  const UNITS = ['day', 'week', 'month', '90', 'all'], TABS = ['overview', 'countries', 'calendar', 'practice']; // a saved tab that's gone (duels, patterns) opens overview
   const OLD_RANGE = { today: 'day', week: 'week', month: 'month', season: 'month', 90: '90', all: 'all' }; // prefs from before 1.23 ('season' before 1.22.1)
   let sortBy = oneOf(prefs.sortBy, ['name', 'n', 's', 'good', 'hit', 'region', 'lost', 'won'], 'lost'), sortDir = prefs.sortDir === -1 ? -1 : 1;
   let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
@@ -1228,8 +1228,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     el('elo-tag').hidden = !filtered();
   }
 
-  // the scope bar. the mode pills pick the mode, so they show every mode: its rating at the end of the period and how it
-  // moved in it (the duel filters don't apply to a rating line)
+  // the scope bar. the mode pills pick the mode, so they show every mode, with its rating at the end of the period
   const ratingAt = (m, until) => { // a mode's rating going into `until` ('all': the overall rating)
     const value = rating => m === 'all' ? rating.ratingAfter : rating.modeRatingAfter;
     for (let i = ratings.length - 1; i >= 0; i--) if (ratings[i].time < until && (m === 'all' || ratings[i].mode === m) && value(ratings[i]) != null) return value(ratings[i]);
@@ -1238,12 +1237,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   function renderScopeBar() {
     el('modes').innerHTML = [...MODES, 'all'].map(m => {
       const list = ratings.filter(rating => (m === 'all' || rating.mode === m) && rating.time >= view.since && rating.time < view.until);
-      const after = m === 'all' ? rating => rating.ratingAfter : rating => rating.modeRatingAfter, before = m === 'all' ? rating => rating.ratingBefore : rating => rating.modeRatingBefore;
-      const rated = list.filter(rating => after(rating) != null && before(rating) != null), wins = list.filter(rating => rating.win).length;
-      const change = rated.length && period.unit !== 'all' ? after(rated.at(-1)) - before(rated[0]) : null, now = ratingAt(m, view.until);
+      const wins = list.filter(rating => rating.win).length, now = ratingAt(m, view.until);
       const title = `${m === 'all' ? 'every mode, with your overall rating' : m}${list.length ? ` · ${periodName()}: ${count(list.length, 'duel')}, ${wins}–${list.length - wins}` : ''}`;
       return `<button type="button" class="pt-pill${mode === m ? ' pt-on' : ''}" role="radio" aria-checked="${mode === m}" data-pickmode="${m}" style="--k:${palette.modes[m]}" title="${title}">
-        <span>${m}</span><b class="tabular">${now != null ? formatInt(now) : '–'}</b><small class="tabular ${tone(change)}">${change ? signed(change) : ''}</small></button>`;
+        <span>${m}</span><b class="tabular">${now != null ? formatInt(now) : '–'}</b></button>`;
     }).join('');
     root.querySelectorAll('[data-unit]').forEach(button => button.classList.toggle('pt-on', button.dataset.unit === period.unit));
     // the stepper and 'clear' keep their room when they have nothing to do, so the bar never shifts under the pointer
@@ -1254,6 +1251,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     root.querySelectorAll('[data-result]').forEach(button => button.classList.toggle('pt-on', button.dataset.result === result));
     root.querySelectorAll('[data-opp]').forEach(button => button.classList.toggle('pt-on', button.dataset.opp === opponent));
     el('clear').style.visibility = filtered() ? '' : 'hidden';
+    el('filter-label').textContent = filtered() ? filterPhrase() : 'all duels';
+    el('filter').classList.toggle('pt-on', filtered());
   }
   const firstTime = Math.min(ratings[0]?.time ?? Infinity, rounds[0]?.time ?? Infinity); // both lists are in time order
 
@@ -1576,10 +1575,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   function renderDuelList() {
     duelRows = view.duels.slice().reverse(); // newest first
     renderDuelPage();
-    el('recent').innerHTML = duelRows.slice(0, RECENT).map(duelRow).join('') || scopeEmpty(); // the overview's last few
-    el('recent').style.setProperty('--rows', Math.min(RECENT, Math.max(1, duelRows.length)));
   }
-  const RECENT = 5, HP_WIDTH = 160;
+  const HP_WIDTH = 160;
   const duelLength = duel => duel.seconds ?? (list => list.length ? maxOf(list.map(round => round.time)) - duel.time : null)(roundsOf[duel.gameId] || []); // older duels: estimated from your last guess
   const hpY = (duel, hp) => (30 - Math.max(0, hp) / duel.startHp * 28).toFixed(1);
   const hpLine = (duel, side, xs) => duel.rounds.reduce((points, r, i) => points + ` ${xs[i]},${hpY(duel, i ? duel.rounds[i - 1][side] : duel.startHp)} ${xs[i]},${hpY(duel, r[side])}`, `0,${hpY(duel, duel.startHp)}`);
@@ -1861,6 +1858,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   const escape = () => {
     const info = root.querySelector('details.pt-info[open]');
     if (info) return info.removeAttribute('open'), true;
+    if (!el('filterpop').hidden) return setFilterOpen(false), el('filter').focus(), true;
     if (!el('opts').hidden) return setOptionsOpen(false), true;
     if (!el('detail').classList.contains('pt-idle')) return deselect(), true;
     return send({ pt: 'close' }), true;
@@ -1928,6 +1926,12 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   root.querySelectorAll('[data-opp]').forEach(button => button.onclick = () => rescope(() => { opponent = button.dataset.opp; }));
   const clearFilters = () => rescope(() => { result = 'all'; opponent = 'any'; });
   el('clear').onclick = clearFilters;
+  // the duel filters sit behind one button, so the bar stays one row; its label says what's on
+  const setFilterOpen = open => {
+    el('filterpop').hidden = !open; el('filter').setAttribute('aria-expanded', open);
+    if (open) el('filterpop').querySelector('.pt-on')?.focus();
+  };
+  el('filter').onclick = () => setFilterOpen(el('filterpop').hidden);
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
   segmented('data-calcolor', calendarColors, value => { calendarColors = value; renderActivity(); savePrefs(); });
   segmented('data-practice', practiceSource, value => { practiceSource = value; practicePage = 0; renderPractice(); savePrefs(); });
@@ -1977,12 +1981,12 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     else if (row.hasAttribute('data-unpick')) deselect();
     else if (row.hasAttribute('data-bookmark')) toggleBookmark(selectedRound);
     else if (row.dataset.act === 'clear') clearFilters();
-    else if (row.dataset.act === 'duels') { setTab('duels'); savePrefs(); }
     return true;
   };
   root.addEventListener('click', event => {
     root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')); // the chart's info popup
     if (!el('opts').hidden && !event.target.closest('#pt-opts,#pt-gear')) setOptionsOpen(false);
+    if (!el('filterpop').hidden && !event.target.closest('.pt-filterwrap')) setFilterOpen(false);
     activate(event.target);
   });
   root.addEventListener('keydown', event => {
@@ -2187,28 +2191,31 @@ const HTML = `
       <div class="pt-seg" role="group" aria-label="period"><button type="button" data-unit="day" title="one day, from 00:00 utc">day</button><button type="button" data-unit="week" title="from monday 00:00 utc">week</button><button type="button" data-unit="month" title="from the 1st of the month, utc">month</button><button type="button" data-unit="90">90d</button><button type="button" data-unit="all">all</button></div>
       <div class="pt-seg pt-stepper" id="pt-step"><button type="button" id="pt-older" aria-label="earlier" title="earlier">${icon('chevron-left')}</button><span class="pt-mname tabular" id="pt-period-name" aria-live="polite"></span><button type="button" id="pt-newer" aria-label="later" title="later">${icon('chevron-right')}</button></div>
     </div>
-    <div class="pt-row pt-dfilters">
-      <div class="pt-seg pt-sm" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div>
-      <div class="pt-seg pt-sm" role="group" aria-label="opponent"><button type="button" data-opp="any">any opponent</button><button type="button" data-opp="higher" title="opponents rated above you">higher rated</button><button type="button" data-opp="lower" title="opponents rated below you">lower rated</button></div>
-      <button class="pt-link" type="button" id="pt-clear">clear filters</button>
-    </div>
+    <div class="pt-filterwrap"><button class="pt-chip pt-filterbtn" type="button" id="pt-filter" aria-haspopup="dialog" aria-expanded="false" aria-controls="pt-filterpop"><span id="pt-filter-label">all duels</span>${icon('chevron-down')}</button>
+      <div class="pt-pop pt-filterpop" id="pt-filterpop" role="dialog" aria-label="filter duels" hidden>
+        <div class="pt-label">result</div>
+        <div class="pt-seg" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div>
+        <div class="pt-label">opponent</div>
+        <div class="pt-seg" role="group" aria-label="opponent"><button type="button" data-opp="any">any</button><button type="button" data-opp="higher" title="opponents rated above you">higher rated</button><button type="button" data-opp="lower" title="opponents rated below you">lower rated</button></div>
+        <button class="pt-link" type="button" id="pt-clear">clear filters</button>
+      </div></div>
   </div>
 
   <div class="pt-body">
     <section class="pt-views" id="pt-views" aria-label="stats">
       <div class="pt-tabbar"><div class="pt-tabs" id="pt-tabs" role="tablist" aria-label="views">
-        <button type="button" role="tab" data-tab="overview" id="pt-tab-overview" aria-controls="pt-panel-overview">overview</button><button type="button" role="tab" data-tab="duels" id="pt-tab-duels" aria-controls="pt-panel-duels">duels</button><button type="button" role="tab" data-tab="countries" id="pt-tab-countries" aria-controls="pt-panel-countries">countries</button><button type="button" role="tab" data-tab="calendar" id="pt-tab-calendar" aria-controls="pt-panel-calendar">calendar</button><button type="button" role="tab" data-tab="patterns" id="pt-tab-patterns" aria-controls="pt-panel-patterns">patterns</button><button type="button" role="tab" data-tab="practice" id="pt-tab-practice" aria-controls="pt-panel-practice">practice</button>
+        <button type="button" role="tab" data-tab="overview" id="pt-tab-overview" aria-controls="pt-panel-overview">overview</button><button type="button" role="tab" data-tab="countries" id="pt-tab-countries" aria-controls="pt-panel-countries">countries</button><button type="button" role="tab" data-tab="calendar" id="pt-tab-calendar" aria-controls="pt-panel-calendar">calendar</button><button type="button" role="tab" data-tab="practice" id="pt-tab-practice" aria-controls="pt-panel-practice">practice</button>
       </div><span class="pt-meta tabular pt-stat" id="pt-stat" role="status">loading…</span></div>
       <div class="pt-scroller" tabindex="-1">
 
-      <div class="pt-panel pt-ov" role="tabpanel" id="pt-panel-overview" aria-labelledby="pt-tab-overview">
-        <article class="pt-card pt-elo">
+      <div class="pt-panel" role="tabpanel" id="pt-panel-overview" aria-labelledby="pt-tab-overview">
+        <article class="pt-card">
           <header class="pt-ch"><h3 id="pt-elo-title">ranked rating</h3><span class="pt-tag" id="pt-elo-tag" hidden title="a rating line over some of your duels means nothing, so this follows the mode and period only">all results</span></header>
           <div class="pt-row pt-base"><div class="pt-xl tabular" id="pt-elo-now">–</div><div class="pt-muted tabular" id="pt-elo-d"></div></div>
           <div class="pt-duo" id="pt-elo-foot"></div>
         </article>
         <article class="pt-card pt-kpis" id="pt-stats"></article>
-        <article class="pt-card pt-prog">
+        <article class="pt-card">
           <header class="pt-ch"><div class="pt-row pt-titled"><h3>progress</h3><details class="pt-info"><summary aria-label="about this chart" title="about this chart">${icon('info')}</summary><div class="pt-tip">
               <p>each point is one duel, spaced evenly rather than by date.</p>
               <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details>
@@ -2216,19 +2223,15 @@ const HTML = `
             <div class="pt-seg pt-sm"><button type="button" data-prog="rating">mode rating</button><button type="button" data-prog="overall">overall</button><button type="button" data-prog="score">avg score</button><button type="button" data-prog="winrate">win rate</button></div></header>
           <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span></span></p></div>
         </article>
-        <article class="pt-card pt-recent">
-          <header class="pt-ch"><h3>recent duels</h3><button class="pt-link" type="button" data-act="duels">every duel${icon('chevron-right')}</button></header>
-          <div id="pt-recent" data-list></div>
-        </article>
-      </div>
-
-      <div class="pt-panel" role="tabpanel" id="pt-panel-duels" aria-labelledby="pt-tab-duels" hidden>
         <article class="pt-card">
           <header class="pt-ch"><h3>duel history</h3>
             <div class="pt-row"><div class="pt-row pt-key"><i class="pt-pin pt-pin-me"></i><span class="pt-meta">you</span><i class="pt-pin pt-pin-them"></i><span class="pt-meta">them</span></div>
             <div class="pt-pager" id="pt-duel-pages" hidden></div></div></header>
           <div id="pt-duels" data-list></div>
         </article>
+        <article class="pt-card"><header class="pt-ch"><h3>avg score by guess time</h3><span class="pt-meta" id="pt-gt-meta"></span></header><div id="pt-gt"></div></article>
+        <article class="pt-card"><header class="pt-ch"><h3>win rate by rating gap</h3><span class="pt-meta">their rating vs yours</span></header><div id="pt-gap"></div></article>
+        <article class="pt-card"><header class="pt-ch"><h3>who guessed first</h3><span class="pt-meta">the first guess starts the countdown</span></header><div id="pt-first"></div></article>
       </div>
 
       <div class="pt-panel" role="tabpanel" id="pt-panel-countries" aria-labelledby="pt-tab-countries" hidden>
@@ -2257,12 +2260,6 @@ const HTML = `
           <header class="pt-ch"><h3>months</h3><span class="pt-tag" id="pt-months-tag" title="picks the period: lists every month whatever the period"></span></header>
           <div class="pt-tablewrap pt-months"><table><thead><tr><th>month</th><th class="pt-num">duels</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the month">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-months" data-list></tbody></table></div>
         </article>
-      </div>
-
-      <div class="pt-panel" role="tabpanel" id="pt-panel-patterns" aria-labelledby="pt-tab-patterns" hidden>
-        <article class="pt-card"><header class="pt-ch"><h3>avg score by guess time</h3><span class="pt-meta" id="pt-gt-meta"></span></header><div id="pt-gt"></div></article>
-        <article class="pt-card"><header class="pt-ch"><h3>win rate by rating gap</h3><span class="pt-meta">their rating vs yours</span></header><div id="pt-gap"></div></article>
-        <article class="pt-card"><header class="pt-ch"><h3>who guessed first</h3><span class="pt-meta">the first guess starts the countdown</span></header><div id="pt-first"></div></article>
       </div>
 
       <div class="pt-panel" role="tabpanel" id="pt-panel-practice" aria-labelledby="pt-tab-practice" hidden>
@@ -2373,9 +2370,9 @@ const CSS = `
 
 /* layout */
 /* one screen, no page scroll: top bar, scope bar, then the views (tabs, scrolling on their own) beside the map + detail panel.
-   capped in width and centered, so a big monitor gets margins, not stretched cards */
-#pt .pt-app{position:absolute;inset:0;max-width:1440px;margin:0 auto;display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:12px;padding:16px 16px 16px}
-#pt .pt-body{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(340px,1fr);gap:12px;min-height:0}
+   the stats column has a fixed range of widths and scrolls; the map and its panel take the rest */
+#pt .pt-app{position:absolute;inset:0;display:grid;grid-template-rows:auto auto minmax(0,1fr);gap:12px;padding:16px 16px 16px}
+#pt .pt-body{display:grid;grid-template-columns:clamp(460px,36vw,620px) minmax(0,1fr);gap:12px;min-height:0}
 #pt .pt-views{position:relative;display:flex;flex-direction:column;gap:10px;min-width:0;min-height:0;container:views/inline-size}
 #pt .pt-scroller{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;outline:none;container-type:inline-size;margin-right:-6px;padding-right:2px}
 #pt .pt-panel{display:flex;flex-direction:column;gap:12px;padding-bottom:8px}
@@ -2395,7 +2392,11 @@ const CSS = `
 #pt #pt-nick{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:500}
 /* the scope bar: everything that decides what gets counted, in one place */
 #pt .pt-scope{position:relative;z-index:20;display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
-#pt .pt-period,#pt .pt-dfilters{gap:6px;flex-wrap:nowrap}
+#pt .pt-period{gap:6px;flex-wrap:nowrap}
+#pt .pt-filterwrap{position:relative}
+#pt .pt-filterbtn{gap:6px;padding:0 12px}#pt .pt-filterbtn::before{display:none}#pt .pt-filterbtn.pt-on{border-color:var(--accent)}
+#pt .pt-filterbtn #pt-filter-label{display:inline-block;width:148px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left} /* one width for every label, so the bar never shifts */
+#pt .pt-filterpop{left:0;right:auto;width:auto;gap:8px;z-index:30}#pt .pt-filterpop .pt-seg{align-self:flex-start}#pt .pt-filterpop .pt-link{align-self:flex-start;margin-top:4px}
 #pt .pt-tabbar{display:flex;align-items:center;gap:12px;flex:none;border-bottom:1px solid var(--line)}
 #pt .pt-stat{margin-left:auto;padding-right:4px;white-space:nowrap}
 #pt .pt-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;border:1px dashed var(--line-strong);font-size:11px;font-weight:500;color:var(--subtle);white-space:nowrap} /* this card ignores part of the scope */
@@ -2485,7 +2486,7 @@ const CSS = `
 #pt .pt-modes{display:flex;gap:4px;flex-wrap:wrap}
 #pt .pt-pill{display:flex;gap:6px;align-items:center;height:var(--h);padding:0 11px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);font-size:13px;color:var(--subtle)}
 #pt .pt-pill::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--k)}
-#pt .pt-pill b{min-width:42px;text-align:right;color:var(--fg);font-weight:600}#pt .pt-pill small{width:34px;font-size:11px;font-weight:600} /* fixed slots: switching period or mode never resizes a pill */
+#pt .pt-pill b{color:var(--fg);font-weight:600}
 #pt .pt-stepper.pt-inert .pt-mname{color:var(--subtle)}
 #pt button.pt-pill{font-family:inherit;cursor:pointer}#pt button.pt-pill:hover{background:var(--hover)}
 #pt .pt-pill.pt-on{background:var(--wash-2);border-color:var(--k);color:var(--fg)}
@@ -2518,8 +2519,8 @@ const CSS = `
 #pt .pt-drow:first-child,#pt .pt-crow:first-child{border-top-color:transparent}
 #pt .pt-drow{grid-template-columns:minmax(0,1fr) 160px 150px 48px;gap:16px;height:var(--drow-h);cursor:pointer}
 #pt :is(.pt-crow,tr)[data-country],#pt [data-key]{cursor:pointer}
-#pt :is(#pt-duels,#pt-recent){display:flex;flex-direction:column;min-height:calc(var(--rows,0) * var(--drow-h))} /* a full page tall whatever the filters in the card pick (see renderDuelPage) */
-#pt :is(#pt-duels,#pt-recent)>.pt-emptybox,#pt :is(#pt-best,#pt-worst)>.pt-emptybox{flex:1}
+#pt #pt-duels{display:flex;flex-direction:column;min-height:calc(var(--rows,0) * var(--drow-h))} /* a full page tall whatever the filters in the card pick (see renderDuelPage) */
+#pt #pt-duels>.pt-emptybox,#pt :is(#pt-best,#pt-worst)>.pt-emptybox{flex:1}
 #pt :is(#pt-best,#pt-worst){display:flex;flex-direction:column;min-height:calc(5 * 50px)}#pt .pt-bw .pt-crow{height:50px} /* five rows each, whichever stat is picked */
 #pt .pt-crow{grid-template-columns:16px 28px minmax(0,1fr) 72px 60px}
 #pt .pt-crow.pt-rrow{grid-template-columns:28px minmax(0,1fr) auto 64px;height:50px}
@@ -2598,7 +2599,7 @@ const CSS = `
 #pt .pt-mapnote{top:60px;bottom:auto;height:calc(100% - 60px)}
 
 /* map */
-#pt .pt-mapcard{display:grid;grid-template-rows:minmax(0,1fr) minmax(0,46%);min-width:0;min-height:0;border-radius:var(--r-card);border:1px solid var(--line);overflow:hidden;background:var(--map-water)}
+#pt .pt-mapcard{display:grid;grid-template-columns:minmax(0,1fr) 360px;min-width:0;min-height:0;border-radius:var(--r-card);border:1px solid var(--line);overflow:hidden;background:var(--map-water)}
 #pt #pt-mapbox{position:relative;min-height:0}
 #pt #pt-gmap{position:absolute;inset:0;background:var(--map-water)}
 #pt .maplibregl-ctrl-attrib{background:rgb(20 20 24/.75)!important;color:var(--subtle);font-size:10px}
@@ -2610,7 +2611,7 @@ const CSS = `
 #pt .pt-legend{box-shadow:var(--sh);display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
-#pt .pt-detail{min-height:0;border-top:1px solid var(--line);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;background:var(--surface)} /* the summary sits beside the map, scrolling on its own (a long duel's table doesn't nudge it sideways) */
+#pt .pt-detail{min-height:0;border-left:1px solid var(--line);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;background:var(--surface)} /* the summary sits beside the map, scrolling on its own (a long duel's table doesn't nudge it sideways) */
 #pt .pt-dempty{display:none;height:100%;align-items:center;justify-content:center;padding:24px}
 #pt .pt-hint{display:flex;flex-direction:column;gap:8px;max-width:260px;font-size:13px;color:var(--subtle)}
 #pt .pt-hint b{font-size:14px;font-weight:600;color:var(--muted)}#pt .pt-hint p{line-height:1.5}
@@ -2660,18 +2661,12 @@ const CSS = `
 @container (max-width:560px){#pt .pt-kpis{grid-template-columns:1fr 1fr}#pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
   #pt .pt-bw{grid-template-columns:1fr;gap:16px}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}}
 @container (min-width:561px){#pt .pt-bw{grid-template-columns:1fr 1fr}}
-/* overview: one column, or the rating beside its chart when there's room */
-#pt .pt-ov:not([hidden]){display:grid;grid-template-areas:"elo" "kpis" "prog" "recent";align-items:start}
-#pt .pt-elo{grid-area:elo}#pt .pt-kpis{grid-area:kpis}#pt .pt-prog{grid-area:prog}#pt .pt-recent{grid-area:recent}
-@container (min-width:740px){#pt .pt-ov:not([hidden]){grid-template-columns:minmax(0,1fr) minmax(0,1.7fr);grid-template-areas:"elo prog" "kpis kpis" "recent recent";align-items:stretch}
-  #pt .pt-prog .pt-chart{height:auto;flex:1;min-height:180px}}
-/* patterns: three across when there's room */
-@container (min-width:900px){#pt #pt-panel-patterns:not([hidden]){display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:start}
-  #pt #pt-panel-patterns .pt-ch{flex-direction:column;align-items:flex-start;gap:2px}#pt #pt-panel-patterns .pt-xrow{grid-template-columns:minmax(0,1fr) 56px 44px;gap:10px}}
 /* a narrow panel: a duel row takes two lines (when + rating change, then hp + ratings), and the count steps aside for the tabs */
-@container (max-width:500px){#pt :is(#pt-duels,#pt-recent){--drow-h:72px}#pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";gap:4px 12px}
+@container (max-width:500px){#pt #pt-duels{--drow-h:72px}#pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";gap:4px 12px}
   #pt .pt-drow>.pt-cname{grid-area:when}#pt .pt-drow>b{grid-area:change}#pt .pt-drow>.pt-hp{grid-area:hp;height:24px}#pt .pt-drow>.pt-opp{grid-area:ratings}}
 @container views (max-width:560px){#pt .pt-stat{display:none}}
+/* a narrower window: the detail panel goes under the map */
+@media (max-width:1240px){#pt .pt-mapcard{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,44%)}#pt .pt-detail{border-left:0;border-top:1px solid var(--line)}}
 /* narrower still: the map goes on top and the views below it */
 @media (max-width:960px){#pt .pt-body{grid-template-columns:1fr;grid-template-rows:minmax(260px,42%) minmax(0,1fr)}#pt .pt-mapcard{grid-row:1;grid-template-columns:minmax(0,1fr) 300px;grid-template-rows:none}
   #pt .pt-detail{border-top:0;border-left:1px solid var(--line)}}
