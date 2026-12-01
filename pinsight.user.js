@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.24.4
+// @version      1.25.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -84,7 +84,9 @@ const unixSeconds = isoTime => Date.parse(isoTime.slice(0, 19) + 'Z') / 1e3;
 const movementMode = movement => !movement.forbidMoving ? 'moving' : movement.forbidRotating ? 'nmpz' : 'nm';
 const round5 = x => Math.round(x * 1e5) / 1e5;
 const decodePanoId = id => /^([0-9a-f]{2})+$/i.test(id) ? id.match(/../g).map(hex => String.fromCharCode(parseInt(hex, 16))).join('') : id;
-const RANKED_MODES = { StandardDuels: 'moving', NoMoveDuels: 'nm', NmpzDuels: 'nmpz' };
+const RANKED_MODES = { StandardDuels: 'moving', NoMoveDuels: 'nm', NmpzDuels: 'nmpz', TurboDuels: 'turbo' };
+// turbo (always no move, 30 s rounds, 1x multiplier steps) queues and rates apart from no move; matched by name in case geoguessr's id differs from 'TurboDuels'
+const rankedMode = name => RANKED_MODES[name] || (/turbo/i.test(name || '') ? 'turbo' : null);
 
 // a duel from the api → its rows ({ id, R, E, U }), or null when it isn't yours or isn't a ranked solo duel
 // (team, unranked, private and classic games are ignored). E is empty while geoguessr hasn't written the rating change yet.
@@ -94,7 +96,7 @@ function parseDuel(duel) {
   if (!myTeam) return null; // someone else's replay
   const theirTeam = duel.teams.find(team => team !== myTeam), me = myTeam.players[0], them = theirTeam.players[0];
   const options = duel.options, map = options.map.name;
-  const mode = RANKED_MODES[options.competitiveGameMode] || movementMode(duel.movementOptions || options.movementOptions || {}); // the ranked mode is the real answer
+  const mode = rankedMode(options.competitiveGameMode) || movementMode(duel.movementOptions || options.movementOptions || {}); // the ranked mode is the real answer
   const rounds = me.guesses.map(guess => {
     const round = duel.rounds.find(r => r.roundNumber === guess.roundNumber), pano = round.panorama, guessedAt = unixSeconds(guess.created);
     return toRow(COLUMNS.round, { time: guessedAt, map, mode, kind: 'duel', lat: round5(pano.lat), lng: round5(pano.lng), score: guess.score,
@@ -110,7 +112,7 @@ function parseDuel(duel) {
   // it ended 3+ minutes ago; until then E stays empty and it's checked again later
   const ranked = (me.progressChange || {}).rankedSystemProgress;
   const unrated = ranked && ranked.ratingAfter == null && ranked.ratingBefore == null && Date.now() / 1e3 - (lastEnd || start) > 180;
-  const ratings = ranked && (ranked.ratingAfter != null || unrated) ? [toRow(COLUMNS.rating, { time: start, mode: RANKED_MODES[ranked.gameMode] || mode,
+  const ratings = ranked && (ranked.ratingAfter != null || unrated) ? [toRow(COLUMNS.rating, { time: start, mode: rankedMode(ranked.gameMode) || mode,
     ratingBefore: ranked.ratingBefore ?? null, ratingAfter: ranked.ratingAfter ?? null,
     modeRatingBefore: ranked.gameModeRatingBefore ?? null, modeRatingAfter: ranked.gameModeRatingAfter ?? null,
     myRating: me.rating ?? null, theirRating: them.rating ?? null, win: won, map, gameId: duel.gameId })] : [];
@@ -1017,7 +1019,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   const roundOf = Object.fromEntries(rounds.map(round => [roundKey(round), round]));
   // one mode, or all of them pooled ('all': the overall rating stands in for the mode's). opens on your latest duel's mode;
   // one you pick sticks (in this tab) until your next duel
-  const MODES = ['moving', 'nm', 'nmpz'], latestId = ratings.at(-1)?.gameId;
+  const MODES = ['moving', 'nm', 'nmpz', 'turbo'], latestId = ratings.at(-1)?.gameId;
   let mode = kept.last === latestId ? oneOf(kept.mode, [...MODES, 'all'], null) : null;
   mode ||= ratings.at(-1)?.mode || 'moving';
   const inMode = row => mode === 'all' || row.mode === mode;
@@ -1237,7 +1239,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     return null;
   };
   function renderScopeBar() {
-    el('modes').innerHTML = [...MODES, 'all'].map(m => {
+    const played = MODES.filter(m => m !== 'turbo' || ratings.some(rating => rating.mode === 'turbo') || mode === 'turbo'); // turbo only shows once you've played it
+    el('modes').innerHTML = [...played, 'all'].map(m => {
       const list = ratings.filter(rating => (m === 'all' || rating.mode === m) && rating.time >= view.since && rating.time < view.until);
       const wins = list.filter(rating => rating.win).length, now = ratingAt(m, view.until);
       const title = `${m === 'all' ? 'every mode, with your overall rating' : m}${list.length ? ` · ${periodName()}: ${count(list.length, 'duel')}, ${wins}–${list.length - wins}` : ''}`;
@@ -2329,7 +2332,7 @@ const CSS = `
   --line:rgb(255 255 255/.09);--line-strong:rgb(255 255 255/.16);--map-land:#232329;--map-water:#141418;--map-border:#3a3a41;
   --fg:#f4f4f6;--muted:#c2c3ca;--subtle:#8e909a;
   --p-blue:#7ea6ff;--p-lav:#b49bff;--p-pink:#ff8ab4;--p-peach:#ffb56b;--p-mint:#5fe8b0;--p-yellow:#ffdf4d;--p-gold:#ffc61a;--miss-country:#ff9a4d;
-  --mode-moving:#7ea6ff;--mode-nm:#e3c08d;--mode-nmpz:#b49bff;--mode-all:#f4f4f6;
+  --mode-moving:#7ea6ff;--mode-nm:#e3c08d;--mode-nmpz:#b49bff;--mode-turbo:#ff7a59;--mode-all:#f4f4f6;
   --accent:#b49bff;--accent-hover:#c7b4ff;--accent-fg:#16122a;--pos:#5fe8b0;--wrong:#ff8ab4;
   --bg-solid:#101014;--sort-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");--r-card:12px;--r-inner:8px;--r-ctl:8px;--r-in:6px;--h:36px;--drow-h:56px;--sh:0 1px 2px rgb(0 0 0/.25),0 8px 24px -12px rgb(0 0 0/.6);
   background:var(--bg);backdrop-filter:blur(14px) saturate(140%);color:var(--fg);font:400 14px/1.5 "Geist Variable",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
@@ -2342,7 +2345,7 @@ const CSS = `
 #pt ::-webkit-scrollbar-thumb:hover{background:var(--subtle) padding-box}
 #pt :is(button,input,select,textarea){font-family:inherit;line-height:normal}
 #pt [hidden]{display:none!important}
-#pt.pt-cb{--p-mint:#3fa9ff;--p-pink:#ff9330;--pos:#3fa9ff;--wrong:#ff9330;--miss-country:#b49bff;--mode-moving:#c3cedb} /* colorblind: blue/orange instead of mint/pink (and moving off blue) */
+#pt.pt-cb{--p-mint:#3fa9ff;--p-pink:#ff9330;--pos:#3fa9ff;--wrong:#ff9330;--miss-country:#b49bff;--mode-moving:#c3cedb;--mode-turbo:#5fd8c0} /* colorblind: blue/orange instead of mint/pink (and moving off blue) */
 #pt.pt-away{visibility:hidden;pointer-events:none;backdrop-filter:none;opacity:0} /* opacity: nothing inside can show, whatever its own visibility says */
 #pt.pt-away *,#pt.pt-away *::before,#pt.pt-away *::after{visibility:hidden!important} /* maplibre's attribution sets visibility:visible, which beats an inherited hidden */
 #pt .pt-loader{display:none;position:absolute;z-index:30;top:50%;left:50%;transform:translate(-50%,-50%);align-items:center;gap:10px;height:var(--h);padding:0 16px;
@@ -2385,7 +2388,7 @@ const CSS = `
 #pt .pt-slash{color:var(--subtle);font-weight:400}
 #pt #pt-nick{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:500}
 /* the scope bar: everything that decides what gets counted, in one place */
-#pt .pt-scope{position:relative;z-index:20;display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
+#pt .pt-scope{position:relative;z-index:20;display:flex;align-items:center;gap:8px 8px;flex-wrap:wrap;padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
 #pt .pt-period{gap:6px;flex-wrap:nowrap}
 #pt .pt-filters{gap:6px;flex-wrap:nowrap}#pt .pt-clearbtn{height:var(--h);padding:0 14px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--fg);font:inherit;font-size:13px;font-weight:500;cursor:pointer}#pt .pt-clearbtn:hover{background:var(--hover)}#pt .pt-clearbtn:focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}#pt .pt-filters .pt-seg button{padding:0 9px}#pt .pt-period .pt-seg:first-child button{padding:0 9px}
 #pt .pt-tabbar{display:flex;align-items:center;gap:12px;flex:none;border-bottom:1px solid var(--line)}
@@ -2474,8 +2477,8 @@ const CSS = `
 #pt :is(tr,i)[role=button]:focus-visible{outline:2px solid var(--p-lav);outline-offset:-2px}
 
 /* overview */
-#pt .pt-modes{display:flex;gap:4px;flex-wrap:wrap}
-#pt .pt-pill{display:flex;gap:6px;align-items:center;height:var(--h);padding:0 9px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);font-size:13px;color:var(--subtle)}
+#pt .pt-modes{display:flex;gap:3px;flex-wrap:nowrap}
+#pt .pt-pill{display:flex;gap:6px;align-items:center;height:var(--h);padding:0 8px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);font-size:13px;color:var(--subtle)}
 #pt .pt-pill::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--k)}
 #pt .pt-pill b{color:var(--fg);font-weight:600}
 #pt .pt-stepper.pt-inert .pt-mname{color:var(--subtle)}
@@ -2640,7 +2643,7 @@ const CSS = `
 #pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{width:.85em;height:.85em;margin-right:.3em;vertical-align:-.06em;fill:var(--p-gold);stroke:var(--p-gold)}
-#pt .pt-stepper button{display:grid;place-items:center;padding:0 8px}#pt .pt-stepper .pt-mname{width:104px;padding:0 4px;overflow:hidden;text-overflow:ellipsis;text-align:center;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
+#pt .pt-stepper button{display:grid;place-items:center;padding:0 8px}#pt .pt-stepper .pt-mname{width:92px;padding:0 4px;overflow:hidden;text-overflow:ellipsis;text-align:center;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
 #pt .pt-months thead th{position:sticky;top:0;background:var(--surface)}#pt .pt-months tr.pt-on td{color:var(--fg)}
 #pt .pt-months tbody tr{cursor:pointer}#pt .pt-months tbody tr.pt-on td{background:var(--wash-2)}
 #pt .pt-pclose{position:absolute;top:14px;right:14px;display:grid;place-items:center;width:30px;height:30px;padding:0;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);cursor:pointer}
