@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.31.4
+// @version      1.32.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -974,7 +974,9 @@ const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-i
   box-shadow:0 0 0 1px rgb(0 0 0/.6),0 12px 32px -8px rgb(0 0 0/.8);pointer-events:none;font:400 13px/1.5 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
 #pt-seen .h{display:flex;justify-content:space-between;align-items:center;gap:12px}#pt-seen .h b{font-weight:500}#pt-seen .dim{color:#8e909a}
 #pt-seen .d{margin-top:6px;font-size:22px;font-weight:500;line-height:1.2;font-variant-numeric:tabular-nums}#pt-seen .d small{margin-left:6px;font-size:13px;font-weight:400;color:#8e909a}
-#pt-seen table{width:100%;margin-top:12px;border-collapse:collapse;font-variant-numeric:tabular-nums}#pt-seen th{text-align:left;font-weight:400;color:#8e909a;padding:0 0 4px}
+#pt-seen{--now:#5fe8b0}#pt-seen.cb{--now:#3fa9ff}#pt-seen .m{display:block;margin-top:12px;border-radius:8px;border:1px solid rgb(255 255 255/.09)}
+#pt-seen .lg{display:flex;gap:12px;margin-top:6px;font-size:12px;color:#8e909a}#pt-seen .lg i{display:inline-block;width:8px;height:8px;margin-right:5px;border-radius:50%}
+#pt-seen table{width:100%;margin-top:10px;border-collapse:collapse;font-variant-numeric:tabular-nums}#pt-seen th{text-align:left;font-weight:400;color:#8e909a;padding:0 0 4px}
 #pt-seen td{padding:4px 0;border-top:1px solid rgb(255 255 255/.09)}#pt-seen td:first-child{color:#8e909a;width:72px}#pt-seen td+td,#pt-seen th+th{padding-left:8px}
 #pt-seen .f{margin-top:10px;font-size:12px;color:#8e909a}#pt-seen .r{display:flex;justify-content:space-between;gap:12px;margin-top:2px}
 #pt-seen .pos{color:#5fe8b0}#pt-seen .neg{color:#ff8ab4}#pt-seen.cb .pos{color:#3fa9ff}#pt-seen.cb .neg{color:#ff9330}
@@ -996,6 +998,46 @@ function spotHistory(spot) { // the same street view: the same pano, or (when th
   }
   return found.sort((a, b) => b.time - a.time);
 }
+// a small map of the spot and both guesses, drawn from the bundled country borders (the same ones that tag guess countries), in the
+// dashboard map's colors. equirectangular, centred on the spot, fitted to the three points
+function spotMap(spot, last, guess, width, height) {
+  const wrap = lng => { let d = lng - spot.lng; while (d > 180) d -= 360; while (d < -180) d += 360; return d; }; // longitudes relative to the spot
+  const points = [spot, last, guess].map(point => ({ x: wrap(point.lng), y: point.lat }));
+  let west = Math.min(...points.map(p => p.x)), east = Math.max(...points.map(p => p.x)), south = Math.min(...points.map(p => p.y)), north = Math.max(...points.map(p => p.y));
+  const midLat = Math.max(-70, Math.min(70, (south + north) / 2)), squash = Math.cos(midLat * Math.PI / 180);
+  let spanX = Math.max((east - west) * squash, 3), spanY = Math.max(north - south, 3); // degrees on screen; at least a few, so a close guess still has land around it
+  spanX *= 1.5; spanY *= 1.5;
+  if (spanX / spanY > width / height) spanY = spanX * height / width; else spanX = spanY * width / height;
+  const cx = (west + east) / 2 * squash, cy = (south + north) / 2, scale = width / spanX;
+  const project = (x, y) => [(x * squash - cx) * scale + width / 2, (cy - y) * scale + height / 2];
+  const viewWest = (cx - spanX / 2) / squash, viewEast = (cx + spanX / 2) / squash, viewSouth = cy - spanY / 2, viewNorth = cy + spanY / 2;
+  let land = '';
+  for (const shape of getCountryShapes() || []) for (const [outline, ...holes] of shape.polygons) {
+    let ow = 180, oe = -180;
+    for (const [lng] of outline) { ow = Math.min(ow, lng); oe = Math.max(oe, lng); }
+    const center = (ow + oe) / 2, shift = wrap(center) - (center - spot.lng); // moves the polygon by ±360 to the spot's side of the antimeridian
+    let pw = 180, pe = -180, ps = 90, pn = -90;
+    for (const [lng, lat] of outline) { const x = lng - spot.lng + shift; pw = Math.min(pw, x); pe = Math.max(pe, x); ps = Math.min(ps, lat); pn = Math.max(pn, lat); }
+    if (pe < viewWest || pw > viewEast || pn < viewSouth || ps > viewNorth) continue;
+    for (const ring of [outline, ...holes]) {
+      let d = '', lastX = null, lastY = null;
+      for (const [lng, lat] of ring) {
+        const [x, y] = project(lng - spot.lng + shift, lat);
+        if (lastX !== null && Math.abs(x - lastX) < 0.8 && Math.abs(y - lastY) < 0.8) continue; // finer than a pixel
+        d += `${d ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`; lastX = x; lastY = y;
+      }
+      if (d) land += d + 'Z';
+    }
+  }
+  const [sx, sy] = project(points[0].x, points[0].y), [lx, ly] = project(points[1].x, points[1].y), [gx, gy] = project(points[2].x, points[2].y);
+  return `<svg class="m" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" aria-label="the spot, your guess last time and your guess now">
+    <rect width="${width}" height="${height}" fill="#101014"/><path d="${land}" fill="#232329" stroke="#3a3a41" stroke-width=".6" fill-rule="evenodd"/>
+    <line x1="${sx}" y1="${sy}" x2="${lx}" y2="${ly}" stroke="#8e909a" stroke-width="1.2" stroke-dasharray="3 3"/>
+    <line x1="${sx}" y1="${sy}" x2="${gx}" y2="${gy}" stroke="var(--now)" stroke-width="1.5" stroke-dasharray="3 3"/>
+    <circle cx="${lx}" cy="${ly}" r="4.5" fill="#8e909a" stroke="#141418" stroke-width="1.5"/>
+    <circle cx="${gx}" cy="${gy}" r="5" fill="var(--now)" stroke="#141418" stroke-width="1.5"/>
+    <circle cx="${sx}" cy="${sy}" r="5" fill="#f4f4f6" stroke="#141418" stroke-width="1.5"/></svg>`;
+}
 function drawPracticeOverlay(spot, guess, past) {
   loadFont();
   const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
@@ -1007,17 +1049,17 @@ function drawPracticeOverlay(spot, guess, past) {
   const asDuel = Math.round(guess.km < 0.025 ? 5000 : 5000 * Math.exp(-10 * guess.km / size));
   const closer = Math.round(last.km - guess.km), kmTone = closer > 0 ? 'pos' : closer < 0 ? 'neg' : '';
   const scoreTone = asDuel > last.score ? 'pos' : asDuel < last.score ? 'neg' : '';
-  const direction = point => COMPASS[Math.round(bearingTo(spot.lat, spot.lng, point.lat, point.lng) / 45) % 8];
   const card = document.getElementById('pt-seen') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-seen' }));
   if (!document.getElementById('pt-seen-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-seen-css', textContent: PRACTICE_CSS }));
   card.classList.toggle('cb', colorblind());
   const row = (label, then, now, nowClass = '', title = '') => `<tr><td>${label}</td><td>${then}</td><td class="${nowClass}"${title ? ` title="${title}"` : ''}>${now}</td></tr>`;
   card.innerHTML = `<div class="h"><span><b>you've been here</b> <span class="dim">· ${escapeHtml(nameAt(spot.lat, spot.lng))}</span></span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
     <div class="d ${kmTone}">${closer === 0 ? 'same distance' : `${Math.abs(closer).toLocaleString()} km ${closer > 0 ? 'closer' : 'farther'}`}<small>than last time</small></div>
+    ${spotMap(spot, last, guess, 268, 150)}
+    <div class="lg"><span><i style="background:#f4f4f6"></i>the spot</span><span><i style="background:#8e909a"></i>last time</span><span><i style="background:var(--now)"></i>now</span></div>
     <table><tr><th></th><th>last time</th><th>now</th></tr>
       ${row('distance', formatKm(last.km), formatKm(guess.km), kmTone)}
       ${row('score', last.score.toLocaleString(), `${asDuel.toLocaleString()} <span class="dim">(${guess.score.toLocaleString()} here)</span>`, scoreTone, 'what this guess would score on the duel map. this map is smaller, so it scores the same miss lower')}
-      ${row('direction', direction(last), direction(guess))}
       ${row('country', escapeHtml(nameAt(last.lat, last.lng)), escapeHtml(nameAt(guess.lat, guess.lng)))}
       ${last.seconds ? row('took', `${Math.max(1, Math.round(last.seconds - 4))}s`, '<span class="dim">–</span>') : ''}</table>
     <div class="f">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}${past.length > 1 ? ` · ${past.length} guesses here, avg ${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()}, best ${Math.max(...past.map(point => point.score)).toLocaleString()}` : ''}</div>`;
