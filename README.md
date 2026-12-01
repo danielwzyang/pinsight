@@ -3,11 +3,11 @@ press **`** on any geoguessr page to open it (you can change the key in options)
 
 ### what you get
 - everything split by mode (moving / nm / nmpz) or pooled (all, with your overall rating), opening on the mode of your latest duel
-- date ranges like geoguessr's, all in utc: today, this week (from monday), this season (monthly, from the 1st), 90 days or all. your filters and views are remembered
+- date ranges like geoguessr's, all in utc: today, this week (from monday), this season (monthly, from the 1st), 90 days or all. with season picked, **‹ ›** step back through earlier seasons, and a seasons table lists every one (duels, record, rating start → end, peak, avg score): click a row to look at it. your filters and views are remembered
 - today's duels, record and rating change for the mode
 - your mode rating and overall rating over time on one chart, plus avg score and your win rate over the last 20 duels. rating changes between logged duels (decay, or a duel pinsight missed) are shown dotted and never counted as a loss
 - win rate, rounds won, guessed first %, points vs your opponent per round, avg score, 4,500+ rate, 5ks, right-country rate
-- every round on a map, colored by how far off you were, with a summary panel beside it. click a dot for that round: both guesses on the map (you mint, them pink), both scores, who guessed first, and the damage. click a duel for all its rounds as a table, like geoguessr's summary. **← →** step through rounds (in a duel they cycle through the overview and every round), **b** bookmarks
+- every round on a map, colored by how far off you were, with a summary panel beside it. a dot and a duel do the same thing: the duel's rounds get numbered on the map (the rest dim back, still clickable), its row lights up in duel history, and its rounds show as a table, like geoguessr's summary. clicking a dot also puts that round in focus: both guesses on the map (you mint, them pink), both scores, who guessed first, and the damage. hovering a duel in history lights its dots, and clicking the empty map steps back **← →** step through rounds (in a duel they cycle through the overview and every round), **b** bookmarks
 - 5ks in gold, and round numbers on a picked duel's pins
 - duel history with hp round by round, filterable by wins / losses and higher / lower rated opponents, or just one day
 - best and worst countries by right country, region, avg score, 4,500+, rounds won or points vs your opponent

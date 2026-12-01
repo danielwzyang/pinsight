@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.21.3
+// @version      1.22.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -913,23 +913,23 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst');
   let practiceCount = Number.isInteger(prefs.n) && prefs.n > 0 ? prefs.n : 50; // what you asked for; a smaller pool shows fewer without changing it
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games'); // shade days by how much you played, or by how they went
+  let seasonBack = Number.isInteger(prefs.seasonBack) && prefs.seasonBack >= 0 && prefs.seasonBack < 600 ? prefs.seasonBack : 0; // with the range on 'season': how many seasons before this one
   // what you were doing when the dashboard was last rebuilt (a duel came in, a sync, a restore), so a rebuild doesn't
   // throw you back to the top: scroll, the picked duel / round / day, and the pages. closeApp saves it
   const kept = window.__pinsightState || {};
   const keptDay = day => Number.isInteger(day) ? day : null;
   let selectedGame = duelOf[kept.selectedGame] ? kept.selectedGame : '', selectedRound = null; // a duel deleted since: gone
   let duelDay = typeof kept.duelDay === 'string' ? kept.duelDay : '', duelUtcDay = keptDay(kept.duelUtcDay); // duel history's day: a local day from its picker, or a utc day from the activity calendar
-  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, calendarColors, n: practiceCount } });
+  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, calendarColors, seasonBack, n: practiceCount } });
   // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
   // only the labels on duels and rounds (and searching them) are in your own time zone
   const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
   const utcWeekStart = () => { const now = new Date(); return (Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - (now.getUTCDay() + 6) % 7 * 864e5) / 1e3; };
-  const rangeStart = () => {
-    const now = new Date();
-    return { today: utcDayStart(), week: utcWeekStart(), season: Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1e3,
-      90: Date.now() / 1e3 - 90 * 86400, all: 0 }[range];
-  };
-  const RANGE_TEXT = { today: ' today', week: ' this week', season: ' this season', 90: ' in the last 90 days', all: '' };
+  const monthStart = back => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1) / 1e3; }; // the 1st, utc, `back` seasons ago
+  const rangeStart = () => ({ today: utcDayStart(), week: utcWeekStart(), season: monthStart(range === 'season' ? seasonBack : 0), 90: Date.now() / 1e3 - 90 * 86400, all: 0 }[range]);
+  const rangeEnd = () => range === 'season' && seasonBack ? monthStart(seasonBack - 1) : Infinity; // a past season stops where the next begins
+  const RANGE_TEXT = { today: ' today', week: ' this week', 90: ' in the last 90 days', all: '' };
+  const rangeText = () => range === 'season' ? (seasonBack ? ` in ${utcFormat({ month: 'long', year: 'numeric' })(new Date(monthStart(seasonBack) * 1e3))}` : ' this season') : RANGE_TEXT[range];
   const bookmarks = new Set(data.bookmarks || []), roundKey = round => `${round.gameId}:${round.time}`;
   // one mode, or all of them pooled ('all': the overall rating stands in for the mode's). opens on your latest duel's mode;
   // one you pick sticks (in this tab) until your next duel
@@ -996,6 +996,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   const near = (lng, guessLng) => guessLng - lng > 180 ? guessLng - 360 : lng - guessLng > 180 ? guessLng + 360 : guessLng;
   const guessPoint = round => [near(round.lng, round.guessLng), round.guessLat];
   // basemap: openfreemap vector tiles (free, no key), drawn with just what we need: land, water, borders, country names
+  // the rest of the map, while a duel is picked ('d' on its points), and a point under the pointer (or in the duel row under it)
+  const DIM = ['==', ['coalesce', ['get', 'd'], 0], 1], HOVER = ['boolean', ['feature-state', 'hover'], false];
   const mapStyle = () => ({ version: 8, glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
       ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])) },
@@ -1010,19 +1012,20 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
           'text-size': ['interpolate', ['linear'], ['zoom'], 1, 10, 5, 13], 'text-max-width': 8 },
         paint: { 'text-color': token('subtle'), 'text-halo-color': token('map-land'), 'text-halo-width': 1 } },
       // our data, bottom to top: glow, lines to guesses, guess pins, the selected ring, then the dots (on top, so all stay clickable)
-      { id: 'glow', type: 'circle', source: 'pts', paint: { 'circle-radius': 6, 'circle-color': ['get', 'c'], 'circle-opacity': .16 } },
+      { id: 'glow', type: 'circle', source: 'pts', paint: { 'circle-radius': 6, 'circle-color': ['get', 'c'], 'circle-opacity': ['case', DIM, .04, .16] } },
       // guess lines and pins, in each player's color (c)
       { id: 'lines', type: 'line', source: 'lines', layout: { 'line-cap': 'round' }, paint: { 'line-color': ['get', 'c'], 'line-opacity': ['get', 'o'], 'line-width': ['get', 'w'] } },
       { id: 'guesses', type: 'circle', source: 'guesses', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': token('surface'), 'circle-stroke-width': 1.5 } },
       { id: 'ring', type: 'circle', source: 'ring', paint: { 'circle-radius': ['get', 'r'], 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } },
       // dots; a picked duel's dots (n = round number) are big enough to hold their number. a 5k (g) is a gold star (the 'stars'
       // layer) over an invisible dot of its own, so it stays clickable like the rest
-      { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['get', 'g'] }, paint: {
+      { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['+', ['get', 'g'], ['case', ['has', 'n'], 2, 0]] }, paint: {
         'circle-radius': ['case', ['has', 'n'], ['case', ['boolean', ['feature-state', 'hover'], false], 9, 8], ['==', ['get', 'g'], 1], 5, ['boolean', ['feature-state', 'hover'], false], 5.5, 3.5],
-        'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-opacity': ['case', ['==', ['get', 'g'], 1], 0, 1],
+        'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-opacity': ['case', ['==', ['get', 'g'], 1], 0, HOVER, 1, DIM, .3, 1],
         'circle-stroke-width': ['case', ['==', ['get', 'g'], 1], 0, ['boolean', ['feature-state', 'hover'], false], 1.5, 0] } },
       { id: 'stars', type: 'symbol', source: 'pts', filter: ['==', ['get', 'g'], 1], layout: { 'icon-image': 'pt-star', 'icon-allow-overlap': true, 'icon-ignore-placement': true,
-        'icon-size': ['case', ['has', 'n'], 1, .5] } }, // the size of a dot (a picked duel's: the size of its numbered dots)
+        'icon-size': ['case', ['has', 'n'], 1, .5] }, // the size of a dot (a picked duel's: the size of its numbered dots)
+        paint: { 'icon-opacity': ['case', HOVER, 1, DIM, .35, 1] } },
       // round numbers: drawn as little images in the dashboard's font (the map's own text uses its glyph font)
       { id: 'nums', type: 'symbol', source: 'pts', filter: ['has', 'n'], layout: { 'icon-image': ['concat', 'pt-n', ['to-string', ['get', 'n']]],
         'icon-allow-overlap': true, 'icon-ignore-placement': true } },
@@ -1056,7 +1059,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     if (round.score >= 5000) return palette.gold;
     let rgb = colorCache.get(round.km); if (!rgb) colorCache.set(round.km, rgb = `rgb(${rampAt(goodnessOf(round))})`); return rgb;
   };
-  const dotColor = round => selectedGame && round.score < 5000 ? palette.fg : roundRgb(round); // a picked duel: plain numbered dots
+  const dotColor = round => selectedGame === round.gameId && round.score < 5000 ? palette.fg : roundRgb(round); // a picked duel: plain numbered dots
   let mapRounds = [], mapPoints = []; // what the map shows now (point i = mapRounds[i])
 
   // ---------- rendering ----------
@@ -1065,13 +1068,14 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   function renderAll() {
     if (!window.Chart || closed) return;
     readPalette(); colorCache.clear();
-    const since = rangeStart();
-    const inView = row => row.time >= since && inMode(row);
-    view = { since, rounds: rounds.filter(inView), ratings: ratings.filter(inView), duels: duels.filter(inView) };
+    const since = rangeStart(), until = rangeEnd();
+    const inView = row => row.time >= since && row.time < until && inMode(row);
+    view = { since, until, rounds: rounds.filter(inView), ratings: ratings.filter(inView), duels: duels.filter(inView) };
     view.scores = view.rounds.map(round => round.score);
     view.countries = countryStats(view.rounds);
-    view.key = since + '|' + mode;
+    view.key = since + '|' + until + '|' + mode;
     if (!mapNote) el('stat').textContent = `${count(new Set(view.rounds.map(round => round.gameId)).size, 'duel')} · ${count(view.rounds.length, 'round')}`;
+    renderSeasonStepper();
     renderRatingCard();
     renderKpis();
     renderActivity();
@@ -1080,6 +1084,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     renderBestWorst();
     renderCountryTable();
     renderProgress();
+    renderSeasons();
     renderPractice();
     renderDuelList();
     renderMore();
@@ -1108,7 +1113,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     el('elo-now').textContent = last ? formatInt(ratingAfter(last)) : '–';
     el('elo-d').innerHTML = last ? `${arrow(lastChange)} last duel`
       : view.ratings.length ? 'no rating yet. geoguessr only shows it from gold up.'
-      : !ratings.length ? 'no duels yet. hit import duels (top right) to grab your recent ones.' : `no ranked ${modeWord()}duels${range === 'all' ? ' yet' : RANGE_TEXT[range]}.`;
+      : !ratings.length ? 'no duels yet. hit import duels (top right) to grab your recent ones.' : `no ranked ${modeWord()}duels${range === 'all' ? ' yet' : rangeText()}.`;
     const midnight = utcDayStart(), today = ratings.filter(rating => inMode(rating) && rating.time >= midnight);
     const ratedToday = today.filter(hasRating), wonToday = today.filter(rating => rating.win).length;
     const todayChange = ratedToday.length ? ratingAfter(ratedToday.at(-1)) - ratingBefore(ratedToday[0]) : null;
@@ -1229,13 +1234,44 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     setUtcDay(day); // duel history follows the picked day
   });
 
+  // the season picker: with the range on 'season', ‹ › step through the months you have duels in
+  const firstTime = Math.min(ratings[0]?.time ?? Infinity, rounds[0]?.time ?? Infinity); // both lists are in time order
+  const SEASON_LABEL = utcFormat({ month: 'short', year: 'numeric' });
+  const seasonName = back => SEASON_LABEL(new Date(monthStart(back) * 1e3));
+  function renderSeasonStepper() {
+    el('season').hidden = range !== 'season';
+    el('season-name').textContent = seasonName(seasonBack);
+    root.querySelector('[data-sstep="1"]').disabled = monthStart(seasonBack) <= firstTime; // nothing older
+    root.querySelector('[data-sstep="-1"]').disabled = !seasonBack;
+  }
+  const setSeason = back => { range = 'season'; seasonBack = Math.max(0, back); duelPage = tablePage = 0; highlightRange(); renderAll(); savePrefs(); };
+  // one row per season (utc calendar month) in this mode, newest first: click one to look at it
+  function renderSeasons() {
+    const now = new Date(), nowKey = now.getUTCFullYear() * 12 + now.getUTCMonth(), seasons = new Map();
+    const bucket = time => { const d = new Date(time * 1e3), key = d.getUTCFullYear() * 12 + d.getUTCMonth(); return seasons.get(key) || (seasons.set(key, { back: nowKey - key, duels: [], scores: [] }), seasons.get(key)); };
+    for (const rating of ratings) if (inMode(rating)) bucket(rating.time).duels.push(rating);
+    for (const round of rounds) if (inMode(round)) bucket(round.time).scores.push(round.score);
+    el('seasons-meta').textContent = `${mode === 'all' ? 'all modes' : mode} · calendar months, utc · click one to look at it`;
+    el('seasons').innerHTML = [...seasons.values()].sort((a, b) => a.back - b.back).map(({ back, duels: list, scores }) => {
+      const won = list.filter(rating => rating.win).length, rated = list.filter(hasRating), end = rated.length ? ratingAfter(rated.at(-1)) : null;
+      const change = rated.length ? end - ratingBefore(rated[0]) : null;
+      return `<tr data-season="${back}" tabindex="0" role="button" class="${range === 'season' && seasonBack === back ? 'pt-on' : ''}" title="look at ${seasonName(back)}">
+        <td>${seasonName(back)}${back ? '' : ' <small class="pt-dim">now</small>'}</td><td class="pt-num">${formatInt(list.length)}</td>
+        <td class="pt-num">${list.length ? `${won}–${list.length - won} <span class="pt-dim">${Math.round(100 * won / list.length)}%</span>` : '–'}</td>
+        <td class="pt-num">${rated.length ? `${formatInt(ratingBefore(rated[0]))} → ${formatInt(end)} <span class="${tone(change)}">${signed(change)}</span>` : '<span class="pt-dim">–</span>'}</td>
+        <td class="pt-num">${rated.length ? formatInt(maxOf(rated.map(ratingAfter))) : '<span class="pt-dim">–</span>'}</td>
+        <td class="pt-num">${scores.length ? formatInt(mean(scores)) : '<span class="pt-dim">–</span>'}</td></tr>`;
+    }).join('') || '<tr><td colspan="6" class="pt-dim">no duels yet.</td></tr>';
+  }
+
   // map: every round as a dot colored by how far off you were (a focused duel only changes the map, not the stats).
   // 5ks are gold; a picked duel's dots are bigger and carry their round number
   function renderMap() {
-    mapRounds = selectedGame ? roundsOf[selectedGame] || [] : view.rounds;
+    // a picked duel stays among the rest: its rounds first (big, numbered), everything else in view dimmed behind it, still clickable
+    mapRounds = selectedGame ? [...(roundsOf[selectedGame] || []), ...view.rounds.filter(round => round.gameId !== selectedGame)] : view.rounds;
     el('map-empty').hidden = !!mapRounds.length;
     mapPoints = mapRounds.map((round, i) => point([round.lng, round.lat],
-      { c: dotColor(round), g: round.score >= 5000 ? 1 : 0, ...(selectedGame ? { n: round.number ?? i + 1 } : {}) }, i));
+      { c: dotColor(round), g: round.score >= 5000 ? 1 : 0, ...(selectedGame ? round.gameId === selectedGame ? { n: round.number ?? i + 1 } : { d: 1 } : {}) }, i));
     put('pts', mapPoints); // the map can arrive after the charts; the sources simply fill in once it's there
     drawSelection();
     renderGameChip();
@@ -1338,8 +1374,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     root.querySelector('[data-prog="overall"]').hidden = allView;
     root.querySelector('[data-prog="rating"]').textContent = allView ? 'rating' : 'mode rating';
     root.querySelectorAll('[data-prog]').forEach(button => button.classList.toggle('pt-on', button.dataset.prog === progressView));
-    const { since, rounds: shownRounds, scores } = view, shown = view.ratings.filter(hasRating); // rating lines: rated duels only
-    const allModes = ratings.filter(rating => rating.time >= since && rating.ratingAfter != null && rating.ratingBefore != null); // overall rating: every mode
+    const { since, until, rounds: shownRounds, scores } = view, shown = view.ratings.filter(hasRating); // rating lines: rated duels only
+    const allModes = ratings.filter(rating => rating.time >= since && rating.time < until && rating.ratingAfter != null && rating.ratingBefore != null); // overall rating: every mode
     const pointCount = { score: shownRounds.length, overall: allModes.length, winrate: view.ratings.length }[progressView] ?? shown.length;
     const empty = pointCount < 2;
     el('prog-empty').hidden = !empty; el('prog').style.visibility = empty ? 'hidden' : '';
@@ -1456,7 +1492,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
         <span class="pt-opp">${ratingsVs(duel)}</span>
         <b class="tabular ${tone(change)}">${signed(change)}</b></div>`;
     }).join('') ||
-      emptyBox(duelDay || duelUtcDay != null ? `no ${modeWord()}duels on ${el('dd').textContent}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${modeWord()}duels${RANGE_TEXT[range]}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
+      emptyBox(duelDay || duelUtcDay != null ? `no ${modeWord()}duels on ${el('dd').textContent}${duelResult !== 'all' || duelOpponent !== 'any' ? ' match these filters' : ''}.` : view.duels.length ? 'no duels match these filters.' : ratings.length ? `no ranked ${modeWord()}duels${rangeText()}.` : 'no duels yet. hit import duels (top right) to grab your recent ones.');
     // the card keeps a full page's height whatever the filters in it (wins, losses, a day, the last page) pick out,
     // so the cards below never jump. only the filters at the top change it
     el('duels').style.setProperty('--rows', Math.min(DUEL_PAGE_SIZE, Math.max(1, view.duels.length, duelRows.length)));
@@ -1564,7 +1600,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     }
     showPanel('round', `<div class="pt-phead"><div class="pt-ptitle">${flag(round.country)}${clip(countryName(round.country), countryName(round.country))}</div>
         <span class="pt-label">${round.number ? `round ${round.number} · ` : ''}${when(round.time)} · ${escapeHtml(round.mode)}</span></div>
-      <div class="pt-row pt-pactions">${bookmarkButton(round)}${gameLink(round.gameId)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">street view ↗</a></div>
+      <div class="pt-row pt-pactions">${selectedGame ? '<button type="button" class="pt-btn pt-sm pt-sec" data-unpick title="back to all rounds of this duel (esc)">‹ all rounds</button>' : ''}${bookmarkButton(round)}${gameLink(round.gameId)}<a class="pt-btn pt-sm pt-sec" target="_blank" rel="noopener" href="${streetView}" title="the location in google street view">street view ↗</a></div>
       <div class="pt-vs${duelRound ? '' : ' pt-solo'}">${body}</div>`);
     drawSelection();
   }
@@ -1589,6 +1625,19 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
       <div class="pt-tablewrap pt-rtable"><table><thead><tr><th>#</th><th></th><th class="pt-num">${playerDot('me')}you</th><th class="pt-num">${playerDot('them')}them</th><th class="pt-num" title="damage, + dealt and − taken">dmg</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   }
   const renderGameSelection = () => { renderMap(); renderDuelPage(); };
+  // a dot and a duel row do the same thing: pick the duel (its rounds numbered on the map, the rest dimmed, its row lit in duel
+  // history) and, when you clicked a round, put that round in focus. a round with no duel row (older saves) is just itself
+  function pickRound(round) {
+    const had = selectedGame;
+    selectedRound = null;
+    if (duelOf[round.gameId]) {
+      selectedGame = round.gameId;
+      const at = duelRows.findIndex(duel => duel.gameId === round.gameId);
+      if (at >= 0) duelPage = Math.floor(at / DUEL_PAGE_SIZE); // its row on show, whichever page it's on
+      renderGameSelection();
+    } else if (had) { selectedGame = ''; renderGameSelection(); }
+    showRound(round); focusRound(round);
+  }
   function selectGame(id) { // the same duel again: back to all rounds
     selectedGame = selectedGame === id ? '' : id; selectedRound = null;
     renderGameSelection();
@@ -1636,7 +1685,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   // the duel row's entry for a round (scores, hp, multiplier, their guess)
   const duelRoundOf = round => round.number ? duelOf[round.gameId]?.rounds[round.number - 1] : null;
   function deselect() { // one step back: round in a duel → the duel → nothing
-    if (selectedRound && selectedGame) { selectedRound = null; drawSelection(); return showGame(); }
+    if (selectedRound && selectedGame) { selectedRound = null; drawSelection(); showGame(); return focusGame(); }
     el('detail').classList.add('pt-idle');
     if (selectedGame) { selectedGame = ''; selectedRound = null; return renderGameSelection(); }
     selectedRound = null;
@@ -1659,14 +1708,14 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   // stopping at either end
   function stepRound(step) {
     if (!selectedRound && !selectedGame) return false; // nothing picked: the keys belong to the page
-    const i = selectedRound ? mapRounds.indexOf(selectedRound) : -1;
+    const stops = selectedGame ? roundsOf[selectedGame] || [] : mapRounds, i = selectedRound ? stops.indexOf(selectedRound) : -1;
     if (selectedGame) {
-      const stops = mapRounds.length + 1, next = ((i + 1 + step) % stops + stops) % stops - 1; // -1: the overview
+      const count = stops.length + 1, next = ((i + 1 + step) % count + count) % count - 1; // -1: the overview
       if (next < 0) { selectedRound = null; drawSelection(); showGame(); focusGame(); return true; }
-      showRound(mapRounds[next]); focusRound(mapRounds[next]);
+      showRound(stops[next]); focusRound(stops[next]);
       return true;
     }
-    const next = mapRounds[i + step];
+    const next = stops[i + step];
     if (next) { showRound(next); focusRound(next); }
     return true;
   }
@@ -1716,7 +1765,12 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   };
   // new filters at the top: the lists start again from their first page
   segmented('data-mode', mode, value => { mode = value; duelPage = tablePage = 0; renderAll(); });
-  segmented('data-range', range, value => { range = value; duelPage = tablePage = 0; renderAll(); savePrefs(); });
+  const highlightRange = () => root.querySelectorAll('[data-range]').forEach(button => button.classList.toggle('pt-on', button.dataset.range === range));
+  segmented('data-range', range, value => { if (value === 'season' && range !== 'season') seasonBack = 0; range = value; duelPage = tablePage = 0; renderAll(); savePrefs(); });
+  root.querySelectorAll('[data-sstep]').forEach(button => button.onclick = () => setSeason(seasonBack + +button.dataset.sstep));
+  const pickSeason = row => { if (row) setSeason(+row.dataset.season); };
+  el('seasons').addEventListener('click', event => pickSeason(event.target.closest('[data-season]')));
+  el('seasons').addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { const row = event.target.closest('[data-season]'); if (row) { event.preventDefault(); pickSeason(row); } } });
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
   segmented('data-dres', duelResult, value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
   segmented('data-dopp', duelOpponent, value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
@@ -1785,6 +1839,18 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   // the chart's info button: a <details>, closed again by any click outside it
   root.addEventListener('click', event => root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')));
   el('gchip').onclick = () => selectGame(selectedGame);
+  // a duel row under the pointer (or focused) lights its dots on the map, so you can see where it was before you pick it
+  let lit = [];
+  const lightDuel = id => {
+    if (!map?.getSource('pts')) return;
+    for (const i of lit) map.setFeatureState({ source: 'pts', id: i }, { hover: false });
+    lit = id ? mapRounds.flatMap((round, i) => round.gameId === id ? [i] : []) : [];
+    for (const i of lit) map.setFeatureState({ source: 'pts', id: i }, { hover: true });
+  };
+  el('duels').addEventListener('mouseover', event => lightDuel(event.target.closest('[data-game]')?.dataset.game));
+  el('duels').addEventListener('mouseleave', () => lightDuel(null));
+  el('duels').addEventListener('focusin', event => lightDuel(event.target.closest('[data-game]')?.dataset.game));
+  el('duels').addEventListener('focusout', () => lightDuel(null));
   el('duels').addEventListener('click', event => { const row = event.target.closest('[data-game]'); if (row) selectGame(row.dataset.game); });
   el('duels').addEventListener('keydown', event => { const row = event.target.closest('[data-game]'); if (row && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); selectGame(row.dataset.game); } });
   root.querySelectorAll('th[data-s]').forEach(th => th.onclick = () => { // click again to flip
@@ -1906,7 +1972,16 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
       const shared = window.__pinsightMap = { container, map: newMap, pick: null, hover: null };
       // events are registered once and call whichever dashboard is open now
       const setHover = (id, on) => newMap.setFeatureState({ source: 'pts', id }, { hover: on });
-      newMap.on('click', 'dots', event => shared.pick?.(event.features[0].id));
+      // dots are small: the nearest one within a few pixels counts, for hovering and clicking alike
+      const hit = ({ x, y }) => {
+        let best = null, bestDistance = Infinity;
+        for (const feature of newMap.queryRenderedFeatures([[x - 6, y - 6], [x + 6, y + 6]], { layers: ['dots'] })) {
+          const at = newMap.project(feature.geometry.coordinates), distance = (at.x - x) ** 2 + (at.y - y) ** 2;
+          if (distance < bestDistance) { best = feature; bestDistance = distance; }
+        }
+        return best;
+      };
+      newMap.on('click', event => { const feature = hit(event.point); if (feature) shared.pick?.(feature.id); else shared.clear?.(); });
       // the 5k star: drawn once on a canvas (2× for sharp screens) when the map first asks for it
       newMap.on('styleimagemissing', event => {
         const number = /^pt-n(\d+)$/.exec(event.id)?.[1];
@@ -1925,16 +2000,17 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
         context.lineJoin = 'round'; context.lineWidth = 3; context.strokeStyle = '#fff'; context.stroke();
         newMap.addImage('pt-star', context.getImageData(0, 0, size, size), { pixelRatio: 2 });
       });
-      newMap.on('mousemove', 'dots', event => {
-        const id = event.features[0].id;
-        if (shared.hover !== id) { if (shared.hover != null) setHover(shared.hover, false); setHover(id, true); shared.hover = id; }
-        newMap.getCanvas().style.cursor = 'pointer';
-      });
-      newMap.on('mouseleave', 'dots', () => { if (shared.hover != null) setHover(shared.hover, false); shared.hover = null; newMap.getCanvas().style.cursor = ''; });
+      const hover = id => {
+        if (shared.hover !== id) { if (shared.hover != null) setHover(shared.hover, false); if (id != null) setHover(id, true); shared.hover = id; }
+        newMap.getCanvas().style.cursor = id == null ? '' : 'pointer';
+      };
+      newMap.on('mousemove', event => hover(hit(event.point)?.id ?? null));
+      newMap.on('mouseout', () => hover(null));
     } else { el('gmap').append(window.__pinsightMap.container); window.__pinsightMap.map.resize(); }
     map = window.__pinsightMap.map;
     window.__pinsightMap.app = appId;
-    window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : (showRound(mapRounds[i]), focusRound(mapRounds[i]))); // the same dot again: deselect
+    window.__pinsightMap.pick = i => mapRounds[i] && (mapRounds[i] === selectedRound ? deselect() : pickRound(mapRounds[i])); // the same dot again: one step back
+    window.__pinsightMap.clear = () => { if (!el('detail').classList.contains('pt-idle')) deselect(); }; // the empty map: the same
     // sources exist once the style is parsed (the basemap tiles can still be loading, or offline)
     await new Promise(resolve => { const wait = () => map.getSource('pts') ? resolve() : setTimeout(wait, 30); wait(); });
     if (!closed) { put('pts', mapPoints); drawSelection(); } // whatever renderAll already worked out
@@ -1969,6 +2045,7 @@ const HTML = `
     </div>
     <div class="pt-row">
       <span class="pt-meta tabular" id="pt-stat" role="status">loading…</span>
+      <div class="pt-seg pt-stepper" id="pt-season" hidden><button type="button" data-sstep="1" aria-label="previous season" title="previous season">‹</button><span class="pt-sname tabular" id="pt-season-name"></span><button type="button" data-sstep="-1" aria-label="next season" title="next season">›</button></div>
       <div class="pt-seg"><button data-range="today" title="since 00:00 utc">today</button><button data-range="week" title="since monday 00:00 utc">week</button><button data-range="season" title="since the 1st of the month, utc. geoguessr's ranked seasons are monthly">season</button><button data-range="90">90d</button><button data-range="all">all</button></div>
     </div>
   </div>
@@ -1989,6 +2066,10 @@ const HTML = `
             <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details></div>
           <div class="pt-seg pt-sm"><button data-prog="rating">mode rating</button><button data-prog="overall">overall rating</button><button data-prog="score">avg score</button><button data-prog="winrate">win rate</button></div></header>
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span>no ranked duels in these filters.</span></p></div>
+      </article>
+      <article class="pt-card">
+        <header class="pt-ch"><h3>seasons</h3><span class="pt-meta" id="pt-seasons-meta"></span></header>
+        <div class="pt-tablewrap pt-seasons"><table><thead><tr><th>season</th><th class="pt-num">duels</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the season">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-seasons"></tbody></table></div>
       </article>
       <article class="pt-card">
         <header class="pt-ch"><h3>activity</h3><div class="pt-row"><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak. lines split seasons (calendar months)">all modes · utc days · click a day</span>
@@ -2031,7 +2112,7 @@ const HTML = `
         <div class="pt-pinfo" id="pt-pinfo"></div>
         <div class="pt-dempty"><div class="pt-hint">
           <b>nothing picked</b>
-          <p>click a dot for that round, or a duel in duel history for all of its rounds.</p>
+          <p>click a dot on the map or a duel in duel history. you get the whole duel, and the round you clicked in focus.</p>
           <div class="pt-keys"><span><span class="pt-kbd">←</span><span class="pt-kbd">→</span></span>step through rounds<span><span class="pt-kbd">b</span></span>bookmark a round<span><span class="pt-kbd">esc</span></span>close</div>
         </div></div>
       </div>
@@ -2428,6 +2509,9 @@ const CSS = `
 #pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{width:.8em;height:.8em;margin-right:.3em;vertical-align:-.04em;fill:var(--p-gold);stroke:var(--p-gold);stroke-width:1.6;stroke-linejoin:round}
+#pt .pt-stepper .pt-sname{padding:0 4px;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
+#pt .pt-seasons{max-height:340px;overflow-y:auto}#pt .pt-seasons thead th{position:sticky;top:0;background:var(--surface)}
+#pt .pt-seasons tbody tr{cursor:pointer}#pt .pt-seasons tbody tr:is(:hover,.pt-on) td{background:var(--wash)}#pt .pt-seasons tbody tr:focus-visible{outline:2px solid var(--p-lav);outline-offset:-2px}
 #pt .pt-pclose{position:absolute;top:14px;right:14px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
 #pt .pt-pclose:hover{background:var(--wash);color:var(--fg)}
 
