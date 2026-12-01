@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.25.1
+// @version      1.26.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1242,8 +1242,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     return null;
   };
   function renderScopeBar() {
-    const played = MODES.filter(m => m !== 'turbo' || ratings.some(rating => rating.mode === 'turbo') || mode === 'turbo'); // turbo only shows once you've played it
-    el('modes').innerHTML = [...played, 'all'].map(m => {
+    el('modes').innerHTML = [...MODES, 'all'].map(m => {
       const list = ratings.filter(rating => (m === 'all' || rating.mode === m) && rating.time >= view.since && rating.time < view.until);
       const wins = list.filter(rating => rating.win).length, now = ratingAt(m, view.until);
       const title = `${m === 'all' ? 'every mode, with your overall rating' : m}${list.length ? ` · ${periodName()}: ${count(list.length, 'duel')}, ${wins}–${list.length - wins}` : ''}`;
@@ -2393,7 +2392,7 @@ const CSS = `
 /* the scope bar: everything that decides what gets counted, in one place */
 #pt .pt-scope{position:relative;z-index:20;display:flex;align-items:center;gap:8px 8px;flex-wrap:wrap;padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
 #pt .pt-period{gap:6px;flex-wrap:nowrap}
-#pt .pt-filters{gap:6px;flex-wrap:nowrap}#pt .pt-clearbtn{height:var(--h);padding:0 14px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--fg);font:inherit;font-size:13px;font-weight:500;cursor:pointer}#pt .pt-clearbtn:hover{background:var(--hover)}#pt .pt-clearbtn:focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}#pt .pt-filters .pt-seg button{padding:0 9px}#pt .pt-period .pt-seg:first-child button{padding:0 9px}
+#pt .pt-filters{gap:6px;flex-wrap:nowrap}#pt .pt-clearbtn{height:var(--h);padding:0 14px;border-radius:var(--r-ctl);border:1px solid var(--line);background:var(--raised);color:var(--fg);font:inherit;font-size:13px;font-weight:500;cursor:pointer}#pt .pt-clearbtn:hover{background:var(--hover)}#pt .pt-clearbtn:focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}#pt .pt-filters .pt-seg button{padding:0 8px}#pt .pt-period .pt-seg:first-child button{padding:0 8px}
 #pt .pt-tabbar{display:flex;align-items:center;gap:12px;flex:none;border-bottom:1px solid var(--line)}
 #pt .pt-stat{margin-left:auto;padding-right:4px;white-space:nowrap}
 #pt .pt-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;border:1px dashed var(--line-strong);font-size:11px;font-weight:500;color:var(--subtle);white-space:nowrap} /* this card ignores part of the scope */
@@ -2481,8 +2480,8 @@ const CSS = `
 
 /* overview */
 #pt .pt-modes{display:flex;gap:3px;flex-wrap:nowrap}
-#pt .pt-pill{display:flex;gap:6px;align-items:center;height:var(--h);padding:0 8px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);font-size:13px;color:var(--subtle)}
-#pt .pt-pill::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--k)}
+#pt .pt-pill{display:flex;gap:5px;align-items:center;height:var(--h);padding:0 8px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);font-size:13px;color:var(--subtle)}
+#pt .pt-pill::before{content:"";width:7px;height:7px;border-radius:2px;background:var(--k)}
 #pt .pt-pill b{color:var(--fg);font-weight:600}
 #pt .pt-stepper.pt-inert .pt-mname{color:var(--subtle)}
 #pt button.pt-pill{font-family:inherit;cursor:pointer}#pt button.pt-pill:hover{background:var(--hover)}
@@ -2646,7 +2645,7 @@ const CSS = `
 #pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{width:.85em;height:.85em;margin-right:.3em;vertical-align:-.06em;fill:var(--p-gold);stroke:var(--p-gold)}
-#pt .pt-stepper button{display:grid;place-items:center;padding:0 8px}#pt .pt-stepper .pt-mname{width:92px;padding:0 4px;overflow:hidden;text-overflow:ellipsis;text-align:center;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
+#pt .pt-stepper button{display:grid;place-items:center;padding:0 8px}#pt .pt-stepper .pt-mname{width:88px;padding:0 4px;overflow:hidden;text-overflow:ellipsis;text-align:center;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
 #pt .pt-months thead th{position:sticky;top:0;background:var(--surface)}#pt .pt-months tr.pt-on td{color:var(--fg)}
 #pt .pt-months tbody tr{cursor:pointer}#pt .pt-months tbody tr.pt-on td{background:var(--wash-2)}
 #pt .pt-pclose{position:absolute;top:14px;right:14px;display:grid;place-items:center;width:30px;height:30px;padding:0;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);cursor:pointer}
