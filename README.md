@@ -18,6 +18,7 @@ what's in it:
 - avg score by guess time, win rate by how your opponent's rating compares to yours, and how rounds go when you guess first vs when they do
 - a year-long activity calendar for the mode, shaded by games played or by win rate, and your day streak across every mode (utc, like geoguessr's)
 - bookmark rounds, and export your worst or your bookmarked rounds as a practice map
+- **practice overlay:** play an exported practice map (keep the name pinsight gives it) and after each guess a card shows where you guessed on that same spot before (duels and earlier practice runs), as dots around the real location, with how you did then vs now. nothing shows before you guess
 - a notice after each duel that it was logged, with your rating change for the mode and overall
 - download everything as json (loads back in) or as csv (rounds or duels) for spreadsheets
 - a colorblind color option. your filters and tab are remembered
