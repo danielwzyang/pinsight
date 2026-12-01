@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.28.2
+// @version      1.28.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -2389,6 +2389,12 @@ const HTML = `
           <div class="pt-row pt-practicebar"><label class="pt-field" id="pt-below-field" hidden><span class="pt-meta">under</span><input id="pt-below" type="number" value="2000" min="1" max="5000" step="100" aria-label="export rounds scoring under"></label><label class="pt-field"><input id="pt-n" type="number" value="50" min="1" aria-label="how many rounds"><span class="pt-meta">of <span id="pt-n-max"></span></span></label>
             <button class="pt-btn pt-sm" type="button" id="pt-export">export map</button><div class="pt-pager" id="pt-pr-pages" hidden></div></div>
           <div id="pt-practice" data-list></div>
+          <details class="pt-note pt-howto"><summary>how it works</summary>
+            <p>1. <b>export map</b>, then import the file in the geoguessr map maker. the file names the map like <code>pinsight_nmpz_worst_50_110126_113026</code> (mode, source, rounds, first and last round date as mmddyy, utc).</p>
+            <p>2. <b>keep that name</b> when you save the map. pinsight only recognizes a map by its name, so a renamed map plays normally with no overlay.</p>
+            <p>3. play it as a normal solo game or challenge. after each guess, a card shows where you guessed on that same spot in your duels, with the time, the score and how that duel went. nothing shows before you guess.</p>
+            <p>nothing is stored or uploaded for practice: it uses the duels already saved here and the game data geoguessr already sends your browser. a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
+          </details>
         </article>
       </div>
       </div>
@@ -2560,6 +2566,7 @@ const CSS = `
 #pt .pt-btn.pt-danger-btn:hover,#pt .pt-btn.pt-danger-btn.pt-arm{background:var(--wrong);color:var(--surface)}
 #pt .pt-muted{font-size:14px;color:var(--muted)}
 #pt .pt-note{font-size:12px;color:var(--subtle)}
+#pt .pt-howto{margin-top:12px}#pt .pt-howto summary{cursor:pointer}#pt .pt-howto p{margin:6px 0 0}#pt .pt-howto code{font-family:ui-monospace,monospace}
 #pt .pt-muted b{color:var(--fg);font-weight:500}
 #pt .tabular,#pt td{font-variant-numeric:tabular-nums}
 #pt .pt-pos{color:var(--pos)}#pt .pt-neg{color:var(--wrong)}#pt .pt-dim{color:var(--subtle)}
