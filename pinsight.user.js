@@ -2471,6 +2471,14 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   // ---------- loading libraries ----------
   // everything loads in parallel; charts draw as soon as chart.js is in, the map joins when maplibre is in.
   // chart.js + maplibre normally arrive pre-injected from tampermonkey's cache; the cdn is only a fallback
+  const loadFont = () => {
+    if (document.getElementById('pt-font') || !document.head) return;
+    const font = document.createElement('link');
+    font.id = 'pt-font';
+    font.rel = 'stylesheet';
+    font.href = 'https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5.3.0/index.css';
+    document.head.append(font);
+  };
   loadFont();
   const CDN = 'https://cdn.jsdelivr.net/npm/'; // versions pinned, and kept in step with the @require / @resource lines in the header
   const chartJs = window.Chart ? Promise.resolve() : loadScript(CDN + 'chart.js@4.6.2/dist/chart.umd.min.js');
