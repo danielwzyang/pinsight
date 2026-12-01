@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.24.0
+// @version      1.24.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1108,8 +1108,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
       // layer) over an invisible dot of its own, so it stays clickable like the rest
       { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['+', ['get', 'g'], ['case', ['has', 'n'], 2, 0]] }, paint: {
         'circle-radius': ['case', ['has', 'n'], ['case', HOVER, 9, 8], ['==', ['get', 'g'], 1], 5, HOVER, 5.5, 3.5],
-        'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-opacity': ['case', ['==', ['get', 'g'], 1], 0, 1],
-        'circle-stroke-width': ['case', ['==', ['get', 'g'], 1], 0, HOVER, 1.5, 0] } },
+        'circle-color': ['get', 'c'], 'circle-stroke-color': ['get', 'c'], 'circle-stroke-opacity': 0.35, 'circle-opacity': ['case', ['==', ['get', 'g'], 1], 0, 1],
+        'circle-stroke-width': ['case', ['==', ['get', 'g'], 1], 0, HOVER, 4, 0] } },
       { id: 'stars', type: 'symbol', source: 'pts', filter: ['==', ['get', 'g'], 1], layout: { 'icon-image': 'pt-star', 'icon-allow-overlap': true, 'icon-ignore-placement': true,
         'icon-size': ['case', ['has', 'n'], 1, .5] }, // the size of a dot (a picked duel's: the size of its numbered dots)
       },
@@ -2196,11 +2196,11 @@ const HTML = `
     </div>
     <div class="pt-filterwrap"><button class="pt-chip pt-filterbtn" type="button" id="pt-filter" aria-haspopup="dialog" aria-expanded="false" aria-controls="pt-filterpop"><span id="pt-filter-label">all duels</span>${icon('chevron-down')}</button>
       <div class="pt-pop pt-filterpop" id="pt-filterpop" role="dialog" aria-label="filter duels" hidden>
-        <div class="pt-fgroup"><div class="pt-label">result</div>
-          <div class="pt-fopts" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div></div>
-        <div class="pt-fgroup"><div class="pt-label">opponent</div>
-          <div class="pt-fopts" role="group" aria-label="opponent"><button type="button" data-opp="any">any</button><button type="button" data-opp="higher" title="opponents rated above you">higher rated</button><button type="button" data-opp="lower" title="opponents rated below you">lower rated</button></div></div>
-        <div class="pt-ffoot"><span class="pt-meta">applies to every view</span><button class="pt-link" type="button" id="pt-clear">clear</button></div>
+        <div class="pt-label">result</div>
+        <div class="pt-seg" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div>
+        <div class="pt-label">opponent</div>
+        <div class="pt-seg" role="group" aria-label="opponent"><button type="button" data-opp="any">any</button><button type="button" data-opp="higher" title="opponents rated above you">higher rated</button><button type="button" data-opp="lower" title="opponents rated below you">lower rated</button></div>
+        <button class="pt-link" type="button" id="pt-clear">clear filters</button>
       </div></div>
   </div>
 
@@ -2399,13 +2399,7 @@ const CSS = `
 #pt .pt-filterwrap{position:relative}
 #pt .pt-filterbtn{gap:6px;padding:0 12px}#pt .pt-filterbtn::before{display:none}#pt .pt-filterbtn.pt-on{border-color:var(--accent)}
 #pt .pt-filterbtn #pt-filter-label{display:inline-block;width:148px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left} /* one width for every label, so the bar never shifts */
-#pt .pt-filterpop{left:0;right:auto;width:300px;gap:14px;padding:14px;z-index:30}
-#pt .pt-fgroup{display:flex;flex-direction:column;gap:6px}
-#pt .pt-fopts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
-#pt .pt-fopts button{height:32px;padding:0 6px;border:1px solid var(--line);border-radius:var(--r-in);background:transparent;color:var(--muted);font-size:13px;font-weight:500;white-space:nowrap;cursor:pointer}
-#pt .pt-fopts button:hover{background:var(--hover);color:var(--fg)}
-#pt .pt-fopts button.pt-on{background:var(--wash-2);border-color:var(--accent);color:var(--fg)}
-#pt .pt-ffoot{display:flex;align-items:center;justify-content:space-between;padding-top:10px;border-top:1px solid var(--line)}
+#pt .pt-filterpop{left:0;right:auto;width:max-content;gap:8px;padding:14px;z-index:30}#pt .pt-filterpop .pt-seg{align-self:flex-start;overflow:visible}#pt .pt-filterpop .pt-link{align-self:flex-start;margin-top:4px}
 #pt .pt-tabbar{display:flex;align-items:center;gap:12px;flex:none;border-bottom:1px solid var(--line)}
 #pt .pt-stat{margin-left:auto;padding-right:4px;white-space:nowrap}
 #pt .pt-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;border:1px dashed var(--line-strong);font-size:11px;font-weight:500;color:var(--subtle);white-space:nowrap} /* this card ignores part of the scope */
@@ -2488,7 +2482,7 @@ const CSS = `
 #pt .pt-input:focus,#pt input:focus{border-color:var(--accent)}
 #pt .pt-link{display:inline-flex;align-items:center;gap:2px;border:0;background:none;padding:0;font-size:12px;font-weight:500;color:var(--subtle);cursor:pointer;text-decoration:underline;text-underline-offset:3px}
 #pt .pt-danger:hover{color:var(--wrong)}
-#pt :is(.pt-btn,.pt-seg button,.pt-fopts button,.pt-chip,.pt-iconbtn,.pt-link,.pt-pill,.pt-pager button,.pt-pclose,.pt-drow,.pt-crow,th,summary,[role=tab]):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
+#pt :is(.pt-btn,.pt-seg button,.pt-chip,.pt-iconbtn,.pt-link,.pt-pill,.pt-pager button,.pt-pclose,.pt-drow,.pt-crow,th,summary,[role=tab]):focus-visible{outline:2px solid var(--p-lav);outline-offset:2px}
 #pt :is(tr,i)[role=button]:focus-visible{outline:2px solid var(--p-lav);outline-offset:-2px}
 
 /* overview */
@@ -2515,9 +2509,9 @@ const CSS = `
 #pt .pt-cal i.pt-ml::before,#pt .pt-cal i.pt-mt::after{content:'';position:absolute;background:var(--subtle);pointer-events:none} /* a line in the gap */
 #pt .pt-cal i.pt-ml::before{left:-1.5px;top:-1.5px;bottom:-1.5px;width:1px}
 #pt .pt-cal i.pt-mt::after{top:-1.5px;left:-1.5px;right:-1.5px;height:1px}
-#pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover{filter:brightness(1.5) saturate(1.2)}
+#pt .pt-cal i[data-day]{cursor:pointer}#pt .pt-cal i[data-day]:hover{outline:1px solid var(--fg);outline-offset:1px}
 #pt .pt-cal .pt-today{outline:1px solid var(--subtle);outline-offset:1px}
-#pt .pt-cal i.pt-out{opacity:.3;filter:grayscale(1)}#pt .pt-cal i.pt-out[data-day]:hover{opacity:.6;filter:none} /* outside the period: faded, so the period stands out without a frame */
+#pt .pt-cal i.pt-out{opacity:.3;filter:grayscale(1)} /* outside the period: faded, so the period stands out without a frame */
 /* how much you played: one blue ramp: color, but neither the player colors nor good / bad */
 #pt .pt-l1{background:rgb(126 166 255/.22)!important}#pt .pt-l2{background:rgb(126 166 255/.42)!important}#pt .pt-l3{background:rgb(126 166 255/.68)!important}
 #pt .pt-l4{background:rgb(126 166 255)!important}
