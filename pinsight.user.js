@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.31.3
+// @version      1.31.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -553,7 +553,14 @@ const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-i
 #pt-notes .x:hover{background:rgb(255 255 255/.12)}#pt-notes .x:disabled{opacity:.5;cursor:default}
 #pt-notes a{pointer-events:auto;color:#b49bff;text-decoration:none}#pt-notes a:hover{text-decoration:underline}
 #pt-notes .pos{color:#5fe8b0}#pt-notes .neg{color:#ff8ab4}#pt-notes.cb .pos{color:#3fa9ff}#pt-notes.cb .neg{color:#ff9330}#pt-notes .tab{font-variant-numeric:tabular-nums}`;
-function showNote(head, meta = '', options = {}) { // head and meta are html: escape anything that isn't ours
+// geist, the dashboard's font. the notices and the practice card load it too, so they look like the dashboard even before it's built
+function loadFont() {
+  if (document.getElementById('pt-font') || !document.head) return;
+  const font = document.createElement('link'); font.id = 'pt-font'; font.rel = 'stylesheet';
+  font.href = 'https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5.3.0/index.css'; document.head.append(font);
+}
+function showNote(head, meta = '', options = {}) {
+  loadFont(); // head and meta are html: escape anything that isn't ours
   let stack = document.getElementById('pt-notes');
   if (!stack) {
     document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-notes-css', textContent: NOTE_CSS }));
@@ -990,20 +997,26 @@ function spotHistory(spot) { // the same street view: the same pano, or (when th
   return found.sort((a, b) => b.time - a.time);
 }
 function drawPracticeOverlay(spot, guess, past) {
+  loadFont();
   const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
   const nameAt = (lat, lng) => { const code = countryAt(lng, lat); return code ? regionNames.of(code.toUpperCase()) : 'the sea'; };
-  const last = past[0], delta = guess.score - last.score, tone = delta > 0 ? 'pos' : delta < 0 ? 'neg' : '', sign = delta > 0 ? '+' : delta < 0 ? '−' : '±';
-  const kmTone = guess.km < last.km ? 'pos' : guess.km > last.km ? 'neg' : '';
+  const last = past[0];
+  // a score depends on the map's size (5000·e^(−10·km/size)), and a practice map is smaller than the duel's, so the same miss scores
+  // lower there. distance is what compares fairly. the "now" score is put on the duel's scale, with the size worked out from last time
+  const size = last.score > 0 && last.score < 5000 && last.km > 0 ? -10 * last.km / Math.log(last.score / 5000) : 18500;
+  const asDuel = Math.round(guess.km < 0.025 ? 5000 : 5000 * Math.exp(-10 * guess.km / size));
+  const closer = Math.round(last.km - guess.km), kmTone = closer > 0 ? 'pos' : closer < 0 ? 'neg' : '';
+  const scoreTone = asDuel > last.score ? 'pos' : asDuel < last.score ? 'neg' : '';
   const direction = point => COMPASS[Math.round(bearingTo(spot.lat, spot.lng, point.lat, point.lng) / 45) % 8];
   const card = document.getElementById('pt-seen') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-seen' }));
   if (!document.getElementById('pt-seen-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-seen-css', textContent: PRACTICE_CSS }));
   card.classList.toggle('cb', colorblind());
-  const row = (label, then, now, nowClass = '') => `<tr><td>${label}</td><td>${then}</td><td class="${nowClass}">${now}</td></tr>`;
+  const row = (label, then, now, nowClass = '', title = '') => `<tr><td>${label}</td><td>${then}</td><td class="${nowClass}"${title ? ` title="${title}"` : ''}>${now}</td></tr>`;
   card.innerHTML = `<div class="h"><span><b>you've been here</b> <span class="dim">· ${escapeHtml(nameAt(spot.lat, spot.lng))}</span></span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
-    <div class="d ${tone}">${sign}${Math.abs(delta).toLocaleString()}<small>vs last time</small></div>
+    <div class="d ${kmTone}">${closer === 0 ? 'same distance' : `${Math.abs(closer).toLocaleString()} km ${closer > 0 ? 'closer' : 'farther'}`}<small>than last time</small></div>
     <table><tr><th></th><th>last time</th><th>now</th></tr>
-      ${row('score', last.score.toLocaleString(), guess.score.toLocaleString(), tone)}
       ${row('distance', formatKm(last.km), formatKm(guess.km), kmTone)}
+      ${row('score', last.score.toLocaleString(), `${asDuel.toLocaleString()} <span class="dim">(${guess.score.toLocaleString()} here)</span>`, scoreTone, 'what this guess would score on the duel map. this map is smaller, so it scores the same miss lower')}
       ${row('direction', direction(last), direction(guess))}
       ${row('country', escapeHtml(nameAt(last.lat, last.lng)), escapeHtml(nameAt(guess.lat, guess.lng)))}
       ${last.seconds ? row('took', `${Math.max(1, Math.round(last.seconds - 4))}s`, '<span class="dim">–</span>') : ''}</table>
@@ -2281,10 +2294,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   // ---------- loading libraries ----------
   // everything loads in parallel; charts draw as soon as chart.js is in, the map joins when maplibre is in.
   // chart.js + maplibre normally arrive pre-injected from tampermonkey's cache; the cdn is only a fallback
-  if (!document.getElementById('pt-font')) {
-    const font = document.createElement('link'); font.id = 'pt-font'; font.rel = 'stylesheet';
-    font.href = 'https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5.3.0/index.css'; document.head.append(font);
-  }
+  loadFont();
   const CDN = 'https://cdn.jsdelivr.net/npm/'; // versions pinned, and kept in step with the @require / @resource lines in the header
   const chartJs = window.Chart ? Promise.resolve() : loadScript(CDN + 'chart.js@4.6.2/dist/chart.umd.min.js');
   if (!document.getElementById('pt-mapcss') && !document.getElementById('pt-lib-mapcss')) {
