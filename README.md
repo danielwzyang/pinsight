@@ -18,6 +18,7 @@ what's in it:
 - avg score by guess time, win rate by how your opponent's rating compares to yours, and how rounds go when you guess first vs when they do
 - a year-long activity calendar for the mode, shaded by games played or by win rate, and your day streak across every mode (utc, like geoguessr's)
 - bookmark rounds, and export your worst or your bookmarked rounds as a practice map
+- **create on geoguessr:** the practice tab can make the map in your geoguessr account for you (create, upload the rounds, publish) and links to it. the overlay recognizes maps made this way by their id
 - **practice overlay:** play an exported practice map (keep the name pinsight gives it, like `NMPZ Worst 50 (11/01/26 - 11/30/26)`: mode, source, round count, then the first and last round dates in utc, in the date format from options (auto, m/d/y, d/m/y or y-m-d)) and after each guess a card shows where you guessed on that same spot in your duels, as dots around the real location, with how you did then vs now, how long the round took and whether you won that duel, what your opponent scored and who guessed first. nothing shows before you guess, and nothing about practice is stored or sent anywhere: it's built from your saved duels and the game data geoguessr already sends the page
 - a notice after each duel that it was logged, with your rating change for the mode and overall
 - download everything as json (loads back in) or as csv (rounds or duels) for spreadsheets
