@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.28.1
+// @version      1.28.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -864,13 +864,14 @@ loadAccount(problem => {
   }, 4000);
 });
 // ---------- practice overlay ----------
-// playing a map exported from the practice tab (named like pinsight_nmpz_worst_50_110126_113026, see the export button): after you guess a
-// round, a card shows where you guessed on that same spot before (duels and earlier practice runs), as dots around the
-// real location. nothing shows before you guess, so it never gives the spot away.
+// playing a map exported from the practice tab (named like pinsight_nmpz_worst_50_110126_113026, see the export button): after you
+// guess a round, a card shows where you guessed on that same spot in your duels, as dots around the real location, with how long
+// it took and how the duel went. nothing shows before you guess, so it never gives the spot away.
+// nothing about practice is stored or sent anywhere: the card is built from your saved duels (already in this browser) and from
+// the game responses geoguessr sends the page anyway, which are read as they pass by (no extra requests).
 const PRACTICE_NAME = /^pinsight_\w+_(worst|bookmarked|under\d+)_\d+_\d{6}_\d{6}$/;
-const practiceGames = {}; // game id → true / false (is it a pinsight practice map?). false is never fetched again
-const practiceSeen = new Set(); // `${gameId}:${round}` already recorded / drawn
-let practiceBusy = false, practiceShown = '';
+let practiceShown = '';
+const gamesSeen = new Set(); // game tokens whose response went by
 const spotKey = (lat, lng) => `${lat.toFixed(3)},${lng.toFixed(3)}`; // ~100 m: the 5-decimal rows and the game's own coordinates agree
 const kmApart = (lat1, lng1, lat2, lng2) => {
   const rad = Math.PI / 180, a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lng2 - lng1) * rad / 2) ** 2;
@@ -882,31 +883,30 @@ const bearingTo = (lat1, lng1, lat2, lng2) => { // degrees clockwise from north,
   return (Math.atan2(y, x) / rad + 360) % 360;
 };
 const COMPASS = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
+const formatKm = km => `${Math.round(km).toLocaleString()} km`;
+const ago = t => { const days = Math.floor((Date.now() / 1e3 - t) / 86400); return days < 1 ? 'today' : days === 1 ? 'yesterday' : days < 60 ? `${days}d ago` : `${Math.round(days / 30)}mo ago`; };
 const PRACTICE_CSS = `#pt-practice{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:260px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.09);
   box-shadow:0 8px 24px -12px rgb(0 0 0/.6);pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
 #pt-practice .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}#pt-practice .dim{color:#8e909a;font-weight:400}
 #pt-practice svg{display:block;margin:8px auto 4px}#pt-practice .r{display:flex;justify-content:space-between;gap:12px;font-size:12px}
-#pt-practice .tab{font-variant-numeric:tabular-nums}#pt-practice .pos{color:#5fe8b0}#pt-practice .neg{color:#ff8ab4}
+#pt-practice .tab{font-variant-numeric:tabular-nums;text-align:right}#pt-practice .pos{color:#5fe8b0}#pt-practice .neg{color:#ff8ab4}
 #pt-practice.cb .pos{color:#3fa9ff}#pt-practice.cb .neg{color:#ff9330}`;
 const hidePracticeOverlay = () => { document.getElementById('pt-practice')?.remove(); practiceShown = ''; };
 
-// everything you guessed on this spot, newest first: ranked duels (R) and earlier practice runs ('prac')
-function spotHistory(lat, lng, exceptGame) {
-  const key = spotKey(lat, lng), found = [];
-  for (const row of getSaved('R', [])) {
-    if (row[ROUND.gameId] === exceptGame || row[ROUND.guessLat] == null || spotKey(row[ROUND.lat], row[ROUND.lng]) !== key) continue;
-    found.push({ time: row[ROUND.time], lat: row[ROUND.guessLat], lng: row[ROUND.guessLng], score: row[ROUND.score], km: row[ROUND.km], source: 'duel' });
-  }
-  for (const [time, guessLat, guessLng, score, km, gameId] of getSaved('prac', {})[key] || []) {
-    if (gameId !== exceptGame) found.push({ time, lat: guessLat, lng: guessLng, score, km, source: 'practice' });
+// every duel round you played on this spot, newest first, with what the duel row knows about it
+function spotHistory(lat, lng) {
+  const key = spotKey(lat, lng), rows = getSaved('R', []), found = [];
+  let duels;
+  for (const row of rows) {
+    if (row[ROUND.guessLat] == null || spotKey(row[ROUND.lat], row[ROUND.lng]) !== key) continue;
+    duels ||= new Map(getSaved('U', []).map(duel => [duel[DUEL.gameId], duel]));
+    const gameId = row[ROUND.gameId], duel = duels.get(gameId);
+    // the duel's rounds are in the order of its saved round rows, so this round's place among them finds its duel round
+    const number = rows.filter(other => other[ROUND.gameId] === gameId && other[ROUND.time] < row[ROUND.time]).length, detail = duel?.[DUEL.rounds]?.[number];
+    found.push({ time: row[ROUND.time], lat: row[ROUND.guessLat], lng: row[ROUND.guessLng], score: row[ROUND.score], km: row[ROUND.km], seconds: row[ROUND.seconds],
+      mode: row[ROUND.mode], won: duel?.[DUEL.win], theirScore: detail?.[1], first: detail?.[7] });
   }
   return found.sort((a, b) => b.time - a.time);
-}
-function recordPracticeGuess(lat, lng, guess, gameId) { // keeps the last 6 per spot
-  const all = getSaved('prac', {}), key = spotKey(lat, lng), list = (all[key] || []).filter(row => row[5] !== gameId);
-  list.push([Math.round(Date.now() / 1e3), round5(guess.lat), round5(guess.lng), guess.score, Math.round(guess.km), gameId]);
-  all[key] = list.slice(-6);
-  setSaved('prac', all);
 }
 function drawPracticeOverlay(spot, guess, past) {
   const SIZE = 150, CENTER = SIZE / 2, RADIUS = 64, scale = km => 8 + (RADIUS - 8) * Math.min(1, Math.log10(1 + km) / Math.log10(1 + 20000));
@@ -915,9 +915,8 @@ function drawPracticeOverlay(spot, guess, past) {
     return `<circle cx="${(CENTER + r * Math.sin(angle)).toFixed(1)}" cy="${(CENTER - r * Math.cos(angle)).toFixed(1)}" r="${size}" fill="${fill}" opacity="${opacity}"/>`;
   };
   const rings = [10, 100, 1000, 10000].map(km => `<circle cx="${CENTER}" cy="${CENTER}" r="${scale(km).toFixed(1)}" fill="none" stroke="rgb(255 255 255/.09)"/>`).join('');
-  const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
   const shown = past.slice(0, 4), last = shown[0];
-  const lastCode = countryAt(last.lng, last.lat), lastName = lastCode ? regionNames.of(lastCode.toUpperCase()) : 'the sea';
+  const lastCode = countryAt(last.lng, last.lat), lastName = lastCode ? new Intl.DisplayNames(['en'], { type: 'region' }).of(lastCode.toUpperCase()) : 'the sea';
   const delta = guess.score - last.score, tone = delta > 0 ? 'pos' : delta < 0 ? 'neg' : '';
   const card = document.getElementById('pt-practice') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-practice' }));
   if (!document.getElementById('pt-practice-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-practice-css', textContent: PRACTICE_CSS }));
@@ -928,37 +927,57 @@ function drawPracticeOverlay(spot, guess, past) {
       <circle cx="${CENTER}" cy="${CENTER}" r="3.5" fill="#fff"/></svg>
     <div class="r"><span class="dim">last time</span><span class="tab">${escapeHtml(lastName)}, ${formatKm(last.km)} ${COMPASS[Math.round(bearingTo(spot.lat, spot.lng, last.lat, last.lng) / 45) % 8]} · ${last.score.toLocaleString()}</span></div>
     <div class="r"><span class="dim">now</span><span class="tab">${formatKm(guess.km)} · ${guess.score.toLocaleString()} <span class="${tone}">${delta > 0 ? '+' : delta < 0 ? '−' : '±'}${Math.abs(delta).toLocaleString()}</span></span></div>
+    <div class="r"><span class="dim">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}</span><span class="tab">${last.seconds ? `took ${Math.max(1, Math.round(last.seconds - 4))}s` : ''}</span></div>
+    ${last.theirScore != null ? `<div class="r"><span class="dim">that duel</span><span class="tab">${last.won ? 'won' : 'lost'} · they got ${last.theirScore.toLocaleString()}${last.first === 1 ? ' · you were first' : last.first === 0 ? ' · they were first' : ''}</span></div>` : ''}
+    ${past.length > 1 ? `<div class="r"><span class="dim">avg of ${past.length}</span><span class="tab">${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()} · best ${Math.max(...past.map(point => point.score)).toLocaleString()}</span></div>` : ''}
     <div class="r dim"><span>white = the spot · mint = now · purple = before</span></div>`;
 }
-const formatKm = km => `${Math.round(km).toLocaleString()} km`;
 
-async function practiceOverlayTick() {
-  const page = location.pathname.match(/^\/(game|challenge)\/([\w-]+)/);
-  if (!page || !account || practiceBusy) return page ? null : hidePracticeOverlay();
-  const id = page[2];
-  if (practiceGames[id] === false) return;
-  practiceBusy = true;
+// a game as geoguessr sends it (the page's own request, read in passing)
+function onGameResponse(game) {
+  if (game?.token) gamesSeen.add(game.token);
+  if (!account || !game || !Array.isArray(game.rounds) || !PRACTICE_NAME.test(game.mapName || game.map?.name || '')) return hidePracticeOverlay();
+  const guesses = game.player?.guesses || [], index = guesses.length - 1, spot = game.rounds[index], raw = guesses[index];
+  if (!spot || !raw || raw.lat == null) return hidePracticeOverlay(); // not guessed yet: nothing shown
+  const past = spotHistory(spot.lat, spot.lng);
+  if (!past.length) return hidePracticeOverlay();
+  const guess = { lat: raw.lat, lng: raw.lng, km: kmApart(spot.lat, spot.lng, raw.lat, raw.lng), score: raw.roundScoreInPoints ?? raw.roundScore?.amount ?? 0 };
+  const key = `${game.token}:${index}`;
+  if (practiceShown !== key || !document.getElementById('pt-practice')) { practiceShown = key; drawPracticeOverlay(spot, guess, past); }
+}
+const GAME_URL = /\/api\/v3\/(?:games|challenges)\/[\w-]+(?:\?|$)/;
+function watchGameResponses() {
+  const handle = (url, read) => { if (GAME_URL.test(url) && /^\/(game|challenge)\//.test(location.pathname)) read().then(onGameResponse, () => {}); };
   try {
-    const game = await geoguessrGet(`https://www.geoguessr.com/api/v3/${page[1] === 'game' ? 'games' : 'challenges'}/${id}`);
-    const name = game.mapName || game.map?.name || '';
-    if (practiceGames[id] === undefined) practiceGames[id] = PRACTICE_NAME.test(name);
-    if (!practiceGames[id]) return hidePracticeOverlay();
-    const guesses = game.player?.guesses || [], index = guesses.length - 1, spot = game.rounds?.[index], raw = guesses[index];
-    if (!spot || !raw || raw.lat == null) return hidePracticeOverlay(); // not guessed yet: nothing shown
-    const km = kmApart(spot.lat, spot.lng, raw.lat, raw.lng);
-    const guess = { lat: raw.lat, lng: raw.lng, km, score: raw.roundScoreInPoints ?? raw.roundScore?.amount ?? 0 };
-    const key = `${id}:${index}`, past = spotHistory(spot.lat, spot.lng, id);
-    if (!practiceSeen.has(key)) { practiceSeen.add(key); recordPracticeGuess(spot.lat, spot.lng, guess, id); }
-    if (!past.length) return hidePracticeOverlay();
-    if (practiceShown !== key || !document.getElementById('pt-practice')) { practiceShown = key; drawPracticeOverlay(spot, guess, past); }
-  } catch { /* offline or rate-limited: try again on the next tick */ }
-  finally { practiceBusy = false; }
+    const fetchOriginal = unsafeWindow.fetch;
+    unsafeWindow.fetch = function (input, ...rest) {
+      const promise = fetchOriginal.call(this, input, ...rest);
+      try { const url = typeof input === 'string' ? input : input?.url || ''; promise.then(response => handle(url, () => response.clone().json())).catch(() => {}); } catch {}
+      return promise;
+    };
+    const open = unsafeWindow.XMLHttpRequest.prototype.open;
+    unsafeWindow.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      try { this.addEventListener('load', () => handle(String(url), () => Promise.resolve(JSON.parse(this.responseText)))); } catch {}
+      return open.call(this, method, url, ...rest);
+    };
+  } catch {}
+}
+watchGameResponses();
+// if the page's own request went by before pinsight was watching (a reload mid-game), ask for the game once
+let practiceAsked = '', pageSince = Date.now(), pageHref = '';
+function practiceFallback() {
+  const page = location.pathname.match(/^\/(game|challenge)\/([\w-]+)/);
+  if (!page) return hidePracticeOverlay();
+  if (pageHref !== location.href) { pageHref = location.href; pageSince = Date.now(); }
+  if (!account || practiceAsked === page[2] || gamesSeen.has(page[2]) || Date.now() - pageSince < 4000) return;
+  practiceAsked = page[2];
+  geoguessrGet(`https://www.geoguessr.com/api/v3/${page[1] === 'game' ? 'games' : 'challenges'}/${page[2]}`).then(onGameResponse, () => {});
 }
 
 // geoguessr is a single-page app: watch the url for page changes
 let lastHref = '', ticks = 0;
 setInterval(() => {
-  if (ticks % 2 === 0) practiceOverlayTick(); // only a practice map's game page is ever fetched more than once
+  if (ticks % 4 === 0) practiceFallback();
   if (++ticks % 30 === 0 && dashboardOpen()) renderSyncChip(); // 'synced 2m ago' keeps up while it's open
   if (location.href === lastHref) return;
   lastHref = location.href;
