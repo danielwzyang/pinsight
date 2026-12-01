@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.22.0
+// @version      1.22.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -905,7 +905,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   // filters and views stick between opens (saved by the userscript); anything unknown falls back to the default
   const prefs = data.prefs && typeof data.prefs === 'object' ? data.prefs : {};
   const oneOf = (value, options, fallback) => options.includes(value) ? value : fallback;
-  let range = oneOf(prefs.range, ['today', 'week', 'season', '90', 'all'], 'season');
+  let range = oneOf(prefs.range === 'season' ? 'month' : prefs.range, ['today', 'week', 'month', '90', 'all'], 'month'); // 'season' in versions before 1.22.1
   let sortBy = oneOf(prefs.sortBy, ['name', 'n', 's', 'good', 'hit', 'region', 'lost', 'won'], 'lost'), sortDir = prefs.sortDir === -1 ? -1 : 1;
   let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
   let progressViewPicked = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
@@ -913,23 +913,24 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked'], 'worst');
   let practiceCount = Number.isInteger(prefs.n) && prefs.n > 0 ? prefs.n : 50; // what you asked for; a smaller pool shows fewer without changing it
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games'); // shade days by how much you played, or by how they went
-  let seasonBack = Number.isInteger(prefs.seasonBack) && prefs.seasonBack >= 0 && prefs.seasonBack < 600 ? prefs.seasonBack : 0; // with the range on 'season': how many seasons before this one
+  let monthBack = Number.isInteger(prefs.monthBack) && prefs.monthBack >= 0 && prefs.monthBack < 600 ? prefs.monthBack : 0; // with the range on 'month': how many months before this one
   // what you were doing when the dashboard was last rebuilt (a duel came in, a sync, a restore), so a rebuild doesn't
   // throw you back to the top: scroll, the picked duel / round / day, and the pages. closeApp saves it
   const kept = window.__pinsightState || {};
   const keptDay = day => Number.isInteger(day) ? day : null;
   let selectedGame = duelOf[kept.selectedGame] ? kept.selectedGame : '', selectedRound = null; // a duel deleted since: gone
   let duelDay = typeof kept.duelDay === 'string' ? kept.duelDay : '', duelUtcDay = keptDay(kept.duelUtcDay); // duel history's day: a local day from its picker, or a utc day from the activity calendar
-  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, calendarColors, seasonBack, n: practiceCount } });
-  // date ranges, in utc like geoguessr's own: today (from 00:00 utc), the week (from monday 00:00 utc), the season (monthly, from the 1st).
+  const savePrefs = () => send({ pt: 'prefs', prefs: { range, sortBy, sortDir, countryMetric, progressView: progressViewPicked, duelResult, duelOpponent, practiceSource, calendarColors, monthBack, n: practiceCount } });
+  // date ranges, in utc like geoguessr's own days and weeks: today (from 00:00 utc), the week (from monday 00:00 utc), the month (from the 1st).
+  // not geoguessr's ranked seasons (pinsight doesn't know their dates): a calendar month is the stand-in
   // only the labels on duels and rounds (and searching them) are in your own time zone
   const utcDayStart = () => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1e3; };
   const utcWeekStart = () => { const now = new Date(); return (Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - (now.getUTCDay() + 6) % 7 * 864e5) / 1e3; };
-  const monthStart = back => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1) / 1e3; }; // the 1st, utc, `back` seasons ago
-  const rangeStart = () => ({ today: utcDayStart(), week: utcWeekStart(), season: monthStart(range === 'season' ? seasonBack : 0), 90: Date.now() / 1e3 - 90 * 86400, all: 0 }[range]);
-  const rangeEnd = () => range === 'season' && seasonBack ? monthStart(seasonBack - 1) : Infinity; // a past season stops where the next begins
+  const monthStart = back => { const now = new Date(); return Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1) / 1e3; }; // the 1st, utc, `back` months ago
+  const rangeStart = () => ({ today: utcDayStart(), week: utcWeekStart(), month: monthStart(range === 'month' ? monthBack : 0), 90: Date.now() / 1e3 - 90 * 86400, all: 0 }[range]);
+  const rangeEnd = () => range === 'month' && monthBack ? monthStart(monthBack - 1) : Infinity; // a past month stops where the next begins
   const RANGE_TEXT = { today: ' today', week: ' this week', 90: ' in the last 90 days', all: '' };
-  const rangeText = () => range === 'season' ? (seasonBack ? ` in ${utcFormat({ month: 'long', year: 'numeric' })(new Date(monthStart(seasonBack) * 1e3))}` : ' this season') : RANGE_TEXT[range];
+  const rangeText = () => range === 'month' ? (monthBack ? ` in ${utcFormat({ month: 'long', year: 'numeric' })(new Date(monthStart(monthBack) * 1e3))}` : ' this month') : RANGE_TEXT[range];
   const bookmarks = new Set(data.bookmarks || []), roundKey = round => `${round.gameId}:${round.time}`;
   // one mode, or all of them pooled ('all': the overall rating stands in for the mode's). opens on your latest duel's mode;
   // one you pick sticks (in this tab) until your next duel
@@ -1075,7 +1076,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     view.countries = countryStats(view.rounds);
     view.key = since + '|' + until + '|' + mode;
     if (!mapNote) el('stat').textContent = `${count(new Set(view.rounds.map(round => round.gameId)).size, 'duel')} · ${count(view.rounds.length, 'round')}`;
-    renderSeasonStepper();
+    renderMonthStepper();
     renderRatingCard();
     renderKpis();
     renderActivity();
@@ -1084,7 +1085,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     renderBestWorst();
     renderCountryTable();
     renderProgress();
-    renderSeasons();
+    renderMonths();
     renderPractice();
     renderDuelList();
     renderMore();
@@ -1171,7 +1172,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     const months = []; // [column, label]
     for (let day = start; day <= today; day++) {
       const scores = scoresByDay[day] || [], date = new Date(day * 864e5), column = (day - start) / 7 | 0;
-      // seasons are calendar months: a stepped line where a month starts, left of it (the week before) and above it (the day before)
+      // a stepped line where a month starts, left of it (the week before) and above it (the day before)
       const newMonth = other => date.getUTCMonth() !== new Date(other * 864e5).getUTCMonth();
       const edges = (column && newMonth(day - 7) ? ' pt-ml' : '') + (date.getUTCDay() && newMonth(day - 1) ? ' pt-mt' : '');
       const dayDuels = duelsByDay[day] || [], wins = dayDuels.filter(duel => duel.win).length;
@@ -1234,29 +1235,29 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
     setUtcDay(day); // duel history follows the picked day
   });
 
-  // the season picker: with the range on 'season', ‹ › step through the months you have duels in
+  // the month picker: with the range on 'month', ‹ › step back through the months you have duels in
   const firstTime = Math.min(ratings[0]?.time ?? Infinity, rounds[0]?.time ?? Infinity); // both lists are in time order
-  const SEASON_LABEL = utcFormat({ month: 'short', year: 'numeric' });
-  const seasonName = back => SEASON_LABEL(new Date(monthStart(back) * 1e3));
-  function renderSeasonStepper() {
-    el('season').hidden = range !== 'season';
-    el('season-name').textContent = seasonName(seasonBack);
-    root.querySelector('[data-sstep="1"]').disabled = monthStart(seasonBack) <= firstTime; // nothing older
-    root.querySelector('[data-sstep="-1"]').disabled = !seasonBack;
+  const MONTH_SHORT = utcFormat({ month: 'short', year: 'numeric' });
+  const monthName = back => MONTH_SHORT(new Date(monthStart(back) * 1e3));
+  function renderMonthStepper() {
+    el('month').hidden = range !== 'month';
+    el('month-name').textContent = monthName(monthBack);
+    root.querySelector('[data-mstep="1"]').disabled = monthStart(monthBack) <= firstTime; // nothing older
+    root.querySelector('[data-mstep="-1"]').disabled = !monthBack;
   }
-  const setSeason = back => { range = 'season'; seasonBack = Math.max(0, back); duelPage = tablePage = 0; highlightRange(); renderAll(); savePrefs(); };
-  // one row per season (utc calendar month) in this mode, newest first: click one to look at it
-  function renderSeasons() {
-    const now = new Date(), nowKey = now.getUTCFullYear() * 12 + now.getUTCMonth(), seasons = new Map();
-    const bucket = time => { const d = new Date(time * 1e3), key = d.getUTCFullYear() * 12 + d.getUTCMonth(); return seasons.get(key) || (seasons.set(key, { back: nowKey - key, duels: [], scores: [] }), seasons.get(key)); };
+  const setMonth = back => { range = 'month'; monthBack = Math.max(0, back); duelPage = tablePage = 0; highlightRange(); renderAll(); savePrefs(); };
+  // one row per month (utc) in this mode, newest first: click one to look at it
+  function renderMonths() {
+    const now = new Date(), nowKey = now.getUTCFullYear() * 12 + now.getUTCMonth(), months = new Map();
+    const bucket = time => { const d = new Date(time * 1e3), key = d.getUTCFullYear() * 12 + d.getUTCMonth(); return months.get(key) || (months.set(key, { back: nowKey - key, duels: [], scores: [] }), months.get(key)); };
     for (const rating of ratings) if (inMode(rating)) bucket(rating.time).duels.push(rating);
     for (const round of rounds) if (inMode(round)) bucket(round.time).scores.push(round.score);
-    el('seasons-meta').textContent = `${mode === 'all' ? 'all modes' : mode} · calendar months, utc · click one to look at it`;
-    el('seasons').innerHTML = [...seasons.values()].sort((a, b) => a.back - b.back).map(({ back, duels: list, scores }) => {
+    el('months-meta').textContent = `${mode === 'all' ? 'all modes' : mode} · utc · click one to look at it`;
+    el('months').innerHTML = [...months.values()].sort((a, b) => a.back - b.back).map(({ back, duels: list, scores }) => {
       const won = list.filter(rating => rating.win).length, rated = list.filter(hasRating), end = rated.length ? ratingAfter(rated.at(-1)) : null;
       const change = rated.length ? end - ratingBefore(rated[0]) : null;
-      return `<tr data-season="${back}" tabindex="0" role="button" class="${range === 'season' && seasonBack === back ? 'pt-on' : ''}" title="look at ${seasonName(back)}">
-        <td>${seasonName(back)}${back ? '' : ' <small class="pt-dim">now</small>'}</td><td class="pt-num">${formatInt(list.length)}</td>
+      return `<tr data-month="${back}" tabindex="0" role="button" class="${range === 'month' && monthBack === back ? 'pt-on' : ''}" title="look at ${monthName(back)}">
+        <td>${monthName(back)}${back ? '' : ' <small class="pt-dim">now</small>'}</td><td class="pt-num">${formatInt(list.length)}</td>
         <td class="pt-num">${list.length ? `${won}–${list.length - won} <span class="pt-dim">${Math.round(100 * won / list.length)}%</span>` : '–'}</td>
         <td class="pt-num">${rated.length ? `${formatInt(ratingBefore(rated[0]))} → ${formatInt(end)} <span class="${tone(change)}">${signed(change)}</span>` : '<span class="pt-dim">–</span>'}</td>
         <td class="pt-num">${rated.length ? formatInt(maxOf(rated.map(ratingAfter))) : '<span class="pt-dim">–</span>'}</td>
@@ -1766,11 +1767,11 @@ function dashboardApp(COLUMNS, showLoadError, STAR) {
   // new filters at the top: the lists start again from their first page
   segmented('data-mode', mode, value => { mode = value; duelPage = tablePage = 0; renderAll(); });
   const highlightRange = () => root.querySelectorAll('[data-range]').forEach(button => button.classList.toggle('pt-on', button.dataset.range === range));
-  segmented('data-range', range, value => { if (value === 'season' && range !== 'season') seasonBack = 0; range = value; duelPage = tablePage = 0; renderAll(); savePrefs(); });
-  root.querySelectorAll('[data-sstep]').forEach(button => button.onclick = () => setSeason(seasonBack + +button.dataset.sstep));
-  const pickSeason = row => { if (row) setSeason(+row.dataset.season); };
-  el('seasons').addEventListener('click', event => pickSeason(event.target.closest('[data-season]')));
-  el('seasons').addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { const row = event.target.closest('[data-season]'); if (row) { event.preventDefault(); pickSeason(row); } } });
+  segmented('data-range', range, value => { if (value === 'month' && range !== 'month') monthBack = 0; range = value; duelPage = tablePage = 0; renderAll(); savePrefs(); });
+  root.querySelectorAll('[data-mstep]').forEach(button => button.onclick = () => setMonth(monthBack + +button.dataset.mstep));
+  const pickMonth = row => { if (row) setMonth(+row.dataset.month); };
+  el('months').addEventListener('click', event => pickMonth(event.target.closest('[data-month]')));
+  el('months').addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { const row = event.target.closest('[data-month]'); if (row) { event.preventDefault(); pickMonth(row); } } });
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
   segmented('data-dres', duelResult, value => { duelResult = value; duelPage = 0; renderDuelList(); savePrefs(); });
   segmented('data-dopp', duelOpponent, value => { duelOpponent = value; duelPage = 0; renderDuelList(); savePrefs(); });
@@ -2045,8 +2046,8 @@ const HTML = `
     </div>
     <div class="pt-row">
       <span class="pt-meta tabular" id="pt-stat" role="status">loading…</span>
-      <div class="pt-seg pt-stepper" id="pt-season" hidden><button type="button" data-sstep="1" aria-label="previous season" title="previous season">‹</button><span class="pt-sname tabular" id="pt-season-name"></span><button type="button" data-sstep="-1" aria-label="next season" title="next season">›</button></div>
-      <div class="pt-seg"><button data-range="today" title="since 00:00 utc">today</button><button data-range="week" title="since monday 00:00 utc">week</button><button data-range="season" title="since the 1st of the month, utc. geoguessr's ranked seasons are monthly">season</button><button data-range="90">90d</button><button data-range="all">all</button></div>
+      <div class="pt-seg pt-stepper" id="pt-month" hidden><button type="button" data-mstep="1" aria-label="previous month" title="previous month">‹</button><span class="pt-mname tabular" id="pt-month-name"></span><button type="button" data-mstep="-1" aria-label="next month" title="next month">›</button></div>
+      <div class="pt-seg"><button data-range="today" title="since 00:00 utc">today</button><button data-range="week" title="since monday 00:00 utc">week</button><button data-range="month" title="since the 1st of the month, utc">month</button><button data-range="90">90d</button><button data-range="all">all</button></div>
     </div>
   </div>
 
@@ -2068,11 +2069,11 @@ const HTML = `
         <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span>no ranked duels in these filters.</span></p></div>
       </article>
       <article class="pt-card">
-        <header class="pt-ch"><h3>seasons</h3><span class="pt-meta" id="pt-seasons-meta"></span></header>
-        <div class="pt-tablewrap pt-seasons"><table><thead><tr><th>season</th><th class="pt-num">duels</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the season">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-seasons"></tbody></table></div>
+        <header class="pt-ch"><h3>months</h3><span class="pt-meta" id="pt-months-meta"></span></header>
+        <div class="pt-tablewrap pt-months"><table><thead><tr><th>month</th><th class="pt-num">duels</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the month">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-months"></tbody></table></div>
       </article>
       <article class="pt-card">
-        <header class="pt-ch"><h3>activity</h3><div class="pt-row"><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak. lines split seasons (calendar months)">all modes · utc days · click a day</span>
+        <header class="pt-ch"><h3>activity</h3><div class="pt-row"><span class="pt-meta" title="counts every mode. days reset at midnight utc, same as geoguessr's streak. lines split months">all modes · utc days · click a day</span>
           <div class="pt-seg pt-sm" title="shade days by how much you played, or by win rate"><button data-calcolor="games">games</button><button data-calcolor="results">results</button></div></div></header>
         <div class="pt-actgrid">
           <div class="pt-actcal">
@@ -2509,9 +2510,9 @@ const CSS = `
 #pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{width:.8em;height:.8em;margin-right:.3em;vertical-align:-.04em;fill:var(--p-gold);stroke:var(--p-gold);stroke-width:1.6;stroke-linejoin:round}
-#pt .pt-stepper .pt-sname{padding:0 4px;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
-#pt .pt-seasons{max-height:340px;overflow-y:auto}#pt .pt-seasons thead th{position:sticky;top:0;background:var(--surface)}
-#pt .pt-seasons tbody tr{cursor:pointer}#pt .pt-seasons tbody tr:is(:hover,.pt-on) td{background:var(--wash)}#pt .pt-seasons tbody tr:focus-visible{outline:2px solid var(--p-lav);outline-offset:-2px}
+#pt .pt-stepper .pt-mname{padding:0 4px;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
+#pt .pt-months{max-height:340px;overflow-y:auto}#pt .pt-months thead th{position:sticky;top:0;background:var(--surface)}
+#pt .pt-months tbody tr{cursor:pointer}#pt .pt-months tbody tr:is(:hover,.pt-on) td{background:var(--wash)}#pt .pt-months tbody tr:focus-visible{outline:2px solid var(--p-lav);outline-offset:-2px}
 #pt .pt-pclose{position:absolute;top:14px;right:14px;width:30px;height:30px;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);font-size:12px;cursor:pointer}
 #pt .pt-pclose:hover{background:var(--wash);color:var(--fg)}
 
