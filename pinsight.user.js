@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.24.1
+// @version      1.24.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1108,8 +1108,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
       // layer) over an invisible dot of its own, so it stays clickable like the rest
       { id: 'dots', type: 'circle', source: 'pts', layout: { 'circle-sort-key': ['+', ['get', 'g'], ['case', ['has', 'n'], 2, 0]] }, paint: {
         'circle-radius': ['case', ['has', 'n'], ['case', HOVER, 9, 8], ['==', ['get', 'g'], 1], 5, HOVER, 5.5, 3.5],
-        'circle-color': ['get', 'c'], 'circle-stroke-color': ['get', 'c'], 'circle-stroke-opacity': 0.35, 'circle-opacity': ['case', ['==', ['get', 'g'], 1], 0, 1],
-        'circle-stroke-width': ['case', ['==', ['get', 'g'], 1], 0, HOVER, 4, 0] } },
+        'circle-color': ['get', 'c'], 'circle-opacity': ['case', ['==', ['get', 'g'], 1], 0, 1],
+        'circle-stroke-width': 0 } },
       { id: 'stars', type: 'symbol', source: 'pts', filter: ['==', ['get', 'g'], 1], layout: { 'icon-image': 'pt-star', 'icon-allow-overlap': true, 'icon-ignore-placement': true,
         'icon-size': ['case', ['has', 'n'], 1, .5] }, // the size of a dot (a picked duel's: the size of its numbered dots)
       },
@@ -1253,8 +1253,6 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     root.querySelectorAll('[data-result]').forEach(button => button.classList.toggle('pt-on', button.dataset.result === result));
     root.querySelectorAll('[data-opp]').forEach(button => button.classList.toggle('pt-on', button.dataset.opp === opponent));
     el('clear').style.visibility = filtered() ? '' : 'hidden';
-    el('filter-label').textContent = filtered() ? filterPhrase() : 'all duels';
-    el('filter').classList.toggle('pt-on', filtered());
   }
   const firstTime = Math.min(ratings[0]?.time ?? Infinity, rounds[0]?.time ?? Infinity); // both lists are in time order
 
@@ -1849,6 +1847,9 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
     for (const i of lit) map.setFeatureState({ source: 'pts', id: i }, { hover: false });
     lit = test ? mapRounds.flatMap((round, i) => test(round) ? [i] : []) : [];
     for (const i of lit) map.setFeatureState({ source: 'pts', id: i }, { hover: true });
+    // everything else goes grey while something is lit, like the calendar days outside the period
+    if (map.getLayer('dots')) map.setPaintProperty('dots', 'circle-color', lit.length ? ['case', HOVER, ['get', 'c'], token('subtle')] : ['get', 'c']);
+    if (map.getLayer('dots')) map.setPaintProperty('dots', 'circle-opacity', lit.length ? ['case', ['==', ['get', 'g'], 1], 0, HOVER, 1, .45] : ['case', ['==', ['get', 'g'], 1], 0, 1]);
   };
   const rowTest = row => !row ? null : row.dataset.game ? round => round.gameId === row.dataset.game
     : row.dataset.country ? round => (round.country || '') === row.dataset.country : round => roundKey(round) === row.dataset.key;
@@ -1861,7 +1862,6 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   const escape = () => {
     const info = root.querySelector('details.pt-info[open]');
     if (info) return info.removeAttribute('open'), true;
-    if (!el('filterpop').hidden) return setFilterOpen(false), el('filter').focus(), true;
     if (!el('opts').hidden) return setOptionsOpen(false), true;
     if (!el('detail').classList.contains('pt-idle')) return deselect(), true;
     return send({ pt: 'close' }), true;
@@ -1930,11 +1930,6 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   const clearFilters = () => rescope(() => { result = 'all'; opponent = 'any'; });
   el('clear').onclick = clearFilters;
   // the duel filters sit behind one button, so the bar stays one row; its label says what's on
-  const setFilterOpen = open => {
-    el('filterpop').hidden = !open; el('filter').setAttribute('aria-expanded', open);
-    if (open) el('filterpop').querySelector('.pt-on')?.focus();
-  };
-  el('filter').onclick = () => setFilterOpen(el('filterpop').hidden);
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
   segmented('data-calcolor', calendarColors, value => { calendarColors = value; renderActivity(); savePrefs(); });
   segmented('data-practice', practiceSource, value => { practiceSource = value; practicePage = 0; renderPractice(); savePrefs(); });
@@ -1989,7 +1984,6 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON) {
   root.addEventListener('click', event => {
     root.querySelectorAll('details.pt-info[open]').forEach(details => details.contains(event.target) || details.removeAttribute('open')); // the chart's info popup
     if (!el('opts').hidden && !event.target.closest('#pt-opts,#pt-gear')) setOptionsOpen(false);
-    if (!el('filterpop').hidden && !event.target.closest('.pt-filterwrap')) setFilterOpen(false);
     activate(event.target);
   });
   root.addEventListener('keydown', event => {
@@ -2194,14 +2188,11 @@ const HTML = `
       <div class="pt-seg" role="group" aria-label="period"><button type="button" data-unit="day" title="one day, from 00:00 utc">day</button><button type="button" data-unit="week" title="from monday 00:00 utc">week</button><button type="button" data-unit="month" title="from the 1st of the month, utc">month</button><button type="button" data-unit="90">90d</button><button type="button" data-unit="all">all</button></div>
       <div class="pt-seg pt-stepper" id="pt-step"><button type="button" id="pt-older" aria-label="earlier" title="earlier">${icon('chevron-left')}</button><span class="pt-mname tabular" id="pt-period-name" aria-live="polite"></span><button type="button" id="pt-newer" aria-label="later" title="later">${icon('chevron-right')}</button></div>
     </div>
-    <div class="pt-filterwrap"><button class="pt-chip pt-filterbtn" type="button" id="pt-filter" aria-haspopup="dialog" aria-expanded="false" aria-controls="pt-filterpop"><span id="pt-filter-label">all duels</span>${icon('chevron-down')}</button>
-      <div class="pt-pop pt-filterpop" id="pt-filterpop" role="dialog" aria-label="filter duels" hidden>
-        <div class="pt-label">result</div>
-        <div class="pt-seg" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div>
-        <div class="pt-label">opponent</div>
-        <div class="pt-seg" role="group" aria-label="opponent"><button type="button" data-opp="any">any</button><button type="button" data-opp="higher" title="opponents rated above you">higher rated</button><button type="button" data-opp="lower" title="opponents rated below you">lower rated</button></div>
-        <button class="pt-link" type="button" id="pt-clear">clear filters</button>
-      </div></div>
+    <div class="pt-row pt-filters">
+      <div class="pt-seg" role="group" aria-label="result"><button type="button" data-result="all">all</button><button type="button" data-result="win">wins</button><button type="button" data-result="loss">losses</button></div>
+      <div class="pt-seg" role="group" aria-label="opponent"><button type="button" data-opp="any" title="any opponent">any</button><button type="button" data-opp="higher" title="opponents rated above you">higher</button><button type="button" data-opp="lower" title="opponents rated below you">lower</button></div>
+      <button class="pt-link" type="button" id="pt-clear" title="clear filters">clear</button>
+    </div>
   </div>
 
   <div class="pt-body">
@@ -2394,12 +2385,9 @@ const CSS = `
 #pt .pt-slash{color:var(--subtle);font-weight:400}
 #pt #pt-nick{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-weight:500}
 /* the scope bar: everything that decides what gets counted, in one place */
-#pt .pt-scope{position:relative;z-index:20;display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
+#pt .pt-scope{position:relative;z-index:20;display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;padding:6px;border-radius:var(--r-card);background:var(--surface);border:1px solid var(--line);box-shadow:var(--sh)}
 #pt .pt-period{gap:6px;flex-wrap:nowrap}
-#pt .pt-filterwrap{position:relative}
-#pt .pt-filterbtn{gap:6px;padding:0 12px}#pt .pt-filterbtn::before{display:none}#pt .pt-filterbtn.pt-on{border-color:var(--accent)}
-#pt .pt-filterbtn #pt-filter-label{display:inline-block;width:148px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left} /* one width for every label, so the bar never shifts */
-#pt .pt-filterpop{left:0;right:auto;width:max-content;gap:8px;padding:14px;z-index:30}#pt .pt-filterpop .pt-seg{align-self:flex-start;overflow:visible}#pt .pt-filterpop .pt-link{align-self:flex-start;margin-top:4px}
+#pt .pt-filters{gap:6px;flex-wrap:nowrap}#pt .pt-filters .pt-link{width:34px;text-align:center}#pt .pt-filters .pt-seg button{padding:0 9px}#pt .pt-period .pt-seg:first-child button{padding:0 9px}
 #pt .pt-tabbar{display:flex;align-items:center;gap:12px;flex:none;border-bottom:1px solid var(--line)}
 #pt .pt-stat{margin-left:auto;padding-right:4px;white-space:nowrap}
 #pt .pt-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;border:1px dashed var(--line-strong);font-size:11px;font-weight:500;color:var(--subtle);white-space:nowrap} /* this card ignores part of the scope */
@@ -2487,7 +2475,7 @@ const CSS = `
 
 /* overview */
 #pt .pt-modes{display:flex;gap:4px;flex-wrap:wrap}
-#pt .pt-pill{display:flex;gap:6px;align-items:center;height:var(--h);padding:0 11px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);font-size:13px;color:var(--subtle)}
+#pt .pt-pill{display:flex;gap:6px;align-items:center;height:var(--h);padding:0 9px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line);font-size:13px;color:var(--subtle)}
 #pt .pt-pill::before{content:"";width:8px;height:8px;border-radius:2px;background:var(--k)}
 #pt .pt-pill b{color:var(--fg);font-weight:600}
 #pt .pt-stepper.pt-inert .pt-mname{color:var(--subtle)}
@@ -2652,7 +2640,7 @@ const CSS = `
 #pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{width:.85em;height:.85em;margin-right:.3em;vertical-align:-.06em;fill:var(--p-gold);stroke:var(--p-gold)}
-#pt .pt-stepper button{display:grid;place-items:center;padding:0 8px}#pt .pt-stepper .pt-mname{width:116px;padding:0 4px;overflow:hidden;text-overflow:ellipsis;text-align:center;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
+#pt .pt-stepper button{display:grid;place-items:center;padding:0 8px}#pt .pt-stepper .pt-mname{width:104px;padding:0 4px;overflow:hidden;text-overflow:ellipsis;text-align:center;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
 #pt .pt-months thead th{position:sticky;top:0;background:var(--surface)}#pt .pt-months tr.pt-on td{color:var(--fg)}
 #pt .pt-months tbody tr{cursor:pointer}#pt .pt-months tbody tr.pt-on td{background:var(--wash-2)}
 #pt .pt-pclose{position:absolute;top:14px;right:14px;display:grid;place-items:center;width:30px;height:30px;padding:0;border:0;border-radius:var(--r-in);background:transparent;color:var(--subtle);cursor:pointer}
