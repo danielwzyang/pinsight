@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.30.0
+// @version      1.30.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -779,11 +779,13 @@ function renderSyncPanel(message = '', isError = false) {
 // the map maker's own endpoints (found by watching it): POST /api/v4/user-maps/drafts makes a draft, PUT .../drafts/<id> saves its
 // locations, PUT .../drafts/<id>/publish publishes it. it runs as you, with your geoguessr login. the new map's id is remembered, so
 // the practice overlay recognizes it by id even if you rename it.
-const geoguessrWrite = (method, path, body) => new Promise((resolve, reject) => GM_xmlhttpRequest({ method, url: 'https://www.geoguessr.com' + path,
-  headers: { 'Content-Type': 'application/json' }, data: body === undefined ? undefined : JSON.stringify(body), timeout: 120000,
+const geoguessrWrite = (method, path, body, headers = {}) => new Promise((resolve, reject) => GM_xmlhttpRequest({ method, url: 'https://www.geoguessr.com' + path,
+  headers: { 'Content-Type': 'application/json', ...headers }, data: body === undefined ? undefined : JSON.stringify(body), timeout: 120000,
   onload: response => {
     if (response.status >= 300) return reject(new Error(`${method} ${path.replace(/[0-9a-f]{24}/, '…')} → ${response.status} ${String(response.responseText || '').slice(0, 120)}`));
-    try { resolve(response.responseText ? JSON.parse(response.responseText) : null); } catch { resolve(null); }
+    let json = null;
+    try { json = response.responseText ? JSON.parse(response.responseText) : null; } catch {}
+    resolve({ json, etag: (/^etag:\s*(.+)$/im.exec(response.responseHeaders || '') || [])[1]?.trim() }); // drafts are versioned: a save must carry the version it was read at
   },
   onerror: () => reject(new Error("couldn't reach geoguessr.")), ontimeout: () => reject(new Error('geoguessr took too long to answer.')) }));
 let makingMap = false;
@@ -794,13 +796,18 @@ async function makePracticeMap(name, coordinates) {
   let slug = null;
   try {
     showNote('creating the map on geoguessr…', escapeHtml(name), { id: 'mk', ms: 0 });
-    const created = await geoguessrWrite('POST', '/api/v4/user-maps/drafts', draft);
+    const draftPath = () => `/api/v4/user-maps/drafts/${slug}`;
+    const { json: created } = await geoguessrWrite('POST', '/api/v4/user-maps/drafts', draft);
     slug = created?.slug || created?.id;
     if (!/^[0-9a-f]{24}$/.test(slug || '')) throw new Error("geoguessr didn't say what the new map's id is.");
+    const read = async () => { const { json, etag } = await geoguessrWrite('GET', draftPath()); return { draft: json || {}, etag }; }; // the draft as it is now, with its version
     showNote('uploading the rounds…', escapeHtml(name), { id: 'mk', ms: 0 });
-    await geoguessrWrite('PUT', `/api/v4/user-maps/drafts/${slug}`, { ...draft, ...created, slug, name, mode: 'coordinates', coordinates });
+    let current = await read();
+    const saved = await geoguessrWrite('PUT', draftPath(), { ...draft, ...current.draft, slug, name, mode: 'coordinates', coordinates }, !('version' in current.draft) && current.etag ? { 'If-Match': current.etag } : {})
+      .catch(error => { throw new Error(`${error.message} [draft fields: ${Object.keys(current.draft).join(', ')}${current.etag ? ' +etag' : ''}]`); });
     showNote('publishing…', escapeHtml(name), { id: 'mk', ms: 0 });
-    await geoguessrWrite('PUT', `/api/v4/user-maps/drafts/${slug}/publish`, {});
+    current = await read();
+    await geoguessrWrite('PUT', `${draftPath()}/publish`, 'version' in current.draft ? { version: current.draft.version } : {}, current.etag ? { 'If-Match': current.etag } : {});
     setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
     showNote(`<span>map ready ✓</span><a href="https://www.geoguessr.com/maps/${slug}" target="_blank" rel="noopener">open it</a>`, escapeHtml(name), { id: 'mk', ms: 20000 });
   } catch (error) {
