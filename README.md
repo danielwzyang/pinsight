@@ -2,8 +2,8 @@ pinsight logs every ranked solo duel you play and turns it into a stats dashboar
 press **`** on any geoguessr page to open it (you can change the key in options).
 
 ### what you get
-one screen: the stats on the left in tabs (overview, duels, countries, calendar, patterns, practice), the map and a detail panel on the right. two rules run all of it:
-- **the bar at the top decides what gets counted, everywhere:** the mode (each pill shows that mode's rating and how it moved in the period), the period, and wins / losses and higher / lower rated opponents. the few cards that can't follow all of it (a rating line over only your wins means nothing) carry a tag saying so
+one screen: the stats on the left in tabs (overview, countries, calendar, practice), scrolling on their own, and the map and a detail panel on the right. two rules run all of it:
+- **the bar at the top decides what gets counted, everywhere:** the mode (each pill shows that mode's rating), the period, and a filter menu for wins / losses and higher / lower rated opponents. the few cards that can't follow all of it (a rating line over only your wins means nothing) carry a tag saying so
 - **picking something shows it everywhere, and never changes a number:** a duel, a country or a round lights up on the map, in every list, and in the detail panel
 
 what's in it:
