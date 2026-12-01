@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.31.2
+// @version      1.31.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -543,7 +543,7 @@ function showDuelResult(game) {
 // styled like the dashboard. pointer-events:none, so a notice never takes a click from the game.
 const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;
   pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
-#pt-notes .n{width:fit-content;min-width:200px;max-width:320px;padding:12px 14px;border-radius:12px;background:#1d1d26;border:1px solid rgb(180 155 255/.4);border-left:3px solid #b49bff;box-shadow:0 0 0 1px rgb(0 0 0/.5),0 14px 34px -8px rgb(0 0 0/.9)}
+#pt-notes .n{width:fit-content;min-width:200px;max-width:320px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.16);box-shadow:0 0 0 1px rgb(0 0 0/.6),0 12px 32px -8px rgb(0 0 0/.8)}
 #pt-notes .h{display:flex;justify-content:space-between;gap:12px;font-weight:500}
 #pt-notes .m{margin-top:2px;font-size:12px;color:#8e909a}
 #pt-notes .t{margin-top:10px;height:2px;border-radius:1px;background:rgb(255 255 255/.1);overflow:hidden}#pt-notes .t i{display:block;height:100%;background:#b49bff}
@@ -963,16 +963,15 @@ const bearingTo = (lat1, lng1, lat2, lng2) => { // degrees clockwise from north,
 const COMPASS = ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest'];
 const formatKm = km => `${Math.round(km).toLocaleString()} km`;
 const ago = t => { const days = Math.floor((Date.now() / 1e3 - t) / 86400); return days < 1 ? 'today' : days === 1 ? 'yesterday' : days < 60 ? `${days}d ago` : `${Math.round(days / 30)}mo ago`; };
-const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:340px;padding:16px 18px;border-radius:14px;background:#1d1d26;border:1px solid rgb(180 155 255/.4);border-left:3px solid #b49bff;
-  box-shadow:0 0 0 1px rgb(0 0 0/.5),0 14px 34px -8px rgb(0 0 0/.9);pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
-#pt-seen .h{display:flex;justify-content:space-between;align-items:center;gap:12px;font-weight:500;font-size:14px}#pt-seen .dim{color:#8e909a;font-weight:400}
-#pt-seen .big{display:flex;align-items:baseline;gap:10px;margin:12px 0 2px}#pt-seen .big b{font-size:34px;line-height:1;font-weight:600;font-variant-numeric:tabular-nums}#pt-seen .big span{color:#8e909a}
-#pt-seen .g{display:grid;grid-template-columns:62px 1fr 1fr;gap:5px 10px;margin-top:12px;font-variant-numeric:tabular-nums}#pt-seen .g>.hd{color:#8e909a;font-size:11px;text-transform:uppercase;letter-spacing:.04em}
-#pt-seen .bar{height:6px;border-radius:3px;background:rgb(255 255 255/.08);overflow:hidden;align-self:center}#pt-seen .bar i{display:block;height:100%;border-radius:3px}
-#pt-seen .hist{margin-top:14px;padding-top:10px;border-top:1px solid rgb(255 255 255/.1)}#pt-seen .hist .r{display:flex;justify-content:space-between;gap:12px;font-size:12px;margin-top:3px;font-variant-numeric:tabular-nums}
+const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:300px;padding:14px 16px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.16);
+  box-shadow:0 0 0 1px rgb(0 0 0/.6),0 12px 32px -8px rgb(0 0 0/.8);pointer-events:none;font:400 13px/1.5 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
+#pt-seen .h{display:flex;justify-content:space-between;align-items:center;gap:12px}#pt-seen .h b{font-weight:500}#pt-seen .dim{color:#8e909a}
+#pt-seen .d{margin-top:6px;font-size:22px;font-weight:500;line-height:1.2;font-variant-numeric:tabular-nums}#pt-seen .d small{margin-left:6px;font-size:13px;font-weight:400;color:#8e909a}
+#pt-seen table{width:100%;margin-top:12px;border-collapse:collapse;font-variant-numeric:tabular-nums}#pt-seen th{text-align:left;font-weight:400;color:#8e909a;padding:0 0 4px}
+#pt-seen td{padding:4px 0;border-top:1px solid rgb(255 255 255/.09)}#pt-seen td:first-child{color:#8e909a;width:72px}#pt-seen td+td,#pt-seen th+th{padding-left:8px}
+#pt-seen .f{margin-top:10px;font-size:12px;color:#8e909a}#pt-seen .r{display:flex;justify-content:space-between;gap:12px;margin-top:2px}
 #pt-seen .pos{color:#5fe8b0}#pt-seen .neg{color:#ff8ab4}#pt-seen.cb .pos{color:#3fa9ff}#pt-seen.cb .neg{color:#ff9330}
-#pt-seen .x{pointer-events:auto;padding:0 8px;border-radius:6px;border:1px solid rgb(255 255 255/.16);background:rgb(255 255 255/.06);color:inherit;font:inherit;cursor:pointer}#pt-seen .x:hover{background:rgb(255 255 255/.12)}
-#pt-seen a{pointer-events:auto;color:#b49bff;text-decoration:none}#pt-seen a:hover{text-decoration:underline}`;
+#pt-seen .x{pointer-events:auto;width:24px;height:24px;display:grid;place-items:center;padding:0;border-radius:8px;border:1px solid rgb(255 255 255/.09);background:#1e1e24;color:#c2c3ca;font:inherit;font-size:14px;cursor:pointer}#pt-seen .x:hover{background:#26262d;color:#f4f4f6}`;
 const hidePracticeOverlay = () => { document.getElementById('pt-seen')?.remove(); practiceShown = ''; };
 
 // every duel round you played on this spot, newest first, with what the duel row knows about it
@@ -994,26 +993,21 @@ function drawPracticeOverlay(spot, guess, past) {
   const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
   const nameAt = (lat, lng) => { const code = countryAt(lng, lat); return code ? regionNames.of(code.toUpperCase()) : 'the sea'; };
   const last = past[0], delta = guess.score - last.score, tone = delta > 0 ? 'pos' : delta < 0 ? 'neg' : '', sign = delta > 0 ? '+' : delta < 0 ? '−' : '±';
-  const kmDelta = guess.km - last.km, answer = nameAt(spot.lat, spot.lng);
-  const bar = (score, color) => `<div class="bar"><i style="width:${Math.max(1, Math.min(100, score / 50))}%;background:${color}"></i></div>`;
+  const kmTone = guess.km < last.km ? 'pos' : guess.km > last.km ? 'neg' : '';
   const direction = point => COMPASS[Math.round(bearingTo(spot.lat, spot.lng, point.lat, point.lng) / 45) % 8];
   const card = document.getElementById('pt-seen') || document.documentElement.appendChild(Object.assign(document.createElement('div'), { id: 'pt-seen' }));
   if (!document.getElementById('pt-seen-css')) document.documentElement.append(Object.assign(document.createElement('style'), { id: 'pt-seen-css', textContent: PRACTICE_CSS }));
   card.classList.toggle('cb', colorblind());
-  card.innerHTML = `<div class="h"><span>you've been here · <span class="dim">${escapeHtml(answer)}</span></span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
-    <div class="big"><b class="${tone}">${sign}${Math.abs(delta).toLocaleString()}</b><span>points vs last time</span></div>
-    <div class="g">
-      <span class="hd"></span><span class="hd">last time</span><span class="hd">now</span>
-      <span class="dim">score</span><span>${last.score.toLocaleString()}</span><span class="${tone}">${guess.score.toLocaleString()}</span>
-      <span></span>${bar(last.score, '#8e909a')}${bar(guess.score, delta >= 0 ? '#5fe8b0' : '#ff8ab4')}
-      <span class="dim">distance</span><span>${formatKm(last.km)}</span><span class="${kmDelta < 0 ? 'pos' : kmDelta > 0 ? 'neg' : ''}">${formatKm(guess.km)}</span>
-      <span class="dim">direction</span><span>${direction(last)}</span><span>${direction(guess)}</span>
-      <span class="dim">country</span><span>${escapeHtml(nameAt(last.lat, last.lng))}</span><span>${escapeHtml(nameAt(guess.lat, guess.lng))}</span>
-      <span class="dim">took</span><span>${last.seconds ? `${Math.max(1, Math.round(last.seconds - 4))}s` : '–'}</span><span class="dim">–</span>
-    </div>
-    <div class="r dim" style="margin-top:8px;font-size:12px">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}</div>
-    ${past.length > 1 ? `<div class="hist"><div class="h dim" style="font-size:12px"><span>all ${past.length} duel guesses on this spot</span><span>avg ${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()} · best ${Math.max(...past.map(point => point.score)).toLocaleString()}</span></div>
-      ${past.slice(0, 6).map(point => `<div class="r"><span class="dim">${ago(point.time)} · ${escapeHtml(point.mode || '')}</span><span>${point.score.toLocaleString()} · ${formatKm(point.km)}</span></div>`).join('')}</div>` : ''}`;
+  const row = (label, then, now, nowClass = '') => `<tr><td>${label}</td><td>${then}</td><td class="${nowClass}">${now}</td></tr>`;
+  card.innerHTML = `<div class="h"><span><b>you've been here</b> <span class="dim">· ${escapeHtml(nameAt(spot.lat, spot.lng))}</span></span><button class="x" type="button" data-close aria-label="close" title="close">×</button></div>
+    <div class="d ${tone}">${sign}${Math.abs(delta).toLocaleString()}<small>vs last time</small></div>
+    <table><tr><th></th><th>last time</th><th>now</th></tr>
+      ${row('score', last.score.toLocaleString(), guess.score.toLocaleString(), tone)}
+      ${row('distance', formatKm(last.km), formatKm(guess.km), kmTone)}
+      ${row('direction', direction(last), direction(guess))}
+      ${row('country', escapeHtml(nameAt(last.lat, last.lng)), escapeHtml(nameAt(guess.lat, guess.lng)))}
+      ${last.seconds ? row('took', `${Math.max(1, Math.round(last.seconds - 4))}s`, '<span class="dim">–</span>') : ''}</table>
+    <div class="f">${escapeHtml(last.mode || 'duel')} · ${ago(last.time)}${past.length > 1 ? ` · ${past.length} guesses here, avg ${Math.round(past.reduce((sum, point) => sum + point.score, 0) / past.length).toLocaleString()}, best ${Math.max(...past.map(point => point.score)).toLocaleString()}` : ''}</div>`;
 }
 
 // a game as geoguessr sends it (the page's own request, read in passing)
