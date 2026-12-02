@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.32.3
+// @version      1.32.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1958,20 +1958,40 @@ function findMapBannerHost() {
 }
 
 let lastSyncedMapPage = '';
+function applyMapName(mapId, name) {
+  const clean = typeof name === 'string' ? name.trim().slice(0, 120) : '';
+  if (!clean) return false;
+  const current = getSaved('maps', {});
+  if (!current[mapId]) return false;
+  if (current[mapId] !== clean) {
+    saveMaps({ ...current, [mapId]: clean });
+    dashboardStale = true;
+    refreshDashboard();
+  }
+  return true;
+}
+
+function readMapPageTitle() {
+  const h1 = document.querySelector('main h1, [class*="map-block"] h1, [class*="map-header"] h1')?.textContent?.trim();
+  if (h1 && !/^geoguessr$/i.test(h1)) return h1;
+  const docTitle = document.title.replace(/\s*[-–|·]\s*GeoGuessr.*$/i, '').trim();
+  return docTitle && !/^geoguessr$/i.test(docTitle) ? docTitle : '';
+}
+
 function syncVisitedMapName(mapId) {
+  const domName = readMapPageTitle();
+  if (domName) {
+    applyMapName(mapId, domName);
+    lastSyncedMapPage = mapId;
+    return;
+  }
   if (lastSyncedMapPage === mapId) return;
   lastSyncedMapPage = mapId;
   geoguessrGet(`https://www.geoguessr.com/api/maps/${encodeURIComponent(mapId)}`)
     .then(info => {
-      const fetched = typeof info?.name === 'string' ? info.name.trim().slice(0, 120) : '';
-      const current = getSaved('maps', {});
-      if (fetched && current[mapId] && current[mapId] !== fetched) {
-        saveMaps({ ...current, [mapId]: fetched });
-        dashboardStale = true;
-        refreshDashboard();
-      }
+      if (!applyMapName(mapId, info?.name)) lastSyncedMapPage = '';
     })
-    .catch(() => {});
+    .catch(() => { lastSyncedMapPage = ''; });
 }
 
 function updateMapBadge() {
