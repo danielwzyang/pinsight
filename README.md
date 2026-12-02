@@ -8,9 +8,9 @@ one screen: the stats on the left in tabs (overview, countries, calendar, practi
 
 what's in it:
 - periods, all in utc: a day, a week (from monday), a month (from the 1st), 90 days or all. **‹ ›** step back through earlier days, weeks or months. clicking a day on the calendar or a row in the months table picks it as the period. these are calendar months, not geoguessr's ranked seasons
-- your mode rating and overall rating over time on one chart, plus avg score and your win rate over the last 20 duels. rating changes between logged duels (decay, or a duel pinsight missed) are shown dotted and never counted as a loss
+- your mode rating and overall rating over time on one chart, plus avg score and your win rate over the last 20 duels, with a **by duel / by time** toggle so you can space points evenly or by actual date and time. rating changes between logged duels (decay, or a duel pinsight missed) are shown dotted and never counted as a loss
 - win rate, rounds won, guessed first %, points vs your opponent per round, avg score, 4,500+ rate, 5ks, right-country rate
-- every round on a map, colored by how far off you were (5ks in gold). pick a duel (a row or a dot) and the map shows only its rounds, numbered, with every guess drawn in, and the panel shows them as a table like geoguessr's summary. pick a country and the map shows only its rounds, and the panel lists them worst first. a round in focus shows both guesses (you mint, them pink), both scores, who guessed first, and the damage
+- every round on a map (with a built-in offline world basemap fallback if map tiles are blocked), colored by how far off you were (5ks in gold). pick a duel (a row or a dot) and the map shows only its rounds, numbered, with every guess drawn in, and the panel shows them as a table like geoguessr's summary. pick a country and the map shows only its rounds, and the panel lists them worst first. a round in focus shows both guesses (you mint, them pink), both scores, who guessed first, and the damage
 - hovering a row lights its dots, and hovering a dot lights its rows
 - keys: **← →** step through rounds, **↑ ↓** pick the next / previous duel, country or round in a list, **b** bookmarks, **esc** steps back one thing at a time
 - duel history with hp round by round
@@ -18,7 +18,7 @@ what's in it:
 - avg score by guess time, win rate by how your opponent's rating compares to yours, and how rounds go when you guess first vs when they do
 - a year-long activity calendar for the mode, shaded by games played or by win rate, and your day streak across every mode (utc, like geoguessr's)
 - bookmark rounds, and export your worst or your bookmarked rounds as a practice map
-- **create on geoguessr:** the practice tab can make the map in your geoguessr account for you (create, upload the rounds, publish) and links to it. the overlay recognizes maps made this way by their id
+- **create on geoguessr:** the practice tab can make the map in your geoguessr account for you (create, upload the rounds, publish) and links to it. the overlay recognizes maps made this way by their id (so renaming them is fine) and shows a **pinsight enabled** badge on the map's page
 - **practice overlay:** play an exported practice map (keep the name pinsight gives it, like `NMPZ Worst 50 (11/01/26 - 11/30/26)`: mode, source, round count, then the first and last round dates in utc, in the date format from options (auto, m/d/y, d/m/y or y-m-d)) and after each guess a card shows where you guessed on that same spot in your duels, as dots around the real location, with how you did then vs now, how long the round took, and your last few guesses on that spot. nothing shows before you guess, and nothing about practice is stored or sent anywhere: it's built from your saved duels, plus a read of the game answers geoguessr already sends your browser
 - a notice after each duel that it was logged, with your rating change for the mode and overall
 - download everything as json (loads back in) or as csv (rounds or duels) for spreadsheets
