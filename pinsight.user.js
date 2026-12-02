@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.32.2
+// @version      1.32.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1957,6 +1957,23 @@ function findMapBannerHost() {
   return null;
 }
 
+let lastSyncedMapPage = '';
+function syncVisitedMapName(mapId) {
+  if (lastSyncedMapPage === mapId) return;
+  lastSyncedMapPage = mapId;
+  geoguessrGet(`https://www.geoguessr.com/api/maps/${encodeURIComponent(mapId)}`)
+    .then(info => {
+      const fetched = typeof info?.name === 'string' ? info.name.trim().slice(0, 120) : '';
+      const current = getSaved('maps', {});
+      if (fetched && current[mapId] && current[mapId] !== fetched) {
+        saveMaps({ ...current, [mapId]: fetched });
+        dashboardStale = true;
+        refreshDashboard();
+      }
+    })
+    .catch(() => {});
+}
+
 function updateMapBadge() {
   const match = location.pathname.match(/^\/maps\/([\w-]+)(?:\/|$)/i);
   const mapId = match?.[1]?.toLowerCase();
@@ -1964,9 +1981,11 @@ function updateMapBadge() {
   const existing = document.getElementById('pt-map-badge');
 
   if (!enabled) {
+    lastSyncedMapPage = '';
     existing?.remove();
     return;
   }
+  syncVisitedMapName(mapId);
 
   loadFont();
   if (!document.getElementById('pt-map-badge-css') && document.head) {
@@ -3301,17 +3320,30 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     renderSavedMaps();
   }
 
+  let editingMapId = '';
   function renderSavedMaps() {
     const entries = Object.entries(savedMaps).reverse();
     el('maps-count').textContent = entries.length ? count(entries.length, 'map') : '';
-    el('maps-list').innerHTML = entries.map(([id, name]) => `
-      <div class="pt-mrow">
-        <span class="pt-cname"><span class="pt-clip" title="${escapeHtml(name)}">${escapeHtml(name)}</span><small class="pt-mono">${escapeHtml(id)}</small></span>
-        <div class="pt-row pt-macts">
-          <a class="pt-plink" target="_blank" rel="noopener" href="https://www.geoguessr.com/maps/${encodeURIComponent(id)}" title="open map in new tab">open${ICON['arrow-up-right']}</a>
-          <button class="pt-plink pt-danger" type="button" data-rmmap="${escapeHtml(id)}" title="remove from pinsight">remove</button>
-        </div>
-      </div>`).join('') || emptyBox('no saved maps yet. create one above or paste a map link below.');
+    el('maps-list').innerHTML = entries.map(([id, name]) => (editingMapId === id
+      ? `<form class="pt-mrow pt-medit" data-savemap="${escapeHtml(id)}">
+          <input class="pt-input" type="text" name="name" value="${escapeHtml(name)}" maxlength="120" aria-label="map label" required>
+          <div class="pt-row pt-macts">
+            <button class="pt-plink" type="submit">save</button>
+            <button class="pt-plink" type="button" data-cancelmap>cancel</button>
+          </div>
+        </form>`
+      : `<div class="pt-mrow">
+          <span class="pt-cname"><span class="pt-clip" title="${escapeHtml(name)}">${escapeHtml(name)}</span><small class="pt-mono">${escapeHtml(id)}</small></span>
+          <div class="pt-row pt-macts">
+            <a class="pt-plink" target="_blank" rel="noopener" href="https://www.geoguessr.com/maps/${encodeURIComponent(id)}" title="open map in new tab">open${ICON['arrow-up-right']}</a>
+            <button class="pt-plink" type="button" data-editmap="${escapeHtml(id)}" title="edit label">edit</button>
+            <button class="pt-plink pt-danger" type="button" data-rmmap="${escapeHtml(id)}" title="remove from pinsight">remove</button>
+          </div>
+        </div>`)).join('') || emptyBox('no saved maps yet. create one above or paste a map link below.');
+    if (editingMapId) {
+      const input = el('maps-list').querySelector('.pt-medit input');
+      if (input) { input.focus(); input.select(); }
+    }
   }
 
   // --- Duel history & patterns ---
@@ -3964,7 +3996,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         month: two(d.getUTCMonth() + 1),
         year: order[0] === 'year' ? d.getUTCFullYear() : two(d.getUTCFullYear() % 100),
       };
-      return order.map(type => part[type]).join(order[0] === 'year' ? '-' : '/');
+      return order.map(type => part[type]).join('/');
     };
     const times = worst.map(round => round.time);
     const source = practiceSource === 'below' ? 'Under ' + practiceBelow : practiceSource === 'bookmarked' ? 'Bookmarked' : 'Worst';
@@ -3972,7 +4004,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const dates = times.length ? `${stamp(Math.min(...times))} - ${stamp(Math.max(...times))}` : 'no rounds';
     const name = `${label} ${source} ${worst.length} (${dates})`;
     return {
-      name: name.replace(/\//g, '-'),
+      name,
       coordinates: worst.map(round => ({
         lat: round.lat, lng: round.lng, heading: round.heading, pitch: round.pitch, zoom: round.zoom, panoId: round.pano,
       })),
@@ -3981,18 +4013,41 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
 
   el('export').onclick = () => {
     const { name, coordinates } = practiceMap();
-    downloadJson(`${name}.json`, { name, customCoordinates: coordinates });
+    downloadJson(`${name.replace(/\//g, '-')}.json`, { name, customCoordinates: coordinates });
   };
   el('make').onclick = () => {
     const { name, coordinates } = practiceMap();
     send({ pt: 'makeMap', name, coordinates });
   };
   el('maps-list').onclick = event => {
-    const btn = event.target.closest('[data-rmmap]');
-    if (!btn) return;
-    const id = btn.dataset.rmmap;
-    delete savedMaps[id];
-    send({ pt: 'removeMap', id });
+    const rm = event.target.closest('[data-rmmap]');
+    if (rm) {
+      const id = rm.dataset.rmmap;
+      if (editingMapId === id) editingMapId = '';
+      delete savedMaps[id];
+      send({ pt: 'removeMap', id });
+      return renderSavedMaps();
+    }
+    const edit = event.target.closest('[data-editmap]');
+    if (edit) {
+      editingMapId = edit.dataset.editmap;
+      return renderSavedMaps();
+    }
+    if (event.target.closest('[data-cancelmap]')) {
+      editingMapId = '';
+      return renderSavedMaps();
+    }
+  };
+  el('maps-list').onsubmit = event => {
+    const form = event.target.closest('[data-savemap]');
+    if (!form) return;
+    event.preventDefault();
+    const id = form.dataset.savemap;
+    const name = form.name.value.trim().slice(0, 120);
+    if (!name) return;
+    savedMaps[id] = name;
+    editingMapId = '';
+    send({ pt: 'addMap', id, name });
     renderSavedMaps();
   };
   el('addmap-form').onsubmit = event => {
@@ -4398,7 +4453,7 @@ const HTML = `
           <div class="pt-set"><div><h3>colors</h3><p class="pt-note">colorblind swaps green and pink for blue and orange.</p></div>
             <div class="pt-seg pt-sm"><button type="button" data-cb="0">default</button><button type="button" data-cb="1">colorblind</button></div></div>
           <div class="pt-set"><div><h3>date format</h3><p class="pt-note">for the dates in exported practice map names. auto follows your browser.</p></div>
-            <div class="pt-seg pt-sm"><button type="button" data-datefmt="auto">auto</button><button type="button" data-datefmt="mdy">m/d/y</button><button type="button" data-datefmt="dmy">d/m/y</button><button type="button" data-datefmt="ymd">y-m-d</button></div></div>
+            <div class="pt-seg pt-sm"><button type="button" data-datefmt="auto">auto</button><button type="button" data-datefmt="mdy">m/d/y</button><button type="button" data-datefmt="dmy">d/m/y</button><button type="button" data-datefmt="ymd">y/m/d</button></div></div>
         </article>
         <footer class="pt-foot">
           <p>made by <a href="https://www.geoguessr.com/user/62d815a0ed3393823c148f6b" target="_blank" rel="noopener">wz</a> with claude · questions or issues: wenzhong on discord</p>
@@ -4480,6 +4535,7 @@ const CSS = `
 #pt .pt-mrow:hover{background:var(--wash)}
 #pt .pt-mrow .pt-mono{font-family:ui-monospace,monospace}
 #pt .pt-macts{flex:none;flex-wrap:nowrap;gap:6px}
+#pt .pt-medit .pt-input{height:28px;padding:0 10px;font-size:12px;border-radius:var(--r-in);flex:1}
 #pt .pt-addmap{flex-wrap:nowrap;margin-top:4px}
 #pt .pt-addmap .pt-input{height:30px;padding:0 10px;font-size:12px;border-radius:var(--r-in);flex:1}
 #pt .pt-addmap #pt-addmap-name{max-width:160px;flex:0 1 160px}
