@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.32.5
+// @version      1.32.6
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1749,10 +1749,10 @@ function mountPracticeMap(containerId, spot, last, guess, isColorblind) {
       },
     },
     layers: [
-      { id: 'land', type: 'background', paint: { 'background-color': offlineWorld ? '#141418' : '#232329' } },
+      { id: 'land', type: 'background', paint: { 'background-color': '#232329' } },
       ...(offlineWorld ? [
-        { id: 'offline-land', type: 'fill', source: 'offline', paint: { 'fill-color': '#232329' } },
-        { id: 'offline-borders', type: 'line', source: 'offline', paint: { 'line-color': '#3a3a41', 'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.5, 6, 1.1] } },
+        { id: 'offline-land', type: 'fill', source: 'offline', layout: { visibility: 'none' }, paint: { 'fill-color': '#232329' } },
+        { id: 'offline-borders', type: 'line', source: 'offline', layout: { visibility: 'none' }, paint: { 'line-color': '#3a3a41', 'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.5, 6, 1.1] } },
       ] : []),
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': '#141418' } },
       {
@@ -1812,7 +1812,17 @@ function mountPracticeMap(containerId, spot, last, guess, isColorblind) {
       pitchWithRotate: false,
       attributionControl: { compact: true },
     });
-    m.on('error', () => {});
+    let omtLoaded = false;
+    m.on('sourcedata', e => {
+      if (e.sourceId === 'omt' && e.isSourceLoaded) omtLoaded = true;
+    });
+    m.on('error', e => {
+      if (!omtLoaded && offlineWorld && (!e?.sourceId || e.sourceId === 'omt') && m.getLayer('offline-land')) {
+        m.setPaintProperty('land', 'background-color', '#141418');
+        m.setLayoutProperty('offline-land', 'visibility', 'visible');
+        m.setLayoutProperty('offline-borders', 'visibility', 'visible');
+      }
+    });
     m.touchZoomRotate.disableRotation();
     m.addControl(new ml.NavigationControl({ showCompass: false, visualizePitch: false }), 'top-right');
 
@@ -2498,10 +2508,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])),
     },
     layers: [
-      { id: 'land', type: 'background', paint: { 'background-color': token(offlineWorld ? 'map-water' : 'map-land') } },
+      { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
       ...(offlineWorld ? [
-        { id: 'offline-land', type: 'fill', source: 'offline', paint: { 'fill-color': token('map-land') } },
-        { id: 'offline-borders', type: 'line', source: 'offline', paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.5, 6, 1.1] } },
+        { id: 'offline-land', type: 'fill', source: 'offline', layout: { visibility: 'none' }, paint: { 'fill-color': token('map-land') } },
+        { id: 'offline-borders', type: 'line', source: 'offline', layout: { visibility: 'none' }, paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.5, 6, 1.1] } },
       ] : []),
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
       {
@@ -4252,7 +4262,17 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         pitchWithRotate: false,
         attributionControl: { compact: true },
       });
-      newMap.on('error', () => {});
+      let omtLoaded = false;
+      newMap.on('sourcedata', e => {
+        if (e.sourceId === 'omt' && e.isSourceLoaded) omtLoaded = true;
+      });
+      newMap.on('error', e => {
+        if (!omtLoaded && offlineWorld && (!e?.sourceId || e.sourceId === 'omt') && newMap.getLayer('offline-land')) {
+          newMap.setPaintProperty('land', 'background-color', token('map-water'));
+          newMap.setLayoutProperty('offline-land', 'visibility', 'visible');
+          newMap.setLayoutProperty('offline-borders', 'visibility', 'visible');
+        }
+      });
       newMap.touchZoomRotate.disableRotation();
       const shared = (window.__pinsightMap = { container, map: newMap, pick: null, hover: null });
       const setHover = (id, on) => newMap.setFeatureState({ source: 'pts', id }, { hover: on });
