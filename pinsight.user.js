@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.32.4
+// @version      1.32.5
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -26,15 +26,15 @@
 // @connect      kjngjwlofptfhitlnmlk.supabase.co
 // ==/UserScript==
 
-// Architecture — two halves:
-// 1. Userscript (this scope): intercepts game responses, tracks & imports duels, persists to
-//    Tampermonkey storage, syncs with Supabase, renders notices & the practice overlay.
-// 2. Dashboard app (dashboardApp, below): runs in the page's real window so Chart.js and
-//    MapLibre work natively. Receives a JSON snapshot and communicates back via postMessage.
+// two halves:
+// 1. userscript (this scope): hooks game responses, tracks & imports duels, saves to
+//    tampermonkey storage, syncs with supabase, renders notices & the practice overlay
+// 2. dashboard app (dashboardApp below): runs in the page's real window so chart.js and
+//    maplibre work natively. gets a json snapshot and talks back via postMessage
 
-// ---------- 1. Early fetch hook (must run at document-start before GeoGuessr's scripts) ----------
-// GeoGuessr answers every guess with the full game (/api/v3/games/<id>). A round is complete
-// once player.guesses.length === game.round.
+// --- 1. early fetch hook (needs to run at document-start before geoguessr's scripts) ---
+// geoguessr answers every guess with the full game (/api/v3/games/<id>)
+// a round is done once player.guesses.length === game.round
 let gameHookSeen = false;
 
 (function hookGameResponses() {
@@ -65,7 +65,7 @@ let gameHookSeen = false;
 })();
 
 addEventListener('load', () => {
-  // Challenge pages embed their game snapshot in __NEXT_DATA__ on initial load.
+  // challenge pages embed their game snapshot in __NEXT_DATA__ on initial load
   try {
     const game = unsafeWindow.__NEXT_DATA__?.props?.pageProps?.gameSnapshot;
     if (game?.round) {
@@ -75,7 +75,7 @@ addEventListener('load', () => {
   } catch {}
 });
 
-// ---------- 2. Constants & schema ----------
+// --- 2. constants & schema ---
 const CDN = {
   base: 'https://cdn.jsdelivr.net/npm/',
   font: 'https://cdn.jsdelivr.net/npm/@fontsource-variable/geist@5.3.0/index.css',
@@ -84,8 +84,8 @@ const CDN = {
   maplibreCss: 'https://cdn.jsdelivr.net/npm/maplibre-gl@5.24.1/dist/maplibre-gl.css',
 };
 
-// Three compact array-based tables stored in Tampermonkey, backups, and cloud sync:
-// R = rounds, E = rating changes, U = duels.
+// three compact array-based tables stored in tampermonkey, backups, and cloud sync
+// R = rounds, E = rating changes, U = duels
 const COLUMNS = {
   round: [
     'time', 'map', 'mode', 'kind', 'lat', 'lng', 'score', 'km', 'seconds',
@@ -99,7 +99,7 @@ const COLUMNS = {
     'time', 'gameId', 'win', 'mode', 'map', 'startHp', 'rounds',
     'seconds', 'theirRating', 'theirCountry', 'myRating',
   ],
-  // duel.rounds holds one tuple per round. theirLat/theirLng: since 1.14. first (1 you, 0 them, null neither/tie): since 1.15.
+  // duel.rounds holds one tuple per round (theirLat/theirLng since 1.14, first since 1.15: 1 you, 0 them, null neither/tie)
   duelRound: ['myScore', 'theirScore', 'myHp', 'theirHp', 'multiplier', 'theirLat', 'theirLng', 'first'],
 };
 
@@ -112,12 +112,12 @@ const GAME_ID_COLUMN = { R: ROUND.gameId, E: RATING.gameId, U: DUEL.gameId };
 const RANKED_MODES = { StandardDuels: 'moving', NoMoveDuels: 'nm', NmpzDuels: 'nmpz' };
 const BACKUP_FORMAT = 1;
 
-// Public Supabase project URL + publishable key; RLS scopes rows to the authenticated user.
+// public supabase project url + publishable key; rls scopes rows to the signed-in user
 const SUPABASE_URL = 'https://kjngjwlofptfhitlnmlk.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_VwstwmvqeXc0ZeTCH-8_6g__dWwF4YD';
 const MAPS_ROW_ID = '00000000-0000-0000-0000-000000000001';
 
-// ---------- 3. Shared utilities ----------
+// --- 3. shared utilities ---
 const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
 const isNumber = x => typeof x === 'number' && isFinite(x);
 const round5 = x => Math.round(x * 1e5) / 1e5;
@@ -190,7 +190,7 @@ const injectResource = (doc, id, tag, resourceName, fallbackUrl) => {
   return false;
 };
 
-// Two-click inline confirmation helper (no native window.confirm popups).
+// two-click inline confirmation helper so we don't use native window.confirm popups
 function armConfirm(button, confirmLabel, action) {
   let resetTimer = null;
   button.onclick = () => {
@@ -213,8 +213,8 @@ function armConfirm(button, confirmLabel, action) {
   };
 }
 
-// ---------- 4. Storage & account ----------
-// Everything stored is namespaced by GeoGuessr account ID so shared browsers never mix players.
+// --- 4. storage & account ---
+// everything is namespaced by geoguessr account id so shared browsers never mix players
 let account = GM_getValue('me', null); // { id, nick }
 const getSaved = (name, fallback) => GM_getValue(`${account.id}:${name}`, fallback);
 const setSaved = (name, value) => GM_setValue(`${account.id}:${name}`, value);
@@ -234,7 +234,7 @@ const colorblind = () => GM_getValue('cb', false);
 const hotkey = () => GM_getValue('hotkey', '`');
 const inGame = () => /^\/(duels|team-duels|game|challenge|battle-royale|live-challenge|bullseye|party|competitive)/.test(location.pathname);
 
-// ---------- 5. HTTP layer ----------
+// --- 5. http layer ---
 function gmRequest({ method = 'GET', url, headers, data, timeout = 30000, errorText = 'request failed.', timeoutText = 'request timed out.' }) {
   return new Promise((resolve, reject) => {
     GM_xmlhttpRequest({
@@ -254,7 +254,7 @@ function parseJsonSafe(text) {
   try { return text ? JSON.parse(text) : null; } catch { return null; }
 }
 
-// onDone receives '' on success or an error message string.
+// onDone gets '' on success or an error message string
 function loadAccount(onDone) {
   const done = problem => onDone?.(problem);
   gmRequest({
@@ -277,7 +277,7 @@ function loadAccount(onDone) {
     .catch(err => done(err.message));
 }
 
-// GeoGuessr rate-limited GET: at most 1 request per second; retries 429 with Retry-After or exponential backoff.
+// rate-limited get for geoguessr: max 1 req/sec, retries 429 using retry-after or exponential backoff
 const duelApiUrl = id => `https://game-server.geoguessr.com/api/duels/${id}`;
 let nextRequestAt = 0;
 let requestQueue = Promise.resolve();
@@ -348,9 +348,9 @@ async function supabase(method, path, body, token, prefer) {
   throw Object.assign(new Error(message.toLowerCase()), { status: response.status });
 }
 
-// ---------- 6. Duel parsing ----------
-// Converts a finished ranked solo duel from the API into { id, R, E, U }, or null otherwise.
-// E stays empty while GeoGuessr hasn't written the rating change yet (within 3 min of duel end).
+// --- 6. duel parsing ---
+// turns a finished ranked solo duel from the api into { id, R, E, U }, or null if we should skip it
+// E stays empty while geoguessr hasn't written the rating change yet (first ~3 min after duel end)
 function parseDuel(duel) {
   const isRankedSolo = duel.status === 'Finished'
     && duel.options?.isRated
@@ -399,7 +399,7 @@ function parseDuel(duel) {
   const won = +(duel.result?.winningTeamId === myTeam.id);
   const lastEnd = duel.rounds.map(round => round.endTime && unixSeconds(round.endTime)).filter(Boolean).at(-1);
 
-  // Bronze/Silver divisions have null ratings; freshly finished duels may also have null ratings briefly.
+  // bronze/silver divisions have null ratings; freshly finished duels can also have null ratings briefly
   const ranked = (me.progressChange || {}).rankedSystemProgress;
   const unrated = ranked
     && ranked.ratingAfter == null
@@ -462,7 +462,7 @@ function parseDuel(duel) {
   return { id: duel.gameId, R: rounds, E: ratings, U: duels };
 }
 
-// ---------- 7. Country lookup from bundled 1:50m borders ----------
+// --- 7. country lookup from bundled 1:50m borders ---
 let countryShapes;
 
 function getCountryShapes() {
@@ -554,7 +554,7 @@ function getOfflineWorldGeoJson() {
   return offlineWorldGeoJson;
 }
 
-// ---------- 8. Row validation & persistence ----------
+// --- 8. row validation & persistence ---
 const IS_VALID_ROW = {
   R: row => Array.isArray(row) && row.length >= 15
     && isNumber(row[ROUND.time]) && isNumber(row[ROUND.lat]) && isNumber(row[ROUND.lng])
@@ -567,7 +567,7 @@ const IS_VALID_ROW = {
     && isNumber(row[DUEL.time]) && typeof row[DUEL.gameId] === 'string' && Array.isArray(row[DUEL.rounds]),
 };
 
-// Merges { R, E, U } into storage per table by gameId; returns count of newly added games.
+// merges { R, E, U } into storage per table by gameId, returns how many new games were added
 function saveRows(incoming) {
   let newGames = 0;
   for (const table of TABLES) {
@@ -585,7 +585,7 @@ function saveRows(incoming) {
   return newGames;
 }
 
-// ---------- 9. Optional cloud sync (Supabase) ----------
+// --- 9. optional cloud sync (supabase) ---
 const getSession = () => GM_getValue('sb', null);
 const saveSession = auth => GM_setValue('sb', {
   access: auth.access_token,
@@ -684,7 +684,7 @@ async function syncMaps(session) {
 
   if (remoteMaps) {
     if (!localAt && Object.keys(localMaps).length) {
-      // First sync on a device with existing local maps: merge both sides.
+      // first sync on a device that already has local maps: merge both sides
       localMaps = { ...remoteMaps, ...localMaps };
       localAt = Math.max(Date.now(), remoteAt + 1);
       setSaved('maps', localMaps);
@@ -757,7 +757,7 @@ async function deleteCloudGames() {
   setSaved('cursor', null);
 }
 
-// ---------- 10. Activity feed importer ----------
+// --- 10. activity feed importer ---
 function collectDuelIds(entry, ids) {
   const payload = typeof entry.payload === 'string' ? parseJsonSafe(entry.payload) : entry.payload;
   const visit = node => {
@@ -986,7 +986,7 @@ function runImport(button, { days = 90, maxDuels = Infinity, onlyIds = null } = 
   );
 }
 
-// ---------- 11. Live duel tracker ----------
+// --- 11. live duel tracker ---
 function pendingDuelIds() {
   const pending = getSaved('pend', {});
   const checked = getSaved('done', {});
@@ -1060,7 +1060,7 @@ function showDuelResult(game) {
   );
 }
 
-// ---------- 12. Notices ----------
+// --- 12. notices ---
 const NOTE_CSS = `#pt-notes{all:initial;position:fixed;left:16px;bottom:16px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;
   pointer-events:none;font:400 13px/1.45 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
 #pt-notes .n{width:fit-content;min-width:200px;max-width:320px;padding:12px 14px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.16);box-shadow:0 0 0 1px rgb(0 0 0/.6),0 12px 32px -8px rgb(0 0 0/.8)}
@@ -1103,7 +1103,7 @@ function showNote(head, meta = '', options = {}) {
 const hideNote = id => document.querySelector(`#pt-notes [data-id="${id}"]`)?.remove();
 const toast = text => showNote(escapeHtml(text));
 
-// ---------- 13. Icons ----------
+// --- 13. icons ---
 /* the icons in LUCIDE are from lucide (https://lucide.dev), copied as published, under its license:
 ISC License
 
@@ -1162,7 +1162,7 @@ const icon = (name, cls = 'pt-icon') => `<svg class="${cls}" viewBox="0 0 24 24"
 const ICON = Object.fromEntries(Object.keys(LUCIDE).map(name => [name, icon(name)]));
 const STAR = icon('star', 'pt-star');
 
-// ---------- 14. Dashboard lifecycle ----------
+// --- 14. dashboard lifecycle ---
 const dashboard = () => document.getElementById('pt');
 const dashboardOpen = () => !!dashboard() && !dashboard().classList.contains('pt-away');
 let dashboardStale = true;
@@ -1271,7 +1271,7 @@ function startDashboardApp(root) {
   root.append(script);
 }
 
-// Runs in page context if dashboardApp throws during initial boot.
+// runs in page context if dashboardApp throws during boot
 function showLoadError(error) {
   console.error('pinsight:', error);
   const root = document.getElementById('pt');
@@ -1293,7 +1293,7 @@ function prebuildDashboard() {
   }, { timeout: 4000 });
 }
 
-// ---------- 15. Sync panel (rendered in userscript scope so credentials never enter page scope) ----------
+// --- 15. sync panel (rendered in userscript scope so credentials never touch page scope) ---
 function renderSyncChip() {
   const chip = document.getElementById('pt-syncchip');
   if (!chip) return;
@@ -1356,7 +1356,7 @@ function renderSyncPanel(message = '', isError = false) {
   const error = getSaved('syncerr', '');
 
   if (!session) {
-    // Only mount the form while open so password managers don't trigger on every page.
+    // only mount the form while open so password managers don't pop up on every page
     if (document.getElementById('pt-syncpop')?.hidden) return box.replaceChildren();
     box.innerHTML = `<p class="pt-muted">everything's saved in this browser. make a free account to sync across devices and keep a backup in the cloud.</p>
       <form class="pt-form" id="pt-auth">
@@ -1432,7 +1432,7 @@ function renderSyncPanel(message = '', isError = false) {
   });
 }
 
-// ---------- 16. Creating a practice map on GeoGuessr ----------
+// --- 16. creating a practice map on geoguessr ---
 let makingMap = false;
 function setMakeMapButtonBusy(busy) {
   const button = document.getElementById('pt-make');
@@ -1488,7 +1488,7 @@ async function makePracticeMap(name, coordinates) {
   }
 }
 
-// ---------- 17. Messages from the dashboard app ----------
+// --- 17. messages from the dashboard app ---
 const MESSAGE_HANDLERS = {
   toggleLogging: () => GM_setValue('on', !loggingOn()),
   colorblind: msg => {
@@ -1596,7 +1596,7 @@ const MESSAGE_HANDLERS = {
     toast('done. the next import will look at them again.');
   },
   deleteLocal: () => {
-    // Keep sync cursor so the cloud copy isn't pulled straight back.
+    // keep sync cursor so the cloud copy doesn't get pulled right back
     for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'tagged', 'marks', 'broken', 'maps', 'mapsAt', 'mapsDirty']) {
       deleteSaved(name);
     }
@@ -1613,7 +1613,7 @@ window.addEventListener('message', event => {
   MESSAGE_HANDLERS[message.pt]?.(message);
 });
 
-// ---------- 18. Practice overlay ----------
+// --- 18. practice overlay & map badge ---
 const GAME_URL = /\/api\/v3\/(?:games|challenges)\/[\w-]+(?:\?|$)/;
 const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:420px;max-width:calc(100vw - 32px);padding:16px 18px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.16);
   box-shadow:0 0 0 1px rgb(0 0 0/.6),0 12px 32px -8px rgb(0 0 0/.8);pointer-events:auto;font:400 13px/1.5 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
@@ -2020,6 +2020,7 @@ function updateMapBadge() {
   if (!badge) {
     badge = document.createElement('div');
     badge.id = 'pt-map-badge';
+    badge.title = 'pinsight will show your past duel guesses on repeat locations in this map';
     badge.innerHTML = `<i class="pt-dot" aria-hidden="true"></i><span>pinsight enabled</span><button type="button" data-open>dashboard</button>`;
     badge.querySelector('[data-open]').addEventListener('click', event => {
       event.stopPropagation();
@@ -2037,7 +2038,7 @@ function updateMapBadge() {
   }
 }
 
-// ---------- 19. Startup & SPA navigation watcher ----------
+// --- 19. startup & spa navigation watcher ---
 const toggleDashboard = () => (dashboardOpen() ? closeDashboard() : openDashboard());
 
 GM_registerMenuCommand('open / close pinsight', toggleDashboard);
@@ -2091,7 +2092,7 @@ loadAccount(problem => {
   if (Date.now() - getSaved('synced', 0) > 600e3) syncSoon(3000);
   catchUp();
 
-  // Backfill guess countries for rounds saved before country tagging existed.
+  // backfill guess countries for rounds saved before country tagging existed
   if (!getSaved('tagged', 0)) {
     setTimeout(() => {
       const rounds = getSaved('R', []);
@@ -2114,7 +2115,7 @@ setInterval(() => {
   catchUp();
 }, 1000);
 
-// ---------- 20. Dashboard app (serialized & executed in the page context) ----------
+// --- 20. dashboard app (serialized & run in the page context) ---
 function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   const data = JSON.parse(document.getElementById('pt-data').textContent);
   const root = document.getElementById('pt');
@@ -2122,7 +2123,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   const el = id => document.getElementById('pt-' + id);
   const send = message => window.postMessage(message, location.origin);
 
-  // --- Data normalization & indexing ---
+  // data normalization & indexing
   const toObject = (names, row) => {
     const obj = {};
     for (let i = 0; i < names.length; i++) obj[names[i]] = row[i];
@@ -2137,7 +2138,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       return duel;
     });
 
-    // Ranked solo duels only (identified by having a rating row).
+    // ranked solo duels only (identified by having a rating row)
     const rankedIds = new Set(allRatings.map(rating => rating.gameId));
     const rounds = raw.R
       .map(row => toObject(COLUMNS.round, row))
@@ -2146,7 +2147,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const ratings = allRatings.filter(rating => loggedIds.has(rating.gameId));
     const duels = allDuels.filter(duel => loggedIds.has(duel.gameId));
 
-    // Ranked mode from the rating row overrides movement-option inference from older saves.
+    // ranked mode from the rating row overrides movement-option guesses from older saves
     const modeOf = Object.fromEntries(ratings.map(rating => [rating.gameId, rating.mode]));
     for (const round of rounds) {
       round.mode = modeOf[round.gameId] || round.mode;
@@ -2156,7 +2157,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       duel.mode = modeOf[duel.gameId] || duel.mode;
     }
 
-    // Compute round.vs (your score minus opponent's) and 1-based round.number.
+    // compute round.vs (your score minus theirs) and 1-based round.number
     const resultsOf = Object.fromEntries(allDuels.map(duel => [duel.gameId, duel.rounds]));
     const nextIndex = {};
     for (const round of rounds) {
@@ -2186,7 +2187,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
 
   const { rounds, ratings, duels, ratingOf, duelOf, roundsOf } = normalizeData(data);
 
-  // --- Formatting & math helpers ---
+  // formatting & math helpers
   const integer = new Intl.NumberFormat();
   const formatInt = x => integer.format(Math.round(x));
   const mean = values => values.reduce((sum, x) => sum + x, 0) / (values.length || 1);
@@ -2226,7 +2227,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     return 12742 * Math.asin(Math.sqrt(a));
   };
 
-  // --- Shared markup helpers ---
+  // shared markup helpers
   const tone = d => (d > 0 ? 'pt-pos' : d < 0 ? 'pt-neg' : 'pt-dim');
   const signed = d => (d == null ? '–' : (d > 0 ? '+' : '') + d);
   const arrow = d => `<span class="pt-arrow ${tone(d)}">${ICON[d >= 0 ? 'arrow-up' : 'arrow-down']}${formatInt(Math.abs(d))}</span>`;
@@ -2264,7 +2265,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     document.head.append(script);
   }));
 
-  // --- State & preferences ---
+  // state & preferences
   const appId = Math.random();
   let closed = false;
   let mapNote = '';
@@ -2308,7 +2309,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     },
   });
 
-  // --- UTC period math ---
+  // utc period math
   const DAY = 86400;
   const utcToday = () => Math.floor(Date.now() / 864e5);
   const weekday = day => (new Date(day * 864e5).getUTCDay() + 6) % 7; // Monday = 0
@@ -2361,7 +2362,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   const firstTime = Math.min(ratings[0]?.time ?? Infinity, rounds[0]?.time ?? Infinity);
   let view = null;
 
-  // --- Charts ---
+  // charts
   const spacedLabels = (labels, max = 6) => {
     const shown = labels.map(() => '');
     const step = Math.max(1, Math.ceil(labels.length / max));
@@ -2476,7 +2477,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   };
   root.addEventListener('pt-close', closeApp);
 
-  // --- Map helpers & color ramp ---
+  // map helpers & color ramp
   const collection = features => ({ type: 'FeatureCollection', features });
   const put = (source, features) => map?.getSource(source)?.setData(collection(features));
   const point = (lngLat, properties = {}, id) => ({ type: 'Feature', id, properties, geometry: { type: 'Point', coordinates: lngLat } });
@@ -2617,7 +2618,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   let mapRounds = [];
   let mapPoints = [];
 
-  // --- Core render loop ---
+  // core render loop
   let rendered = false;
   const opponentGap = duel => {
     const { mine, theirs } = ratingsOf(duel);
@@ -2715,7 +2716,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     emptyText() + (filtered() && ratings.length ? ' <button type="button" class="pt-plink" data-act="clear">clear filters</button>' : ''),
   );
 
-  // --- Rating card & scope bar ---
+  // rating card & scope bar
   const ratingAfter = rating => (mode === 'all' ? rating.ratingAfter : rating.modeRatingAfter ?? rating.ratingAfter);
   const ratingBefore = rating => (mode === 'all' ? rating.ratingBefore : rating.modeRatingBefore ?? rating.ratingBefore);
   const hasRating = rating => ratingAfter(rating) != null && ratingBefore(rating) != null;
@@ -2780,7 +2781,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     el('clear').style.visibility = filtered() ? '' : 'hidden';
   }
 
-  // --- KPIs ---
+  // kpis
   const firstKnown = duelRounds => duelRounds.filter(r => r.first === 0 || r.first === 1);
   const firstShare = duelRounds => {
     const known = firstKnown(duelRounds);
@@ -2810,7 +2811,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     ].join('');
   }
 
-  // --- Calendar & months ---
+  // calendar & months
   const daysCache = {};
   const daysOf = m => (daysCache[m] ??= (() => {
     const days = {};
@@ -2927,7 +2928,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     }).join('') || `<tr><td colspan="6" class="pt-dim">${emptyText()}</td></tr>`;
   }
 
-  // --- Map rendering ---
+  // map rendering
   const countryRounds = () => view.rounds.filter(round => (round.country || '') === selectedCountry).sort((a, b) => a.score - b.score);
   const contextRounds = () => (selectedGame ? roundsOf[selectedGame] || [] : selectedCountry ? countryRounds() : []);
 
@@ -2945,7 +2946,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     drawSelection();
   }
 
-  // --- Country stats & tables ---
+  // country stats & tables
   function countryStats(shown) {
     const byCountry = {};
     for (const round of shown) (byCountry[round.country || ''] ??= []).push(round);
@@ -3104,7 +3105,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     markSelection();
   }
 
-  // --- Progress chart (split by view mode) ---
+  // progress chart (split by view mode)
   const progScales = (xLabel, yLabel, times, yExtra = {}) => {
     const base = axes(xLabel, yLabel, yExtra);
     return progressScale === 'time' ? { ...base, x: timeScaleX(times) } : base;
@@ -3272,6 +3273,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const progressView = allView && progressViewPicked === 'overall' ? 'rating' : progressViewPicked;
     root.querySelector('[data-prog="overall"]').hidden = allView;
     root.querySelector('[data-prog="rating"]').textContent = allView ? 'rating' : 'mode rating';
+    root.querySelector('[data-progscale="order"]').textContent = progressView === 'score' ? 'by round' : 'by duel';
     setPressedGroup('[data-prog]', progressView, 'prog');
     setPressedGroup('[data-progscale]', progressScale, 'progscale');
 
@@ -3280,10 +3282,15 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const allModes = ratings.filter(rating => rating.time >= since && rating.time < until && rating.ratingAfter != null && rating.ratingBefore != null);
     const pointCount = { score: shownRounds.length, overall: allModes.length, winrate: track.length }[progressView] ?? shown.length;
     const empty = pointCount < 2;
+    const unratedOnly = (progressView === 'rating' || progressView === 'overall') && pointCount === 0 && track.length > 0;
 
     el('prog-empty').hidden = !empty;
     el('prog').style.visibility = empty ? 'hidden' : '';
-    el('prog-empty').firstChild.textContent = pointCount === 1 ? "one more and there's a line to draw." : emptyText();
+    el('prog-empty').firstChild.textContent = pointCount === 1
+      ? "one more and there's a line to draw."
+      : unratedOnly
+        ? 'no rating yet (gold and up). try avg score or win rate.'
+        : emptyText();
     el('prog-tag').hidden = !filtered() || progressView === 'score';
 
     const key = `${view.key}|${progressView}|${progressScale}`;
@@ -3293,7 +3300,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     else renderSingleRatingProgress(key, progressView === 'overall' ? allModes : shown, progressView === 'overall');
   }
 
-  // --- Practice tab ---
+  // practice tab
   function renderPractice() {
     const bookmarked = practiceSource === 'bookmarked';
     const below = practiceSource === 'below';
@@ -3366,7 +3373,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     }
   }
 
-  // --- Duel history & patterns ---
+  // duel history & patterns
   const HP_WIDTH = 160;
   const duelLength = duel => duel.seconds ?? (list => (list.length ? maxOf(list.map(r => r.time)) - duel.time : null))(roundsOf[duel.gameId] || []);
   const hpY = (duel, hp) => (30 - Math.max(0, hp) / duel.startHp * 28).toFixed(1);
@@ -3455,7 +3462,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       <tbody>${rows.map(([label, format, bold]) => `<tr><td class="pt-dim">${label}</td>${cells(format, bold)}</tr>`).join('')}</tbody></table>`;
   }
 
-  // --- Selection & detail panel ---
+  // selection & detail panel
   const playerDot = who => `<i class="pt-pin pt-pin-${who}"></i>`;
   const firstBadge = who => `<i class="pt-fbadge pt-fb-${who}" title="guessed first">F</i>`;
   const closeButton = `<button class="pt-pclose" data-unpick aria-label="close" title="close (esc)">${ICON.x}</button>`;
@@ -3724,7 +3731,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     return true;
   }
 
-  // --- Hover cross-highlighting & keyboard navigation ---
+  // hover cross-highlighting & keyboard navigation
   let lit = [];
   const lightDots = test => {
     if (!map?.getSource('pts')) return;
@@ -3784,7 +3791,9 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     if (event.target.closest?.('[role=tablist]') && event.key !== 'Escape') return;
 
     const handled = event.key === 'Escape'
-      ? (typing ? (event.target.blur(), scroller.focus({ preventScroll: true }), true) : escape())
+      ? (typing
+        ? (editingMapId && event.target.closest('.pt-medit') ? (editingMapId = '', renderSavedMaps()) : event.target.blur(), scroller.focus({ preventScroll: true }), true)
+        : escape())
       : event.key === 'ArrowLeft' || event.key === 'ArrowRight'
         ? stepRound(event.key === 'ArrowRight' ? 1 : -1)
         : event.key === 'ArrowUp' || event.key === 'ArrowDown'
@@ -3808,7 +3817,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     }
   });
 
-  // --- Controls & UI wiring ---
+  // controls & ui wiring
   const showLogging = () => {
     el('log').hidden = data.loggingOn;
     setPressedGroup('[data-log]', String(+data.loggingOn), 'log');
@@ -3987,7 +3996,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     renderPractice();
   };
 
-  // --- Exports, backups, CSV & options ---
+  // exports, backups, csv & options
   function downloadText(name, text, type) {
     const link = document.createElement('a');
     link.href = URL.createObjectURL(new Blob([text], { type }));
@@ -4199,7 +4208,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   };
   el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${count(rounds.length, 'round')}`;
 
-  // --- External libraries & shared MapLibre singleton ---
+  // external libraries & shared maplibre singleton
   if (!document.getElementById('pt-font') && document.head) {
     document.head.append(Object.assign(document.createElement('link'), { id: 'pt-font', rel: 'stylesheet', href: CDN.font }));
   }
@@ -4329,7 +4338,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   });
 }
 
-// ---------- 21. Dashboard markup & styles ----------
+// --- 21. dashboard markup & styles ---
 const HTML = `
 <div class="pt-loader" role="status"><span class="pt-spin"></span>loading your duels…</div>
 <div class="pt-app">
