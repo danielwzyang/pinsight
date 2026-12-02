@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.32.1
+// @version      1.32.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -115,6 +115,7 @@ const BACKUP_FORMAT = 1;
 // Public Supabase project URL + publishable key; RLS scopes rows to the authenticated user.
 const SUPABASE_URL = 'https://kjngjwlofptfhitlnmlk.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_VwstwmvqeXc0ZeTCH-8_6g__dWwF4YD';
+const MAPS_ROW_ID = '00000000-0000-0000-0000-000000000001';
 
 // ---------- 3. Shared utilities ----------
 const plural = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
@@ -219,6 +220,14 @@ const getSaved = (name, fallback) => GM_getValue(`${account.id}:${name}`, fallba
 const setSaved = (name, value) => GM_setValue(`${account.id}:${name}`, value);
 const deleteSaved = name => GM_deleteValue(`${account.id}:${name}`);
 const readTables = () => ({ R: getSaved('R', []), E: getSaved('E', []), U: getSaved('U', []) });
+const saveMaps = (maps, markDirty = true) => {
+  setSaved('maps', maps);
+  if (markDirty) {
+    setSaved('mapsAt', Date.now());
+    setSaved('mapsDirty', true);
+    if (getSession()) syncSoon();
+  }
+};
 const backupHeader = () => ({ app: 'pinsight', format: BACKUP_FORMAT, accountId: account?.id ?? null, nick: account?.nick ?? null });
 const loggingOn = () => GM_getValue('on', true);
 const colorblind = () => GM_getValue('cb', false);
@@ -662,6 +671,57 @@ async function pullUpdates(session) {
   }
 }
 
+async function syncMaps(session) {
+  const q = encodeURIComponent;
+  const path = `/rest/v1/games?select=data&owner=eq.${q(session.uid)}&player=eq.${q(account.id)}&id=eq.${MAPS_ROW_ID}`;
+  const rows = await supabase('GET', path, null, session.access);
+  const remote = rows?.[0]?.data;
+  const remoteMaps = remote?.maps && typeof remote.maps === 'object' ? remote.maps : null;
+  const remoteAt = Number(remote?.updatedAt) || 0;
+  let localMaps = getSaved('maps', {});
+  let localAt = getSaved('mapsAt', 0);
+  let dirty = getSaved('mapsDirty', false);
+
+  if (remoteMaps) {
+    if (!localAt && Object.keys(localMaps).length) {
+      // First sync on a device with existing local maps: merge both sides.
+      localMaps = { ...remoteMaps, ...localMaps };
+      localAt = Math.max(Date.now(), remoteAt + 1);
+      setSaved('maps', localMaps);
+      setSaved('mapsAt', localAt);
+      dirty = true;
+      dashboardStale = true;
+    } else if (!dirty || remoteAt > localAt) {
+      const changed = JSON.stringify(localMaps) !== JSON.stringify(remoteMaps);
+      localMaps = remoteMaps;
+      localAt = remoteAt || Date.now();
+      setSaved('maps', localMaps);
+      setSaved('mapsAt', localAt);
+      setSaved('mapsDirty', false);
+      dirty = false;
+      if (changed) {
+        dashboardStale = true;
+        updateMapBadge();
+      }
+    }
+  } else if (Object.keys(localMaps).length) {
+    dirty = true;
+  }
+
+  if (dirty) {
+    const updatedAt = localAt || Date.now();
+    await supabase(
+      'POST',
+      '/rest/v1/games?on_conflict=owner,id',
+      [{ owner: session.uid, id: MAPS_ROW_ID, player: account.id, data: { maps: localMaps, updatedAt } }],
+      session.access,
+      'resolution=merge-duplicates,return=minimal',
+    );
+    setSaved('mapsAt', updatedAt);
+    setSaved('mapsDirty', false);
+  }
+}
+
 let syncRunning = null;
 function sync() {
   if (!account || !getSession()) return Promise.resolve();
@@ -670,6 +730,7 @@ function sync() {
     if (!session) return;
     await pushOutbox(session);
     await pullUpdates(session);
+    await syncMaps(session);
     setSaved('synced', Date.now());
   })()
     .catch(error => {
@@ -1159,6 +1220,7 @@ function buildDashboard(hidden = false) {
   const data = {
     ...readTables(),
     bookmarks: getSaved('marks', []),
+    maps: getSaved('maps', {}),
     prefs: getSaved('prefs', {}),
     hotkey: hotkey(),
     loggingOn: loggingOn(),
@@ -1408,11 +1470,13 @@ async function makePracticeMap(name, coordinates) {
 
     showNote('publishing…', escapeHtml(name), { id: 'mk', ms: 0 });
     await geoguessrWrite('PUT', `${draftPath}/publish/`, {});
-    setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
+    saveMaps({ ...getSaved('maps', {}), [slug]: name });
+    dashboardStale = true;
+    refreshDashboard();
     showNote('map ready ✓', escapeHtml(name), { id: 'mk', ms: 6000 });
     GM_openInTab(`https://www.geoguessr.com/maps/${slug}`, { active: true });
   } catch (error) {
-    if (slug) setSaved('maps', { ...getSaved('maps', {}), [slug]: name });
+    if (slug) saveMaps({ ...getSaved('maps', {}), [slug]: name });
     showNote(
       `couldn't finish the map${slug ? ' (the draft is in your map maker)' : ''}`,
       escapeHtml(error.message),
@@ -1450,6 +1514,18 @@ const MESSAGE_HANDLERS = {
       const validMarks = msg.bookmarks.filter(key => typeof key === 'string');
       setSaved('marks', [...new Set([...getSaved('marks', []), ...validMarks])]);
     }
+    if (msg.maps && typeof msg.maps === 'object' && !Array.isArray(msg.maps)) {
+      const merged = { ...getSaved('maps', {}) };
+      let addedMaps = false;
+      for (const [id, name] of Object.entries(msg.maps)) {
+        const cleanId = String(id).trim().toLowerCase();
+        if (/^[\w-]{1,80}$/.test(cleanId) && !merged[cleanId]) {
+          merged[cleanId] = typeof name === 'string' && name.trim() ? name.trim().slice(0, 120) : cleanId;
+          addedMaps = true;
+        }
+      }
+      if (addedMaps) saveMaps(merged);
+    }
     if (getSession()) {
       gameIds.forEach(queueUpload);
       syncSoon(0);
@@ -1486,13 +1562,42 @@ const MESSAGE_HANDLERS = {
     if (typeof msg.key === 'string') msg.on ? marks.add(msg.key) : marks.delete(msg.key);
     setSaved('marks', [...marks]);
   },
+  addMap: msg => {
+    const id = typeof msg.id === 'string' ? msg.id.trim().toLowerCase() : '';
+    if (!/^[\w-]{1,80}$/.test(id)) return;
+    const customName = typeof msg.name === 'string' && msg.name.trim() ? msg.name.trim().slice(0, 120) : '';
+    const maps = { ...getSaved('maps', {}), [id]: customName || id };
+    saveMaps(maps);
+    updateMapBadge();
+    if (!customName) {
+      geoguessrGet(`https://www.geoguessr.com/api/maps/${encodeURIComponent(id)}`)
+        .then(info => {
+          const fetched = typeof info?.name === 'string' ? info.name.trim().slice(0, 120) : '';
+          const current = getSaved('maps', {});
+          if (fetched && current[id] === id) {
+            saveMaps({ ...current, [id]: fetched });
+            dashboardStale = true;
+            refreshDashboard();
+          }
+        })
+        .catch(() => {});
+    }
+  },
+  removeMap: msg => {
+    const id = typeof msg.id === 'string' ? msg.id.trim().toLowerCase() : '';
+    if (!id) return;
+    const maps = { ...getSaved('maps', {}) };
+    delete maps[id];
+    saveMaps(maps);
+    updateMapBadge();
+  },
   retrySkipped: () => {
     setSaved('done', {});
     toast('done. the next import will look at them again.');
   },
   deleteLocal: () => {
     // Keep sync cursor so the cloud copy isn't pulled straight back.
-    for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'tagged', 'marks', 'broken']) {
+    for (const name of ['R', 'E', 'U', 'done', 'pend', 'outbox', 'syncerr', 'lastbk', 'tagged', 'marks', 'broken', 'maps', 'mapsAt', 'mapsDirty']) {
       deleteSaved(name);
     }
     setSaved('imported500', Date.now());
@@ -1509,7 +1614,6 @@ window.addEventListener('message', event => {
 });
 
 // ---------- 18. Practice overlay ----------
-const PRACTICE_NAME = /^(?:moving|nm|nmpz|all modes) (?:worst|bookmarked|under \d+) \d+ \([\d\/.-]+ - [\d\/.-]+\)$/i;
 const GAME_URL = /\/api\/v3\/(?:games|challenges)\/[\w-]+(?:\?|$)/;
 const PRACTICE_CSS = `#pt-seen{all:initial;position:fixed;left:16px;top:76px;z-index:2147483646;width:420px;max-width:calc(100vw - 32px);padding:16px 18px;border-radius:12px;background:#141418;border:1px solid rgb(255 255 255/.16);
   box-shadow:0 0 0 1px rgb(0 0 0/.6),0 12px 32px -8px rgb(0 0 0/.8);pointer-events:auto;font:400 13px/1.5 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased}
@@ -1774,10 +1878,11 @@ function onGameResponse(game) {
     console.log('[pinsight] practice card: no card,', reason);
     return hidePracticeOverlay();
   };
-  const mapId = typeof game?.map === 'string' ? game.map : game?.map?.id;
+  const rawMapId = typeof game?.map === 'string' ? game.map : game?.map?.id;
+  const mapId = typeof rawMapId === 'string' ? rawMapId.toLowerCase() : '';
   if (!account || !game || !Array.isArray(game.rounds)) return skip('not a game response');
-  if (!(PRACTICE_NAME.test(game.mapName || game.map?.name || '') || getSaved('maps', {})[mapId])) {
-    return skip(`not a practice map (${game.mapName || mapId})`);
+  if (!mapId || !getSaved('maps', {})[mapId]) {
+    return skip(`not a pinsight map (${mapId || 'no id'})`);
   }
   const guesses = game.player?.guesses || [];
   const index = guesses.length - 1;
@@ -1853,8 +1958,8 @@ function findMapBannerHost() {
 }
 
 function updateMapBadge() {
-  const match = location.pathname.match(/^\/maps\/([0-9a-f]{24})(?:\/|$)/i);
-  const mapId = match?.[1];
+  const match = location.pathname.match(/^\/maps\/([\w-]+)(?:\/|$)/i);
+  const mapId = match?.[1]?.toLowerCase();
   const enabled = !!(account && mapId && getSaved('maps', {})[mapId]);
   const existing = document.getElementById('pt-map-badge');
 
@@ -2203,6 +2308,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   })[period.unit];
 
   const bookmarks = new Set(data.bookmarks || []);
+  const savedMaps = { ...(data.maps && typeof data.maps === 'object' ? data.maps : {}) };
   const roundKey = round => `${round.gameId}:${round.time}`;
   const roundOf = Object.fromEntries(rounds.map(round => [roundKey(round), round]));
   const MODES = ['moving', 'nm', 'nmpz'];
@@ -3192,6 +3298,20 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         <span class="pt-meta tabular">${formatInt(round.km)} km</span><b class="tabular">${round.score >= 5000 ? STAR : ''}${formatInt(round.score)}</b></div>`).join('')
       || (practiceSource === 'bookmarked' && view.rounds.length ? emptyBox('no bookmarks here yet.') : scopeEmpty());
     markSelection();
+    renderSavedMaps();
+  }
+
+  function renderSavedMaps() {
+    const entries = Object.entries(savedMaps).reverse();
+    el('maps-count').textContent = entries.length ? count(entries.length, 'map') : '';
+    el('maps-list').innerHTML = entries.map(([id, name]) => `
+      <div class="pt-mrow">
+        <span class="pt-cname"><span class="pt-clip" title="${escapeHtml(name)}">${escapeHtml(name)}</span><small class="pt-mono">${escapeHtml(id)}</small></span>
+        <div class="pt-row pt-macts">
+          <a class="pt-plink" target="_blank" rel="noopener" href="https://www.geoguessr.com/maps/${encodeURIComponent(id)}" title="open map in new tab">open${ICON['arrow-up-right']}</a>
+          <button class="pt-plink pt-danger" type="button" data-rmmap="${escapeHtml(id)}" title="remove from pinsight">remove</button>
+        </div>
+      </div>`).join('') || emptyBox('no saved maps yet. create one above or paste a map link below.');
   }
 
   // --- Duel history & patterns ---
@@ -3867,8 +3987,32 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const { name, coordinates } = practiceMap();
     send({ pt: 'makeMap', name, coordinates });
   };
+  el('maps-list').onclick = event => {
+    const btn = event.target.closest('[data-rmmap]');
+    if (!btn) return;
+    const id = btn.dataset.rmmap;
+    delete savedMaps[id];
+    send({ pt: 'removeMap', id });
+    renderSavedMaps();
+  };
+  el('addmap-form').onsubmit = event => {
+    event.preventDefault();
+    const raw = el('addmap-id').value.trim();
+    const urlMatch = raw.match(/geoguessr\.com\/maps\/([\w-]+)/i);
+    const id = (urlMatch ? urlMatch[1] : raw).toLowerCase();
+    if (!/^[\w-]{1,80}$/.test(id)) {
+      return send({ pt: 'toast', text: 'paste a geoguessr map url or map id.' });
+    }
+    const customName = el('addmap-name').value.trim();
+    savedMaps[id] = customName || savedMaps[id] || id;
+    send({ pt: 'addMap', id, name: customName });
+    el('addmap-id').value = '';
+    el('addmap-name').value = '';
+    renderSavedMaps();
+    send({ pt: 'toast', text: 'map added to pinsight' });
+  };
   el('backup').onclick = () => downloadJson(`pinsight-${new Date().toISOString().slice(0, 10)}.json`, {
-    ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks],
+    ...data.backup, exportedAt: Date.now(), R: data.R, E: data.E, U: data.U, bookmarks: [...bookmarks], maps: savedMaps,
   });
   el('backup').disabled = !rounds.length;
 
@@ -3975,6 +4119,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       E: backup.E,
       U: backup.U,
       bookmarks: backup.bookmarks,
+      maps: backup.maps,
     });
   };
   el('stored').textContent = `${count(duels.length, 'ranked duel')} · ${count(rounds.length, 'round')}`;
@@ -4208,11 +4353,21 @@ const HTML = `
             <button class="pt-btn pt-sm" type="button" id="pt-export">export map</button><button class="pt-btn pt-sm pt-sec" type="button" id="pt-make" title="creates the map in your geoguessr map maker and publishes it">create on geoguessr</button><div class="pt-pager" id="pt-pr-pages" hidden></div></div>
           <div id="pt-practice" data-list></div>
           <details class="pt-note pt-howto"><summary>how it works</summary>
-            <p>1. <b>create on geoguessr</b> makes and publishes the map in your account for you (a new map each time; delete old ones in your map maker). or <b>export map</b> and import the file in the geoguessr map maker yourself. the map is named like <code>NMPZ Worst 50 (11/01/26 - 11/30/26)</code>: mode, source, rounds, then the dates of its first and last round (utc). the date order is a setting in options.</p>
-            <p>2. maps pinsight creates are recognized by their id, so renaming them is fine. a map you import yourself is recognized by its name, so keep that name.</p>
+            <p>1. <b>create on geoguessr</b> makes and publishes the map in your account for you (a new map each time; delete old ones in your map maker). or <b>export map</b>, import it in the geoguessr map maker, and paste its link below.</p>
+            <p>2. practice maps are recognized strictly by their <b>map id</b>, so you can rename them to whatever you want. enabled maps show a <b>pinsight enabled</b> badge on their map page.</p>
             <p>3. play it as a normal solo game or challenge. after each guess, a card shows where you guessed on that same spot in your duels, with the score, the distance and how long it took. nothing shows before you guess.</p>
             <p>nothing is stored or uploaded for practice: it uses the duels already saved here, and the game data geoguessr already sends your browser (read as it arrives, like learnable meta does). a spot you never guessed in a ranked duel (or one logged before guesses were saved) shows no card.</p>
           </details>
+        </article>
+        <article class="pt-card">
+          <header class="pt-ch"><h3>your practice maps</h3><span class="pt-meta tabular" id="pt-maps-count"></span></header>
+          <p class="pt-note">any map here shows the practice card whenever you hit a repeat location from your duels (matched by map id, synced to the cloud if signed in). paste any geoguessr map id or url below.</p>
+          <div id="pt-maps-list"></div>
+          <form class="pt-row pt-addmap" id="pt-addmap-form">
+            <input class="pt-input" id="pt-addmap-id" type="text" placeholder="paste geoguessr map url or id…" aria-label="map url or id" required>
+            <input class="pt-input" id="pt-addmap-name" type="text" placeholder="label (optional)" aria-label="map label">
+            <button class="pt-btn pt-sm pt-sec" type="submit">add map</button>
+          </form>
         </article>
       </div>
       </div>
@@ -4320,6 +4475,14 @@ const CSS = `
 
 #pt .pt-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 #pt .pt-practicebar .pt-pager{margin-left:auto}
+#pt .pt-mrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px;margin:0 -8px;border-radius:var(--r-inner);border-top:1px solid var(--line)}
+#pt .pt-mrow:first-child{border-top-color:transparent}
+#pt .pt-mrow:hover{background:var(--wash)}
+#pt .pt-mrow .pt-mono{font-family:ui-monospace,monospace}
+#pt .pt-macts{flex:none;flex-wrap:nowrap;gap:6px}
+#pt .pt-addmap{flex-wrap:nowrap;margin-top:4px}
+#pt .pt-addmap .pt-input{height:30px;padding:0 10px;font-size:12px;border-radius:var(--r-in);flex:1}
+#pt .pt-addmap #pt-addmap-name{max-width:160px;flex:0 1 160px}
 #pt .pt-base{align-items:baseline;gap:12px}
 #pt .pt-foot2{justify-content:space-between;margin-top:auto}
 #pt .pt-field{display:flex;align-items:center;gap:8px}
