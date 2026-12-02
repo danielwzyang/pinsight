@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.32.0
+// @version      1.32.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -526,6 +526,24 @@ const countryNameAt = (lat, lng) => {
   const code = countryAt(lng, lat);
   return code ? regionDisplayNames.of(code.toUpperCase()) : 'the sea';
 };
+
+let offlineWorldGeoJson;
+function getOfflineWorldGeoJson() {
+  if (offlineWorldGeoJson !== undefined) return offlineWorldGeoJson;
+  try {
+    const topology = JSON.parse(getResourceText('borders'));
+    const fc = topojson.feature(topology, topology.objects.countries);
+    offlineWorldGeoJson = {
+      type: 'FeatureCollection',
+      features: fc.features
+        .filter(feature => feature.geometry)
+        .map(feature => ({ type: 'Feature', properties: {}, geometry: feature.geometry })),
+    };
+  } catch {
+    offlineWorldGeoJson = null;
+  }
+  return offlineWorldGeoJson;
+}
 
 // ---------- 8. Row validation & persistence ----------
 const IS_VALID_ROW = {
@@ -1176,6 +1194,16 @@ function startDashboardApp(root) {
   injectResource(document, 'pt-lib-chart', 'script', 'chartjs');
   injectResource(document, 'pt-lib-map', 'script', 'maplibre');
   injectResource(document, 'pt-lib-mapcss', 'style', 'maplibrecss');
+  if (!document.getElementById('pt-world-data') && document.head) {
+    const world = getOfflineWorldGeoJson();
+    if (world) {
+      document.head.append(Object.assign(document.createElement('script'), {
+        id: 'pt-world-data',
+        type: 'application/json',
+        textContent: JSON.stringify(world),
+      }));
+    }
+  }
   const script = document.createElement('script');
   script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}, ${JSON.stringify(STAR)}, ${JSON.stringify(ICON)}, ${JSON.stringify(CDN)}); } catch (error) { (${showLoadError})(error); }`;
   root.append(script);
@@ -1403,6 +1431,7 @@ const MESSAGE_HANDLERS = {
     GM_setValue('cb', !!msg.on);
     document.getElementById('pt-seen')?.classList.toggle('cb', !!msg.on);
     document.getElementById('pt-notes')?.classList.toggle('cb', !!msg.on);
+    document.getElementById('pt-map-badge')?.classList.toggle('cb', !!msg.on);
   },
   close: () => closeDashboard(),
   hotkey: msg => {
@@ -1586,11 +1615,13 @@ function mountPracticeMap(containerId, spot, last, guess, isColorblind) {
   const lastColor = '#8e909a';
   const spotColor = '#f4f4f6';
 
+  const offlineWorld = getOfflineWorldGeoJson();
   const style = {
     version: 8,
     glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: {
       omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
+      ...(offlineWorld ? { offline: { type: 'geojson', data: offlineWorld } } : {}),
       lines: {
         type: 'geojson',
         data: {
@@ -1614,7 +1645,11 @@ function mountPracticeMap(containerId, spot, last, guess, isColorblind) {
       },
     },
     layers: [
-      { id: 'land', type: 'background', paint: { 'background-color': '#232329' } },
+      { id: 'land', type: 'background', paint: { 'background-color': offlineWorld ? '#141418' : '#232329' } },
+      ...(offlineWorld ? [
+        { id: 'offline-land', type: 'fill', source: 'offline', paint: { 'fill-color': '#232329' } },
+        { id: 'offline-borders', type: 'line', source: 'offline', paint: { 'line-color': '#3a3a41', 'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.5, 6, 1.1] } },
+      ] : []),
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': '#141418' } },
       {
         id: 'borders',
@@ -1673,6 +1708,7 @@ function mountPracticeMap(containerId, spot, last, guess, isColorblind) {
       pitchWithRotate: false,
       attributionControl: { compact: true },
     });
+    m.on('error', () => {});
     m.touchZoomRotate.disableRotation();
     m.addControl(new ml.NavigationControl({ showCompass: false, visualizePitch: false }), 'top-right');
 
@@ -1795,6 +1831,68 @@ function practiceTick() {
     });
 }
 
+const MAP_BADGE_CSS = `#pt-map-badge{all:initial;position:absolute;right:12px;bottom:12px;z-index:20;display:inline-flex;align-items:center;gap:10px;
+  padding:6px 8px 6px 12px;border-radius:10px;background:rgb(20 20 24/.92);backdrop-filter:blur(8px);border:1px solid rgb(255 255 255/.16);
+  box-shadow:0 4px 16px rgb(0 0 0/.45);font:500 13px/1.2 "Geist Variable",system-ui,sans-serif;color:#f4f4f6;-webkit-font-smoothing:antialiased;pointer-events:auto}
+#pt-map-badge.pt-fixed{position:fixed;right:16px;bottom:16px;z-index:2147483645}
+#pt-map-badge .pt-dot{width:8px;height:8px;border-radius:50%;background:#5fe8b0;box-shadow:0 0 8px rgb(95 232 176/.65);flex:none}
+#pt-map-badge.cb .pt-dot{background:#3fa9ff;box-shadow:0 0 8px rgb(63 169 255/.65)}
+#pt-map-badge button{padding:5px 10px;border:0;border-radius:6px;background:#b49bff;color:#16122a;font:500 12px/1.2 "Geist Variable",system-ui,sans-serif;cursor:pointer}
+#pt-map-badge button:hover{background:#c7b4ff}
+#pt-map-badge button:focus-visible{outline:2px solid #b49bff;outline-offset:2px}`;
+
+function findMapBannerHost() {
+  const candidates = document.querySelectorAll(
+    'main [class*="map-block"], main [class*="map-header"], main [class*="banner"], main [class*="hero"], [class*="map-block_root"], [class*="map-page_banner"]'
+  );
+  for (const node of candidates) {
+    const rect = node.getBoundingClientRect();
+    if (rect.width >= 260 && rect.height >= 100 && rect.height <= 600) return node;
+  }
+  return null;
+}
+
+function updateMapBadge() {
+  const match = location.pathname.match(/^\/maps\/([0-9a-f]{24})(?:\/|$)/i);
+  const mapId = match?.[1];
+  const enabled = !!(account && mapId && getSaved('maps', {})[mapId]);
+  const existing = document.getElementById('pt-map-badge');
+
+  if (!enabled) {
+    existing?.remove();
+    return;
+  }
+
+  loadFont();
+  if (!document.getElementById('pt-map-badge-css') && document.head) {
+    document.head.append(Object.assign(document.createElement('style'), {
+      id: 'pt-map-badge-css',
+      textContent: MAP_BADGE_CSS,
+    }));
+  }
+
+  const host = findMapBannerHost();
+  let badge = existing;
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.id = 'pt-map-badge';
+    badge.innerHTML = `<i class="pt-dot" aria-hidden="true"></i><span>pinsight enabled</span><button type="button" data-open>dashboard</button>`;
+    badge.querySelector('[data-open]').addEventListener('click', event => {
+      event.stopPropagation();
+      openDashboard();
+    });
+  }
+  badge.classList.toggle('cb', colorblind());
+  badge.classList.toggle('pt-fixed', !host);
+
+  if (host) {
+    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+    if (badge.parentElement !== host) host.append(badge);
+  } else if (badge.parentElement !== document.body && document.body) {
+    document.body.append(badge);
+  }
+}
+
 // ---------- 19. Startup & SPA navigation watcher ----------
 const toggleDashboard = () => (dashboardOpen() ? closeDashboard() : openDashboard());
 
@@ -1863,6 +1961,7 @@ let lastHref = '';
 let ticks = 0;
 setInterval(() => {
   practiceTick();
+  updateMapBadge();
   if (++ticks % 30 === 0 && dashboardOpen()) renderSyncChip();
   if (location.href === lastHref) return;
   lastHref = location.href;
@@ -2039,6 +2138,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   let sortDir = prefs.sortDir === -1 ? -1 : 1;
   let countryMetric = oneOf(prefs.countryMetric, ['hit', 'region', 's', 'good', 'won', 'vs'], 'hit');
   let progressViewPicked = oneOf(prefs.progressView, ['rating', 'overall', 'score', 'winrate'], 'rating');
+  let progressScale = oneOf(prefs.progressScale, ['order', 'time'], 'order');
   let result = oneOf(prefs.result ?? prefs.duelResult, ['all', 'win', 'loss'], 'all');
   let opponent = oneOf(prefs.opponent ?? prefs.duelOpponent, ['any', 'higher', 'lower'], 'any');
   let practiceSource = oneOf(prefs.practiceSource, ['worst', 'bookmarked', 'below'], 'worst');
@@ -2059,7 +2159,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     pt: 'prefs',
     prefs: {
       period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric,
-      progressView: progressViewPicked, practiceSource, calendarColors, dateFormat: dateFmt,
+      progressView: progressViewPicked, progressScale, practiceSource, calendarColors, dateFormat: dateFmt,
       n: practiceCount, below: practiceBelow,
     },
   });
@@ -2128,11 +2228,41 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     }
     return shown;
   };
+  const formatTimeTick = (seconds, span) => {
+    if (span <= 2 * DAY) return CLOCK(seconds * 1e3);
+    if (span <= 10 * DAY) return WEEKDAY_DATE(seconds * 1e3).toLowerCase();
+    return shortDate(seconds);
+  };
+  const timeScaleX = times => {
+    const first = times[0] ?? 0;
+    const last = times.at(-1) ?? first;
+    const nowSec = Date.now() / 1e3;
+    const min = steppable() ? Math.min(view.since, first) : first;
+    const maxRaw = steppable()
+      ? (view.until === Infinity ? Math.max(last, nowSec) : Math.max(view.until, last))
+      : last;
+    const max = maxRaw > min ? maxRaw : min + 60;
+    const span = max - min;
+    return {
+      ...CHART_OPTIONS.scales.x,
+      type: 'linear',
+      min,
+      max,
+      ticks: {
+        maxTicksLimit: 6,
+        maxRotation: 0,
+        callback: value => formatTimeTick(value, span),
+      },
+      title: { display: true, text: 'date / time', color: token('subtle'), font: { size: 11 } },
+    };
+  };
   const chart = (id, key, config) => {
     if (charts[id]?.key === key) return;
-    const shown = spacedLabels(config.data.labels);
     const x = config.options.scales.x;
-    config.options.scales.x = { ...x, ticks: { ...x.ticks, autoSkip: false, maxRotation: 0, callback: (_, i) => shown[i] } };
+    if (x.type !== 'linear') {
+      const shown = spacedLabels(config.data.labels);
+      config.options.scales.x = { ...x, ticks: { ...x.ticks, autoSkip: false, maxRotation: 0, callback: (_, i) => shown[i] } };
+    }
     charts[id]?.destroy();
     charts[id] = Object.assign(new Chart(el(id), config), { key });
   };
@@ -2209,15 +2339,24 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   const guessPoint = round => [near(round.lng, round.guessLng), round.guessLat];
   const HOVER = ['boolean', ['feature-state', 'hover'], false];
 
+  const offlineWorld = (() => {
+    try { return JSON.parse(document.getElementById('pt-world-data')?.textContent || 'null'); } catch { return null; }
+  })();
+
   const mapStyle = () => ({
     version: 8,
     glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
     sources: {
       omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
+      ...(offlineWorld ? { offline: { type: 'geojson', data: offlineWorld } } : {}),
       ...Object.fromEntries(['pts', 'lines', 'guesses', 'ring'].map(source => [source, { type: 'geojson', data: collection([]) }])),
     },
     layers: [
-      { id: 'land', type: 'background', paint: { 'background-color': token('map-land') } },
+      { id: 'land', type: 'background', paint: { 'background-color': token(offlineWorld ? 'map-water' : 'map-land') } },
+      ...(offlineWorld ? [
+        { id: 'offline-land', type: 'fill', source: 'offline', paint: { 'fill-color': token('map-land') } },
+        { id: 'offline-borders', type: 'line', source: 'offline', paint: { 'line-color': token('map-border'), 'line-width': ['interpolate', ['linear'], ['zoom'], 1, 0.5, 6, 1.1] } },
+      ] : []),
       { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': token('map-water') } },
       {
         id: 'borders',
@@ -2821,7 +2960,16 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   }
 
   // --- Progress chart (split by view mode) ---
+  const progScales = (xLabel, yLabel, times, yExtra = {}) => {
+    const base = axes(xLabel, yLabel, yExtra);
+    return progressScale === 'time' ? { ...base, x: timeScaleX(times) } : base;
+  };
+  const timeTitleCallback = () => (progressScale === 'time'
+    ? { title: items => (items[0]?.parsed?.x != null ? when(items[0].parsed.x) : '') }
+    : {});
+
   function renderAllModesProgress(key, allModes) {
+    const byTime = progressScale === 'time';
     const MODE_GAP = 5;
     const step = Math.max(1, Math.ceil(allModes.length / 400));
     const points = [];
@@ -2851,7 +2999,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         }
       });
       const lone = new Set(own.filter((j, k) => (k === 0 || broken(own[k - 1], j)) && (k === own.length - 1 || broken(j, own[k + 1]))));
-      return { ...line(m, values, palette.modes[m]), borderWidth: 1.5, tension: 0, spanGaps: false, pointRadius: ctx => (lone.has(ctx.dataIndex) ? 2.5 : 0) };
+      const series = byTime ? values.map((y, j) => ({ x: points[j].rating.time, y })) : values;
+      return { ...line(m, series, palette.modes[m]), borderWidth: 1.5, tension: 0, spanGaps: false, pointRadius: ctx => (lone.has(ctx.dataIndex) ? 2.5 : 0) };
     };
 
     const legend = {
@@ -2862,46 +3011,59 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     };
     const tooltip = {
       ...CHART_OPTIONS.plugins.tooltip,
-      filter: item => item.dataset.label === 'overall' || points[item.dataIndex][item.dataset.label] != null,
-      callbacks: { label: item => ` ${item.dataset.label} ${formatInt(item.parsed.y)}` },
+      filter: item => item.dataset.label === 'overall' || points[item.dataIndex]?.[item.dataset.label] != null,
+      callbacks: { ...timeTitleCallback(), label: item => ` ${item.dataset.label} ${formatInt(item.parsed.y)}` },
     };
+    const overallSeries = byTime
+      ? points.map(p => ({ x: p.rating.time, y: p.rating.ratingAfter }))
+      : points.map(p => p.rating.ratingAfter);
     chart('prog', key, {
       type: 'line',
-      options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, legend, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
+      options: {
+        ...CHART_OPTIONS,
+        plugins: { ...CHART_OPTIONS.plugins, legend, tooltip },
+        scales: progScales('duels, oldest → newest', 'rating', points.map(p => p.rating.time)),
+      },
       data: {
-        labels: points.map(p => shortDate(p.rating.time)),
-        datasets: [...MODES.map(modeLine), { ...line('overall', points.map(p => p.rating.ratingAfter), palette.modes.all), borderWidth: 2.5 }],
+        ...(byTime ? {} : { labels: points.map(p => shortDate(p.rating.time)) }),
+        datasets: [...MODES.map(modeLine), { ...line('overall', overallSeries, palette.modes.all), borderWidth: 2.5 }],
       },
     });
   }
 
   function renderWinRateProgress(key, track) {
+    const byTime = progressScale === 'time';
     const windowSize = 20;
     const points = thin(track.map((rating, i) => ({ rating, i })), 400);
     const rates = rollingMean(track.map(rating => (rating.win ? 100 : 0)), windowSize);
     const tooltip = {
       ...CHART_OPTIONS.plugins.tooltip,
-      callbacks: { label: item => ` ${Math.round(item.parsed.y)}% of the last ${Math.min(points[item.dataIndex].i + 1, windowSize)} duels` },
+      callbacks: {
+        ...timeTitleCallback(),
+        label: item => ` ${Math.round(item.parsed.y)}% of the last ${Math.min(points[item.dataIndex].i + 1, windowSize)} duels`,
+      },
     };
+    const series = byTime ? points.map(p => ({ x: p.rating.time, y: rates[p.i] })) : points.map(p => rates[p.i]);
     chart('prog', key, {
       type: 'line',
       options: {
         ...CHART_OPTIONS,
         plugins: { ...CHART_OPTIONS.plugins, tooltip },
-        scales: axes('duels, oldest → newest', `win rate, last ${windowSize} duels`, {
+        scales: progScales('duels, oldest → newest', `win rate, last ${windowSize} duels`, points.map(p => p.rating.time), {
           min: 0,
           max: 100,
           ticks: { ...CHART_OPTIONS.scales.y.ticks, callback: v => v + '%' },
         }),
       },
       data: {
-        labels: points.map(p => shortDate(p.rating.time)),
-        datasets: [line('win rate', points.map(p => rates[p.i]), palette.mint, palette.mint + '1c')],
+        ...(byTime ? {} : { labels: points.map(p => shortDate(p.rating.time)) }),
+        datasets: [line('win rate', series, palette.mint, palette.mint + '1c')],
       },
     });
   }
 
   function renderSingleRatingProgress(key, source, overall) {
+    const byTime = progressScale === 'time';
     const after = overall ? rating => rating.ratingAfter : ratingAfter;
     const before = overall ? rating => rating.ratingBefore : ratingBefore;
     const points = thin(source.map((rating, i) => ({ rating, y: after(rating), gap: i ? before(rating) - after(source[i - 1]) : 0 })), 400);
@@ -2910,19 +3072,24 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       ...CHART_OPTIONS.plugins.tooltip,
       filter: item => item.datasetIndex === 1,
       callbacks: {
+        ...timeTitleCallback(),
         footer: ([item]) => {
           const p = item && points[item.dataIndex];
           return p?.gap ? `${signed(p.gap)} since the last duel pinsight saw\n(decay, a new season, or a missed duel)` : '';
         },
       },
     };
-    const values = points.map(p => p.y);
+    const values = byTime ? points.map(p => ({ x: p.rating.time, y: p.y })) : points.map(p => p.y);
     const label = overall || mode === 'all' ? 'overall rating' : `${mode} rating`;
     chart('prog', key, {
       type: 'line',
-      options: { ...CHART_OPTIONS, plugins: { ...CHART_OPTIONS.plugins, tooltip }, scales: axes('duels, oldest → newest', 'rating') },
+      options: {
+        ...CHART_OPTIONS,
+        plugins: { ...CHART_OPTIONS.plugins, tooltip },
+        scales: progScales('duels, oldest → newest', 'rating', points.map(p => p.rating.time)),
+      },
       data: {
-        labels: points.map(p => shortDate(p.rating.time)),
+        ...(byTime ? {} : { labels: points.map(p => shortDate(p.rating.time)) }),
         datasets: [
           { ...line(label, values, 'transparent', color + '1c'), borderWidth: 0, pointHoverRadius: 0 },
           { ...line(label, values, color), segment: { borderDash: s => (points[s.p1DataIndex]?.gap ? [3, 4] : undefined) } },
@@ -2932,13 +3099,25 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   }
 
   function renderAvgScoreProgress(key, shownRounds, scores) {
+    const byTime = progressScale === 'time';
     const windowSize = Math.min(50, Math.max(5, shownRounds.length >> 2));
+    const rolled = rollingMean(scores, windowSize);
+    const points = thin(shownRounds.map((round, i) => ({ time: round.time, y: rolled[i] })));
+    const series = byTime ? points.map(p => ({ x: p.time, y: p.y })) : points.map(p => p.y);
+    const tooltip = {
+      ...CHART_OPTIONS.plugins.tooltip,
+      callbacks: { ...timeTitleCallback() },
+    };
     chart('prog', key, {
       type: 'line',
-      options: { ...CHART_OPTIONS, scales: axes('rounds, oldest → newest', `avg score (last ${windowSize} rounds)`, { min: 0, max: 5000 }) },
+      options: {
+        ...CHART_OPTIONS,
+        plugins: { ...CHART_OPTIONS.plugins, tooltip },
+        scales: progScales('rounds, oldest → newest', `avg score (last ${windowSize} rounds)`, points.map(p => p.time), { min: 0, max: 5000 }),
+      },
       data: {
-        labels: thin(shownRounds).map(round => shortDate(round.time)),
-        datasets: [line(`avg score · rolling ${windowSize} rounds`, thin(rollingMean(scores, windowSize)), palette.blue, palette.blue + '22')],
+        ...(byTime ? {} : { labels: points.map(p => shortDate(p.time)) }),
+        datasets: [line(`avg score · rolling ${windowSize} rounds`, series, palette.blue, palette.blue + '22')],
       },
     });
   }
@@ -2949,6 +3128,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     root.querySelector('[data-prog="overall"]').hidden = allView;
     root.querySelector('[data-prog="rating"]').textContent = allView ? 'rating' : 'mode rating';
     setPressedGroup('[data-prog]', progressView, 'prog');
+    setPressedGroup('[data-progscale]', progressScale, 'progscale');
 
     const { since, until, track, rounds: shownRounds, scores } = view;
     const shown = track.filter(hasRating);
@@ -2961,7 +3141,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     el('prog-empty').firstChild.textContent = pointCount === 1 ? "one more and there's a line to draw." : emptyText();
     el('prog-tag').hidden = !filtered() || progressView === 'score';
 
-    const key = view.key + '|' + progressView;
+    const key = `${view.key}|${progressView}|${progressScale}`;
     if (allView && progressView === 'rating') renderAllModesProgress(key, allModes);
     else if (progressView === 'winrate') renderWinRateProgress(key, track);
     else if (progressView === 'score') renderAvgScoreProgress(key, shownRounds, scores);
@@ -3509,6 +3689,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   el('clear').onclick = clearFilters;
 
   segmented('data-prog', progressViewPicked, value => { progressViewPicked = value; renderProgress(); savePrefs(); });
+  segmented('data-progscale', progressScale, value => { progressScale = value; renderProgress(); savePrefs(); });
   segmented('data-datefmt', dateFmt, value => { dateFmt = value; savePrefs(); });
   segmented('data-calcolor', calendarColors, value => { calendarColors = value; renderActivity(); savePrefs(); });
   segmented('data-practice', practiceSource, value => { practiceSource = value; practicePage = 0; renderPractice(); savePrefs(); });
@@ -3842,6 +4023,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         pitchWithRotate: false,
         attributionControl: { compact: true },
       });
+      newMap.on('error', () => {});
       newMap.touchZoomRotate.disableRotation();
       const shared = (window.__pinsightMap = { container, map: newMap, pick: null, hover: null });
       const setHover = (id, on) => newMap.setFeatureState({ source: 'pts', id }, { hover: on });
@@ -3972,10 +4154,11 @@ const HTML = `
         <article class="pt-card pt-kpis" id="pt-stats"></article>
         <article class="pt-card">
           <header class="pt-ch"><div class="pt-row pt-titled"><h3>progress</h3><details class="pt-info"><summary aria-label="about this chart" title="about this chart">${icon('info')}</summary><div class="pt-tip">
-              <p>each point is one duel, spaced evenly rather than by date.</p>
+              <p><b>by duel</b> spaces each duel evenly; <b>by time</b> spaces points by actual date and time so you can see where good and bad days fall.</p>
               <p><b>dotted lines</b> mean your rating changed between two duels, usually from decay, a new season, or a duel pinsight missed. it doesn't count as a win or loss.</p></div></details>
               <span class="pt-tag" id="pt-prog-tag" hidden title="a rating line over some of your duels means nothing, so this follows the mode and period only">all results</span></div>
-            <div class="pt-seg pt-sm"><button type="button" data-prog="rating">mode rating</button><button type="button" data-prog="overall">overall</button><button type="button" data-prog="score">avg score</button><button type="button" data-prog="winrate">win rate</button></div></header>
+            <div class="pt-row"><div class="pt-seg pt-sm" role="group" aria-label="x-axis scale" title="space points evenly by duel/round, or by actual date and time"><button type="button" data-progscale="order">by duel</button><button type="button" data-progscale="time">by time</button></div>
+              <div class="pt-seg pt-sm"><button type="button" data-prog="rating">mode rating</button><button type="button" data-prog="overall">overall</button><button type="button" data-prog="score">avg score</button><button type="button" data-prog="winrate">win rate</button></div></div></header>
           <div class="pt-chart"><canvas id="pt-prog"></canvas><p class="pt-overlay" id="pt-prog-empty" hidden><span></span></p></div>
         </article>
         <article class="pt-card">
