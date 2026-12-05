@@ -5208,7 +5208,7 @@ const CSS = `
 #pt .pt-wbar{display:flex;flex-direction:column;align-items:center;gap:8px;min-width:0}
 #pt .pt-wbar .pt-meta{min-height:18px}
 #pt .pt-wtrack{display:flex;align-items:flex-end;width:100%;height:140px;border-bottom:1px solid var(--line)}
-#pt .pt-wtrack i{display:block;width:100%;border-radius:6px 6px 0 0;background:linear-gradient(180deg,var(--p-mint),color-mix(in srgb,var(--p-mint) 45%,transparent))}
+#pt .pt-wtrack i{display:block;width:100%;border-radius:6px 6px 0 0;background:var(--p-mint)}
 #pt .pt-wzero .pt-wtrack i{display:none}
 #pt .pt-wcard{overflow:hidden}
 #pt .pt-wgrid{display:grid;grid-template-columns:repeat(4,1fr);margin:0 -20px -20px;border-top:1px solid var(--line)}
