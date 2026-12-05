@@ -3935,11 +3935,6 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   });
 
   // wrapped
-  // TODO: use playSeconds
-  const wrappedSeconds = duel => {
-    if (duel.seconds > 0) return duel.seconds;
-    return (roundsOf[duel.gameId] || []).reduce((sum, round) => sum + (round.seconds > 0 ? round.seconds : 0), 0);
-  };
   const wrappedCache = {};
 
   function wrappedYears() {
@@ -3965,7 +3960,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     for (const duel of yearDuels) {
       const day = (byDay[dayOf(duel.time)] ??= { duels: 0, seconds: 0 });
       day.duels++;
-      day.seconds += wrappedSeconds(duel);
+      day.seconds += playSeconds(duel);
     }
     const dayList = Object.keys(byDay).map(Number).sort((a, b) => a - b);
     let streak = { days: 0, from: dayList[0], to: dayList[0] };
@@ -3985,7 +3980,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         duels: list.length,
         wins: list.filter(duel => duel.win).length,
         avgScore: scores.length ? Math.round(avg(scores)) : null,
-        seconds: list.reduce((sum, duel) => sum + wrappedSeconds(duel), 0),
+        seconds: list.reduce((sum, duel) => sum + playSeconds(duel), 0),
       };
     });
     const busiestMonth = monthly.reduce((best, m) => (m.duels > best.duels ? m : best), monthly[0]);
@@ -4010,7 +4005,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         mode: m,
         duels: list.length,
         wins: list.filter(duel => duel.win).length,
-        seconds: list.reduce((sum, duel) => sum + wrappedSeconds(duel), 0),
+        seconds: list.reduce((sum, duel) => sum + playSeconds(duel), 0),
         ...ratingSpan(yearRatings.filter(r => r.mode === m), 'modeRatingBefore', 'modeRatingAfter'),
       };
     }).sort((a, b) => b.duels - a.duels);
@@ -4042,7 +4037,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       wins,
       losses: yearDuels.length - wins,
       rounds: yearRounds.length,
-      seconds: yearDuels.reduce((sum, duel) => sum + wrappedSeconds(duel), 0),
+      seconds: yearDuels.reduce((sum, duel) => sum + playSeconds(duel), 0),
       daysPlayed: dayList.length,
       streak,
       busiestDay: { day: busiestEntry, duels: byDay[busiestEntry].duels, seconds: byDay[busiestEntry].seconds },
