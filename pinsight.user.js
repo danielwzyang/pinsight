@@ -2230,6 +2230,12 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     catch { return escapeHtml(code); }
   })());
   const count = (n, word) => `${n.toLocaleString()} ${word}${n === 1 ? '' : 's'}`;
+  const playSeconds = duel => (duel.seconds > 0 ? duel.seconds
+    : (roundsOf[duel.gameId] || []).reduce((sum, round) => sum + (round.seconds > 0 ? round.seconds : 0), 0));
+  const formatDuration = s => {
+    const m = Math.round(s / 60);
+    return m < 60 ? `${m} m` : m < 6000 ? `${Math.floor(m / 60)} h ${m % 60} m` : `${Math.round(m / 60)} h`;
+  };
   const kmBetween = (lat1, lng1, lat2, lng2) => {
     const rad = Math.PI / 180;
     const a = Math.sin((lat2 - lat1) * rad / 2) ** 2
@@ -2676,6 +2682,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     renderScopeBar();
     renderRatingCard();
     renderKpis();
+    renderPlaytime();
     renderProgress();
     renderActivity();
     renderMonths();
@@ -2821,6 +2828,36 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     ].join('');
   }
 
+  // playtime
+  const SESSION_GAP = 1800;
+  function renderPlaytime() {
+    const list = [...view.duels].sort((a, b) => a.time - b.time);
+    if (!list.length) { el('time').innerHTML = `<header class="pt-ch"><h3>time played</h3></header>${scopeEmpty()}`; return; }
+    const lens = list.map(playSeconds);
+    const total = lens.reduce((a, b) => a + b, 0);
+    const timed = lens.filter(x => x > 0);
+    const guesses = view.rounds.filter(round => round.seconds > 0).map(round => Math.max(0, round.seconds - 4));
+    const sessions = [];
+    let prevEnd = -Infinity;
+    list.forEach((duel, i) => {
+      const end = duel.time + lens[i];
+      if (duel.time - prevEnd > SESSION_GAP) sessions.push({ start: duel.time, end, duels: 0 });
+      const session = sessions.at(-1);
+      session.end = Math.max(session.end, end);
+      session.duels++;
+      prevEnd = Math.max(prevEnd, end);
+    });
+    const longest = sessions.reduce((a, b) => (b.end - b.start > a.end - a.start ? b : a));
+    el('time').innerHTML = `<header class="pt-ch"><h3>time played</h3><span class="pt-meta">ranked duels pinsight has saved</span></header>
+      <div class="pt-timegrid">${[
+        kpi('total', formatDuration(total), count(list.length, 'duel')),
+        kpi('avg duel', timed.length ? formatDuration(mean(timed)) : '–', timed.length ? 'start to finish' : ''),
+        kpi('avg guess', guesses.length ? `${formatInt(mean(guesses))} s` : '–', guesses.length ? 'per round' : ''),
+        kpi('sessions', formatInt(sessions.length), 'breaks over 30 m'),
+        kpi('longest session', formatDuration(longest.end - longest.start), count(longest.duels, 'duel')),
+      ].join('')}</div>`;
+  }
+
   // calendar & months
   const daysCache = {};
   const daysOf = m => (daysCache[m] ??= (() => {
@@ -2863,8 +2900,9 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       const shade = calendarColors === 'games' ? `pt-l${level(scores.length)}` : '';
       const fill = !shade && dayDuels.length ? ` style="background:rgb(${rampAt(wins / dayDuels.length)})"` : '';
       const summary = scores.length
-        ? `${dayDuels.length ? `${wins}–${dayDuels.length - wins} · ` : ''}${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}`
+        ? `${dayDuels.length ? `${wins}–${dayDuels.length - wins} · ` : ''}${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}${dayTime ? ` · ${formatDuration(dayTime)} played` : ''}`
         : 'no games';
+      const dayTime = dayDuels.reduce((sum, duel) => sum + playSeconds(duel), 0);
       const pickable = scores.length || day === today;
       cells += `<i class="${shade}${edges}${day === today ? ' pt-today' : ''}"${fill}${pickable ? ` data-day="${day}" role="button" tabindex="-1" aria-label="${WEEKDAY_DATE(date)}: ${summary}"` : ''} title="${WEEKDAY_DATE(date)} · ${summary}"></i>`;
       if (date.getUTCDay() === 0 && date.getUTCMonth() !== lastMonth) {
@@ -2882,13 +2920,14 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       best = Math.max(best, run);
     });
 
+    const yearTime = duels.filter(duel => duel.time >= (today - 364) * DAY).reduce((sum, duel) => sum + playSeconds(duel), 0);
     el('cal').innerHTML = cells;
     el('cal-m').innerHTML = months.map(([column, label]) => `<span style="grid-column:${column + 1}">${label}</span>`).join('');
     el('streak').textContent = played.length && played.at(-1) >= today - 1 ? run : 0;
     el('cal-key').hidden = calendarColors !== 'results';
     el('cal-tag').textContent = `${mode === 'all' ? 'all modes' : mode} · every day · utc`;
     el('cal-sum').innerHTML = played.length
-      ? `best <b>${best}</b> · <b>${played.filter(day => day >= today - 364).length}</b> days played this year`
+      ? `best <b>${best}</b> · <b>${played.filter(day => day >= today - 364).length}</b> days played this year${yearTime ? ` · <b>${formatDuration(yearTime)}</b> played this year` : ''}`
       : 'play a ranked duel to start a streak.';
   }
 
@@ -2920,6 +2959,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       return months.get(key);
     };
     for (const rating of ratings) if (inMode(rating)) bucket(rating.time).duels.push(rating);
+    const timeOf = list => formatDuration(list.reduce((sum, rating) => sum + (duelOf[rating.gameId] ? playSeconds(duelOf[rating.gameId]) : 0), 0));
     for (const round of rounds) if (inMode(round)) bucket(round.time).scores.push(round.score);
 
     el('months-tag').textContent = `${mode === 'all' ? 'all modes' : mode} · every month · utc`;
@@ -2931,11 +2971,12 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       return `<tr data-month="${back}" tabindex="0" role="button" class="${period.unit === 'month' && period.back === back ? 'pt-on' : ''}" title="look at ${monthName(back)}">
         <td>${monthName(back)}${back ? '' : ' <small class="pt-dim">now</small>'}</td>
         <td class="pt-num">${formatInt(list.length)}</td>
+        <td class="pt-num">${list.length ? timeOf(list) : '<span class="pt-dim">–</span>'}</td>
         <td class="pt-num">${list.length ? `${won}–${list.length - won} <span class="pt-dim">${Math.round(100 * won / list.length)}%</span>` : '–'}</td>
         <td class="pt-num">${rated.length ? `${formatInt(ratingBefore(rated[0]))} → ${formatInt(end)} <span class="${tone(change)}">${signed(change)}</span>` : '<span class="pt-dim">–</span>'}</td>
         <td class="pt-num">${rated.length ? formatInt(maxOf(rated.map(ratingAfter))) : '<span class="pt-dim">–</span>'}</td>
         <td class="pt-num">${scores.length ? formatInt(mean(scores)) : '<span class="pt-dim">–</span>'}</td></tr>`;
-    }).join('') || `<tr><td colspan="6" class="pt-dim">${emptyText()}</td></tr>`;
+    }).join('') || `<tr><td colspan="7" class="pt-dim">${emptyText()}</td></tr>`;
   }
 
   // map rendering
@@ -4536,6 +4577,7 @@ const HTML = `
           <div class="pt-duo" id="pt-elo-foot"></div>
         </article>
         <article class="pt-card pt-kpis" id="pt-stats"></article>
+        <article class="pt-card" id="pt-time"></article>
         <article class="pt-card">
           <header class="pt-ch"><div class="pt-row pt-titled"><h3>progress</h3><details class="pt-info"><summary aria-label="about this chart" title="about this chart">${icon('info')}</summary><div class="pt-tip">
               <p><b>by duel</b> spaces each duel evenly; <b>by time</b> spaces points by actual date and time so you can see where good and bad days fall.</p>
@@ -4580,7 +4622,7 @@ const HTML = `
         </article>
         <article class="pt-card">
           <header class="pt-ch"><h3>months</h3><span class="pt-tag" id="pt-months-tag" title="picks the period: lists every month whatever the period"></span></header>
-          <div class="pt-tablewrap pt-months"><table><thead><tr><th>month</th><th class="pt-num">duels</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the month">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-months" data-list></tbody></table></div>
+          <div class="pt-tablewrap pt-months"><table><thead><tr><th>month</th><th class="pt-num">duels</th><th class="pt-num" title="time spent in duels that month">time</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the month">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-months" data-list></tbody></table></div>
         </article>
       </div>
 
@@ -4836,6 +4878,8 @@ const CSS = `
 #pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
 #pt .pt-kpi:not(:nth-child(4n+1)){border-left:1px solid var(--line)}
 #pt .pt-kpi:nth-child(n+5){border-top:1px solid var(--line)}
+#pt .pt-timegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));padding:4px 0}
+#pt .pt-timegrid .pt-kpi:not(:first-child){border-left:1px solid var(--line)}
 #pt .pt-kpi .pt-meta{min-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #pt .pt-seg.pt-sm{height:30px;padding:2px}#pt .pt-seg.pt-sm button{height:24px;padding:0 10px;font-size:12px}
 
