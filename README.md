@@ -2,7 +2,7 @@ pinsight logs every ranked solo duel you play and turns it into a stats dashboar
 press **`** on any geoguessr page to open it (you can change the key in options).
 
 ### what you get
-one screen: the stats on the left in tabs (overview, countries, calendar, practice), scrolling on their own, and the map and a detail panel on the right. two rules run all of it:
+one screen: the stats on the left in tabs (overview, countries, calendar, practice, wrapped), scrolling on their own, and the map and a detail panel on the right. two rules run all of it:
 - **the bar at the top decides what gets counted, everywhere:** the mode (each pill shows that mode's rating), the period, and a filter menu for wins / losses and higher / lower rated opponents. the few cards that can't follow all of it (a rating line over only your wins means nothing) carry a tag saying so
 - **picking something shows it everywhere, and never changes a number:** a duel, a country or a round lights up on the map, in every list, and in the detail panel
 
@@ -17,6 +17,8 @@ what's in it:
 - best and worst countries by right country, region, avg score, 4,500+, rounds won or points vs your opponent, and every country sorted by points lost, split into rounds where you missed the country and rounds where you had it but guessed far off
 - avg score by guess time, win rate by how your opponent's rating compares to yours, and how rounds go when you guess first vs when they do
 - a year-long activity calendar for the mode, shaded by games played or by win rate, and your day streak across every mode (utc, like geoguessr's)
+- time played: total playtime, avg duel length, avg guess time, sessions (duels within 30 min of each other), your longest session, a time column in the months table, and playtime on the calendar. it counts the ranked duels pinsight has saved, since geoguessr doesn't send total time
+- wrapped: a year in review tab (step through years with **‹ ›**): duels, time played, record, days played, longest streak, busiest day and month, favorite hour, mode ratings, best round, biggest win, best upset, and your top countries and opponents. **save image** downloads a 1080×1350 png of the year. it covers every mode, in utc, and only the duels pinsight has saved
 - bookmark rounds, and export your worst, under-a-score, or bookmarked rounds as a practice map
 - **create on geoguessr:** the practice tab can make the map in your geoguessr account for you (create, upload the rounds, publish) and links to it, named like `NMPZ Worst 50 (11/01/26 - 11/30/26)` using the date format from options (`auto`, `m/d/y`, `d/m/y`, or `y/m/d`)
 - **your practice maps & badge:** practice maps are recognized strictly by their **map id**, so renaming them on geoguessr is fine. enabled maps show a **pinsight enabled** badge on their map page, auto-update their saved name when you visit the map page, and can be opened, renamed, removed, or added by pasting any geoguessr map url or id (including maps not made by pinsight, so you'll see the card on any repeat duel location). your saved maps sync to the cloud if you're signed in and are included in json backups
