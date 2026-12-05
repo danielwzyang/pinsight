@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.33.0
+// @version      1.33.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -2900,10 +2900,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       const wins = dayDuels.filter(duel => duel.win).length;
       const shade = calendarColors === 'games' ? `pt-l${level(scores.length)}` : '';
       const fill = !shade && dayDuels.length ? ` style="background:rgb(${rampAt(wins / dayDuels.length)})"` : '';
+      const dayTime = dayDuels.reduce((sum, duel) => sum + playSeconds(duel), 0);
       const summary = scores.length
         ? `${dayDuels.length ? `${wins}–${dayDuels.length - wins} · ` : ''}${count(scores.length, 'round')} · avg ${formatInt(mean(scores))}${dayTime ? ` · ${formatDuration(dayTime)} played` : ''}`
         : 'no games';
-      const dayTime = dayDuels.reduce((sum, duel) => sum + playSeconds(duel), 0);
       const pickable = scores.length || day === today;
       cells += `<i class="${shade}${edges}${day === today ? ' pt-today' : ''}"${fill}${pickable ? ` data-day="${day}" role="button" tabindex="-1" aria-label="${WEEKDAY_DATE(date)}: ${summary}"` : ''} title="${WEEKDAY_DATE(date)} · ${summary}"></i>`;
       if (date.getUTCDay() === 0 && date.getUTCMonth() !== lastMonth) {
