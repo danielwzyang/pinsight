@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.33.1
+// @version      1.33.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4081,27 +4081,27 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     el('wrapped-newer').disabled = i <= 0;
     const w = wrappedYear == null ? null : wrappedStats(wrappedYear);
     el('wrapped-save').disabled = !w;
-    if (!w) { el('wrapped').innerHTML = emptyBox('no saved duels that year yet.'); return; }
-    const tile = (label, value, sub = '') => `<div class="pt-wtile"><div class="pt-label">${label}</div><div class="pt-md tabular">${value}</div><div class="pt-meta">${sub}</div></div>`;
+    if (!w) { el('wrapped-hero').innerHTML = emptyBox('no saved duels that year yet.'); el('wrapped').innerHTML = ''; return; }
+    const tile = (label, value, sub = '') => `<div class="pt-kpi pt-wtile"><div class="pt-label">${label}</div><div class="pt-md tabular">${value}</div><div class="pt-meta">${sub}</div></div>`;
     const dayText = day => WEEKDAY_DATE(day * 864e5).toLowerCase();
     const span = (a, b) => `${dayText(a)} – ${dayText(b)}`;
     const range = r => (r.start == null ? '' : `${formatInt(r.start)} → ${formatInt(r.end)} · peak ${formatInt(r.peak)}`);
     const countryTile = (label, c, sub) => (c
       ? tile(label, `<span class="pt-row">${flag(c.code)}<span class="pt-clip">${countryName(c.code)}</span></span>`, sub(c))
       : tile(label, '–', 'not enough rounds'));
-    const gameTile = (label, value, sub, gameId) => `<div class="pt-wtile"><div class="pt-label">${label}</div><div class="pt-md tabular">${value}</div><div class="pt-meta">${sub}</div>${gameLink(gameId)}</div>`;
+    const gameTile = (label, value, sub, gameId) => `<div class="pt-kpi pt-wtile"><div class="pt-label">${label}</div><div class="pt-md tabular">${value}</div><div class="pt-meta">${sub}</div>${gameLink(gameId)}</div>`;
     const top = w.modes[0];
     const peak = Math.max(1, ...w.monthly.map(m => m.duels));
     const bars = w.monthly.map(m => {
       const title = `${MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase()}: ${count(m.duels, 'duel')}${m.duels ? `, ${m.wins} won, avg ${formatInt(m.avgScore)}, ${formatDuration(m.seconds)}` : ''}`;
-      return `<div class="pt-wbar" title="${title}" aria-label="${title}"><i style="height:${Math.round(100 * m.duels / peak)}%"></i><span class="pt-meta">${MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase().slice(0, 1)}</span></div>`;
+      return `<div class="pt-wbar" title="${title}" aria-label="${title}"><span class="pt-meta tabular">${m.duels ? formatInt(m.duels) : ''}</span><div class="pt-wtrack"><i style="height:${Math.round(100 * m.duels / peak)}%"></i></div><span class="pt-meta">${MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase()}</span></div>`;
     }).join('');
     const tiles = [
       tile('longest streak', count(w.streak.days, 'day'), w.streak.days ? span(w.streak.from, w.streak.to) : ''),
       tile('busiest day', count(w.busiestDay.duels, 'duel'), `${dayText(w.busiestDay.day)} · ${formatDuration(w.busiestDay.seconds)}`),
       tile('favorite hour', HOUR(w.favoriteHour.hour), `${count(w.favoriteHour.duels, 'duel')} · your time`),
       tile('most played mode', top ? MODE_LABEL[top.mode] || top.mode : '–', top ? `${count(top.duels, 'duel')} · ${formatDuration(top.seconds)}${top.start != null ? ` · ${range(top)}` : ''}` : ''),
-      tile('rounds', `${formatInt(w.avgScore)} avg`, `${count(w.fives, '5k')} · ${w.rightCountryPct == null ? 'no country data' : `${Math.round(w.rightCountryPct)}% right country`}`),
+      tile('avg score', formatInt(w.avgScore), `${count(w.fives, '5k')} · ${w.rightCountryPct == null ? 'no country data' : `${Math.round(w.rightCountryPct)}% right country`}`),
       countryTile('most seen country', w.countries.mostSeen, c => count(c.rounds, 'round')),
       countryTile('best country', w.countries.best, c => `avg ${formatInt(c.avg)} · ${count(c.rounds, 'round')}`),
       countryTile('worst country', w.countries.worst, c => `avg ${formatInt(c.avg)} · ${count(c.rounds, 'round')}`),
@@ -4110,15 +4110,16 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       w.bestUpset ? gameTile('best upset', `+${formatInt(w.bestUpset.gap)}`, `beat ${formatInt(w.bestUpset.theirRating)} as ${formatInt(w.bestUpset.myRating)}`, w.bestUpset.gameId) : tile('best upset', '–', 'no wins over higher rated'),
       tile('top opponents', w.opponents.countries.length ? w.opponents.countries.map(c => `<span class="pt-row">${flag(c.code)}<span>${formatInt(c.duels)}</span></span>`).join('') : '–', `beat a higher rated player ${count(w.opponents.beatenHigher, 'time')}`),
     ];
-    el('wrapped').innerHTML = `<div class="pt-whero">${[
+    el('wrapped-hero').innerHTML = [
       kpi('duels', formatInt(w.duels), count(w.rounds, 'round')),
       kpi('time played', formatDuration(w.seconds), 'ranked duels'),
       kpi('record', `${w.wins}–${w.losses}`, `${Math.round(100 * w.wins / w.duels)}% won`),
-      kpi('days played', formatInt(w.daysPlayed), w.overall && w.overall.start != null ? range(w.overall) : ''),
-    ].join('')}</div>
-      <p class="pt-meta pt-wnote">covers the duels pinsight has saved.</p>
-      <div class="pt-wbars" role="img" aria-label="duels per month">${bars}</div>
-      <div class="pt-wgrid">${tiles.join('')}</div>`;
+      kpi('days played', formatInt(w.daysPlayed), `${Math.round(100 * w.daysPlayed / ((w.until - w.since) / DAY))}% of the year`),
+    ].join('');
+    el('wrapped').innerHTML = `<article class="pt-card"><header class="pt-ch"><h3>duels per month</h3><span class="pt-meta">hover a bar for details</span></header>
+      <div class="pt-wbars" role="img" aria-label="duels per month">${bars}</div></article>
+      <article class="pt-card"><header class="pt-ch"><h3>highlights</h3></header>
+      <div class="pt-wgrid">${tiles.join('')}</div></article>`;
   }
   const stepWrapped = delta => {
     const years = wrappedYears();
@@ -4135,7 +4136,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const canvas = document.createElement('canvas');
     canvas.width = W; canvas.height = H;
     const g = canvas.getContext('2d');
-    const css = getComputedStyle(root.querySelector('#pt'));
+    const css = getComputedStyle(root);
     const tok = (name, fallback) => css.getPropertyValue(name).trim() || fallback;
     const c = {
       bg: tok('--bg-solid', '#101014'), surface: tok('--surface', '#141418'), line: tok('--line-strong', '#3a3a41'),
@@ -4213,7 +4214,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1e4);
   }
-  el('wrapped-save').onclick = () => saveWrappedImage().catch(() => {});
+  el('wrapped-save').onclick = () => saveWrappedImage().catch(error => { console.error('pinsight: wrapped image failed', error); });
   el('wrapped-older').onclick = () => stepWrapped(-1);
   el('wrapped-newer').onclick = () => stepWrapped(1);
 
@@ -4779,8 +4780,10 @@ const HTML = `
         <article class="pt-card">
           <header class="pt-ch"><h3>your year</h3><div class="pt-row"><span class="pt-tag" title="ignores the mode and period above, and counts days in utc">every mode · utc year</span><button type="button" class="pt-btn" id="pt-wrapped-save" title="download a png summary of this year">save image</button>
             <div class="pt-seg pt-stepper"><button type="button" id="pt-wrapped-older" aria-label="earlier year" title="earlier year">${icon('chevron-left')}</button><span class="pt-mname tabular" id="pt-wrapped-year" aria-live="polite"></span><button type="button" id="pt-wrapped-newer" aria-label="later year" title="later year">${icon('chevron-right')}</button></div></div></header>
-          <div id="pt-wrapped"></div>
+          <div class="pt-whero" id="pt-wrapped-hero"></div>
+          <p class="pt-meta">covers the duels pinsight has saved.</p>
         </article>
+        <div class="pt-panel" id="pt-wrapped"></div>
       </div>
 
       <div class="pt-panel" role="tabpanel" id="pt-panel-practice" aria-labelledby="pt-tab-practice" hidden>
@@ -5035,7 +5038,9 @@ const CSS = `
 #pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
 #pt .pt-kpi:not(:nth-child(4n+1)){border-left:1px solid var(--line)}
 #pt .pt-kpi:nth-child(n+5){border-top:1px solid var(--line)}
-#pt .pt-timegrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));padding:4px 0}
+#pt .pt-timegrid{display:grid;grid-template-columns:repeat(5,1fr);padding:4px 0}
+#pt .pt-timegrid .pt-kpi{padding:14px 16px}#pt .pt-timegrid .pt-lg{font-size:22px}
+@container (max-width:700px){#pt .pt-timegrid{grid-template-columns:repeat(2,1fr)}#pt .pt-timegrid .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-timegrid .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-timegrid .pt-kpi:nth-child(-n+2){border-top:0}}
 #pt .pt-timegrid .pt-kpi:not(:first-child){border-left:1px solid var(--line)}
 #pt .pt-kpi .pt-meta{min-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #pt .pt-seg.pt-sm{height:30px;padding:2px}#pt .pt-seg.pt-sm button{height:24px;padding:0 10px;font-size:12px}
@@ -5197,16 +5202,22 @@ const CSS = `
 #pt .pt-form{display:flex;flex-direction:column;gap:8px}
 
 /* responsive */
-#pt .pt-whero{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
+#pt .pt-whero{display:grid;grid-template-columns:repeat(4,1fr)}
 #pt .pt-whero .pt-kpi:not(:first-child){border-left:1px solid var(--line)}
-#pt .pt-wnote{margin:0 0 12px}
-#pt .pt-wbars{display:grid;grid-template-columns:repeat(12,1fr);gap:6px;height:96px;margin-bottom:16px}
-#pt .pt-wbar{display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;min-width:0}
-#pt .pt-wbar i{display:block;width:100%;min-height:2px;border-radius:3px 3px 0 0;background:var(--p-mint)}
-#pt .pt-wgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}
-#pt .pt-wtile{display:flex;flex-direction:column;gap:2px;min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-in)}
-#pt .pt-wtile .pt-row{gap:6px}#pt .pt-wtile .pt-meta{white-space:normal}#pt .pt-wtile .pt-plink{margin-top:4px;align-self:flex-start}
-@container (max-width:560px){#pt .pt-whero .pt-kpi:nth-child(n){border-left:0}}
+#pt .pt-whero .pt-lg,#pt .pt-timegrid .pt-lg{white-space:nowrap}
+#pt .pt-wbars{display:grid;grid-template-columns:repeat(12,1fr);gap:8px}
+#pt .pt-wbar{display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0}
+#pt .pt-wbar .pt-meta{min-height:18px}
+#pt .pt-wtrack{display:flex;align-items:flex-end;width:100%;height:120px;border-radius:var(--r-in);background:var(--wash)}
+#pt .pt-wtrack i{display:block;width:100%;min-height:3px;border-radius:var(--r-in);background:var(--p-mint)}
+#pt .pt-wgrid{display:grid;grid-template-columns:repeat(3,1fr);margin:0 -20px -4px}
+#pt .pt-wgrid .pt-kpi{min-height:92px}
+#pt .pt-wgrid .pt-kpi:not(:nth-child(3n+1)){border-left:1px solid var(--line)}
+#pt .pt-wgrid .pt-kpi:nth-child(n+4){border-top:1px solid var(--line)}
+#pt .pt-wgrid .pt-meta{white-space:normal;overflow:visible}
+#pt .pt-wgrid .pt-row{gap:8px;flex-wrap:wrap}
+#pt .pt-wgrid .pt-plink{align-self:flex-start;margin-top:4px}
+@container (max-width:560px){#pt .pt-whero{grid-template-columns:1fr 1fr}#pt .pt-whero .pt-kpi:nth-child(n){border-left:0}#pt .pt-wgrid{grid-template-columns:1fr 1fr}#pt .pt-wgrid .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}}
 @container (max-width:560px){#pt .pt-kpis{grid-template-columns:1fr 1fr}#pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
   #pt .pt-bw{grid-template-columns:1fr;gap:16px}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}}
 @container (max-width:640px){#pt .pt-ctable td,#pt .pt-ctable th{font-size:12px}#pt .pt-ctable .pt-bar{display:none}#pt .pt-ctable .pt-lost{width:24px;margin-right:4px}#pt .pt-ctable .pt-cell{gap:6px}#pt .pt-ctable .pt-cell .pt-flag{width:18px;height:13px}#pt .pt-ctable .pt-cell .pt-clip{max-width:76px}#pt #pt-cc td,#pt .pt-ctable th{padding-left:4px;padding-right:4px}}
