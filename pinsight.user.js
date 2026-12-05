@@ -2292,7 +2292,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   const prefs = data.prefs && typeof data.prefs === 'object' ? data.prefs : {};
   const oneOf = (value, options, fallback) => (options.includes(value) ? value : fallback);
   const UNITS = ['day', 'week', 'month', '90', 'all'];
-  const TABS = ['overview', 'countries', 'calendar', 'practice'];
+  const TABS = ['overview', 'countries', 'calendar', 'practice', 'wrapped'];
   const OLD_RANGE = { today: 'day', week: 'week', month: 'month', season: 'month', 90: '90', all: 'all' };
 
   let sortBy = oneOf(prefs.sortBy, ['name', 'n', 's', 'good', 'hit', 'region', 'lost', 'won'], 'lost');
@@ -2307,6 +2307,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   let practiceCount = Number.isInteger(prefs.n) && prefs.n > 0 ? prefs.n : 50;
   let dateFmt = oneOf(prefs.dateFormat, ['auto', 'mdy', 'dmy', 'ymd'], 'auto');
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games');
+  let wrappedYear = Number.isInteger(prefs.wrappedYear) ? prefs.wrappedYear : null;
 
   const kept = window.__pinsightState || {};
   let period = { unit: oneOf(kept.period?.unit ?? prefs.period ?? OLD_RANGE[prefs.range], UNITS, 'month'), back: 0 };
@@ -2321,7 +2322,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     prefs: {
       period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric,
       progressView: progressViewPicked, progressScale, practiceSource, calendarColors, dateFormat: dateFmt,
-      n: practiceCount, below: practiceBelow,
+      n: practiceCount, below: practiceBelow, wrappedYear,
     },
   });
 
@@ -4064,6 +4065,71 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     });
   }
 
+  // wrapped tab
+  let wrappedKey = '';
+  const MODE_LABEL = { moving: 'moving', nm: 'no move', nmpz: 'nmpz' };
+  const HOUR = hour => `${hour % 12 || 12} ${hour < 12 ? 'am' : 'pm'}`;
+  function renderWrapped(force = false) {
+    const years = wrappedYears();
+    if (!years.includes(wrappedYear)) wrappedYear = years[0] ?? null;
+    const key = `${wrappedYear}|${years.length}`;
+    if (!force && key === wrappedKey) return;
+    wrappedKey = key;
+    const i = years.indexOf(wrappedYear);
+    el('wrapped-year').textContent = wrappedYear ?? '–';
+    el('wrapped-older').disabled = i < 0 || i >= years.length - 1;
+    el('wrapped-newer').disabled = i <= 0;
+    const w = wrappedYear == null ? null : wrappedStats(wrappedYear);
+    if (!w) { el('wrapped').innerHTML = emptyBox('no saved duels that year yet.'); return; }
+    const tile = (label, value, sub = '') => `<div class="pt-wtile"><div class="pt-label">${label}</div><div class="pt-md tabular">${value}</div><div class="pt-meta">${sub}</div></div>`;
+    const dayText = day => WEEKDAY_DATE(day * 864e5).toLowerCase();
+    const span = (a, b) => `${dayText(a)} – ${dayText(b)}`;
+    const range = r => (r.start == null ? '' : `${formatInt(r.start)} → ${formatInt(r.end)} · peak ${formatInt(r.peak)}`);
+    const countryTile = (label, c, sub) => (c
+      ? tile(label, `<span class="pt-row">${flag(c.code)}<span class="pt-clip">${countryName(c.code)}</span></span>`, sub(c))
+      : tile(label, '–', 'not enough rounds'));
+    const gameTile = (label, value, sub, gameId) => `<div class="pt-wtile"><div class="pt-label">${label}</div><div class="pt-md tabular">${value}</div><div class="pt-meta">${sub}</div>${gameLink(gameId)}</div>`;
+    const top = w.modes[0];
+    const peak = Math.max(1, ...w.monthly.map(m => m.duels));
+    const bars = w.monthly.map(m => {
+      const title = `${MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase()}: ${count(m.duels, 'duel')}${m.duels ? `, ${m.wins} won, avg ${formatInt(m.avgScore)}, ${formatDuration(m.seconds)}` : ''}`;
+      return `<div class="pt-wbar" title="${title}" aria-label="${title}"><i style="height:${Math.round(100 * m.duels / peak)}%"></i><span class="pt-meta">${MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase().slice(0, 1)}</span></div>`;
+    }).join('');
+    const tiles = [
+      tile('longest streak', count(w.streak.days, 'day'), w.streak.days ? span(w.streak.from, w.streak.to) : ''),
+      tile('busiest day', count(w.busiestDay.duels, 'duel'), `${dayText(w.busiestDay.day)} · ${formatDuration(w.busiestDay.seconds)}`),
+      tile('favorite hour', HOUR(w.favoriteHour.hour), `${count(w.favoriteHour.duels, 'duel')} · your time`),
+      tile('most played mode', top ? MODE_LABEL[top.mode] || top.mode : '–', top ? `${count(top.duels, 'duel')} · ${formatDuration(top.seconds)}${top.start != null ? ` · ${range(top)}` : ''}` : ''),
+      tile('rounds', `${formatInt(w.avgScore)} avg`, `${count(w.fives, '5k')} · ${w.rightCountryPct == null ? 'no country data' : `${Math.round(w.rightCountryPct)}% right country`}`),
+      countryTile('most seen country', w.countries.mostSeen, c => count(c.rounds, 'round')),
+      countryTile('best country', w.countries.best, c => `avg ${formatInt(c.avg)} · ${count(c.rounds, 'round')}`),
+      countryTile('worst country', w.countries.worst, c => `avg ${formatInt(c.avg)} · ${count(c.rounds, 'round')}`),
+      w.bestRound ? gameTile('best round', `${formatInt(w.bestRound.km)} km`, `${formatInt(w.bestRound.score)} pts${w.bestRound.country ? ` · ${countryName(w.bestRound.country)}` : ''}`, w.bestRound.gameId) : tile('best round', '–'),
+      w.biggestWin ? gameTile('biggest win', `${formatInt(w.biggestWin.margin)} hp`, `vs ${w.biggestWin.theirRating != null ? formatInt(w.biggestWin.theirRating) : 'unrated'}`, w.biggestWin.gameId) : tile('biggest win', '–'),
+      w.bestUpset ? gameTile('best upset', `+${formatInt(w.bestUpset.gap)}`, `beat ${formatInt(w.bestUpset.theirRating)} as ${formatInt(w.bestUpset.myRating)}`, w.bestUpset.gameId) : tile('best upset', '–', 'no wins over higher rated'),
+      tile('top opponents', w.opponents.countries.length ? w.opponents.countries.map(c => `<span class="pt-row">${flag(c.code)}<span>${formatInt(c.duels)}</span></span>`).join('') : '–', `beat a higher rated player ${count(w.opponents.beatenHigher, 'time')}`),
+    ];
+    el('wrapped').innerHTML = `<div class="pt-whero">${[
+      kpi('duels', formatInt(w.duels), count(w.rounds, 'round')),
+      kpi('time played', formatDuration(w.seconds), 'ranked duels'),
+      kpi('record', `${w.wins}–${w.losses}`, `${Math.round(100 * w.wins / w.duels)}% won`),
+      kpi('days played', formatInt(w.daysPlayed), w.overall && w.overall.start != null ? range(w.overall) : ''),
+    ].join('')}</div>
+      <p class="pt-meta pt-wnote">covers the duels pinsight has saved.</p>
+      <div class="pt-wbars" role="img" aria-label="duels per month">${bars}</div>
+      <div class="pt-wgrid">${tiles.join('')}</div>`;
+  }
+  const stepWrapped = delta => {
+    const years = wrappedYears();
+    const next = years[years.indexOf(wrappedYear) - delta];
+    if (next == null) return;
+    wrappedYear = next;
+    renderWrapped();
+    savePrefs();
+  };
+  el('wrapped-older').onclick = () => stepWrapped(-1);
+  el('wrapped-newer').onclick = () => stepWrapped(1);
+
   const tabButtons = [...root.querySelectorAll('[role=tab]')];
   const tabScroll = {};
   function setTab(name, focus = false) {
@@ -4075,6 +4141,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       el('panel-' + button.dataset.tab).hidden = !on;
       if (on && focus) button.focus();
     }
+    if (name === 'wrapped') renderWrapped();
     scroller.scrollTop = tabScroll[name] || 0;
   }
   setTab(tab);
@@ -4561,7 +4628,7 @@ const HTML = `
   <div class="pt-body">
     <section class="pt-views" id="pt-views" aria-label="stats">
       <div class="pt-tabbar"><div class="pt-tabs" id="pt-tabs" role="tablist" aria-label="views">
-        <button type="button" role="tab" data-tab="overview" id="pt-tab-overview" aria-controls="pt-panel-overview">overview</button><button type="button" role="tab" data-tab="countries" id="pt-tab-countries" aria-controls="pt-panel-countries">countries</button><button type="button" role="tab" data-tab="calendar" id="pt-tab-calendar" aria-controls="pt-panel-calendar">calendar</button><button type="button" role="tab" data-tab="practice" id="pt-tab-practice" aria-controls="pt-panel-practice">practice</button>
+        <button type="button" role="tab" data-tab="overview" id="pt-tab-overview" aria-controls="pt-panel-overview">overview</button><button type="button" role="tab" data-tab="countries" id="pt-tab-countries" aria-controls="pt-panel-countries">countries</button><button type="button" role="tab" data-tab="calendar" id="pt-tab-calendar" aria-controls="pt-panel-calendar">calendar</button><button type="button" role="tab" data-tab="practice" id="pt-tab-practice" aria-controls="pt-panel-practice">practice</button><button type="button" role="tab" data-tab="wrapped" id="pt-tab-wrapped" aria-controls="pt-panel-wrapped">wrapped</button>
       </div><span class="pt-meta tabular pt-stat" id="pt-stat" role="status">loading…</span></div>
       <div class="pt-scroller" tabindex="-1">
 
@@ -4618,6 +4685,14 @@ const HTML = `
         <article class="pt-card">
           <header class="pt-ch"><h3>months</h3><span class="pt-tag" id="pt-months-tag" title="picks the period: lists every month whatever the period"></span></header>
           <div class="pt-tablewrap pt-months"><table><thead><tr><th>month</th><th class="pt-num">duels</th><th class="pt-num" title="time spent in duels that month">time</th><th class="pt-num">won</th><th class="pt-num" title="your rating at the start and the end of the month">rating</th><th class="pt-num">peak</th><th class="pt-num" title="average round score">avg</th></tr></thead><tbody id="pt-months" data-list></tbody></table></div>
+        </article>
+      </div>
+
+      <div class="pt-panel" role="tabpanel" id="pt-panel-wrapped" aria-labelledby="pt-tab-wrapped" hidden>
+        <article class="pt-card">
+          <header class="pt-ch"><h3>your year</h3><div class="pt-row"><span class="pt-tag" title="ignores the mode and period above, and counts days in utc">every mode · utc year</span>
+            <div class="pt-seg pt-stepper"><button type="button" id="pt-wrapped-older" aria-label="earlier year" title="earlier year">${icon('chevron-left')}</button><span class="pt-mname tabular" id="pt-wrapped-year" aria-live="polite"></span><button type="button" id="pt-wrapped-newer" aria-label="later year" title="later year">${icon('chevron-right')}</button></div></div></header>
+          <div id="pt-wrapped"></div>
         </article>
       </div>
 
@@ -5035,6 +5110,16 @@ const CSS = `
 #pt .pt-form{display:flex;flex-direction:column;gap:8px}
 
 /* responsive */
+#pt .pt-whero{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
+#pt .pt-whero .pt-kpi:not(:first-child){border-left:1px solid var(--line)}
+#pt .pt-wnote{margin:0 0 12px}
+#pt .pt-wbars{display:grid;grid-template-columns:repeat(12,1fr);gap:6px;height:96px;margin-bottom:16px}
+#pt .pt-wbar{display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:4px;min-width:0}
+#pt .pt-wbar i{display:block;width:100%;min-height:2px;border-radius:3px 3px 0 0;background:var(--p-mint)}
+#pt .pt-wgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}
+#pt .pt-wtile{display:flex;flex-direction:column;gap:2px;min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r-in)}
+#pt .pt-wtile .pt-row{gap:6px}#pt .pt-wtile .pt-meta{white-space:normal}#pt .pt-wtile .pt-plink{margin-top:4px;align-self:flex-start}
+@container (max-width:560px){#pt .pt-whero .pt-kpi:nth-child(n){border-left:0}}
 @container (max-width:560px){#pt .pt-kpis{grid-template-columns:1fr 1fr}#pt .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-kpi:nth-child(-n+2){border-top:0}
   #pt .pt-bw{grid-template-columns:1fr;gap:16px}#pt .pt-set{flex-direction:column;align-items:flex-start;gap:10px}}
 @container (max-width:640px){#pt .pt-ctable td,#pt .pt-ctable th{font-size:12px}#pt .pt-ctable .pt-bar{display:none}#pt .pt-ctable .pt-lost{width:24px;margin-right:4px}#pt .pt-ctable .pt-cell{gap:6px}#pt .pt-ctable .pt-cell .pt-flag{width:18px;height:13px}#pt .pt-ctable .pt-cell .pt-clip{max-width:76px}#pt #pt-cc td,#pt .pt-ctable th{padding-left:4px;padding-right:4px}}
