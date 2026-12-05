@@ -3893,6 +3893,141 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     renderAll();
   });
 
+  // wrapped
+  // TODO: use playSeconds
+  const wrappedSeconds = duel => {
+    if (duel.seconds > 0) return duel.seconds;
+    return (roundsOf[duel.gameId] || []).reduce((sum, round) => sum + (round.seconds > 0 ? round.seconds : 0), 0);
+  };
+  const wrappedCache = {};
+
+  function wrappedYears() {
+    const years = new Set(duels.map(duel => new Date(duel.time * 1e3).getUTCFullYear()));
+    return [...years].sort((a, b) => b - a);
+  }
+
+  function wrappedStats(year) {
+    if (year in wrappedCache) return wrappedCache[year];
+    const since = Date.UTC(year, 0, 1) / 1e3;
+    const until = Date.UTC(year + 1, 0, 1) / 1e3;
+    const yearDuels = duels.filter(duel => duel.time >= since && duel.time < until);
+    if (!yearDuels.length) return (wrappedCache[year] = null);
+
+    const avg = list => (list.length ? list.reduce((a, b) => a + b, 0) / list.length : 0);
+    const monthOf = time => new Date(time * 1e3).getUTCMonth();
+    const dayOf = time => Math.floor(time / DAY);
+    const yearRounds = yearDuels.flatMap(duel => roundsOf[duel.gameId] || []);
+    const wins = yearDuels.filter(duel => duel.win).length;
+
+    // days
+    const byDay = {};
+    for (const duel of yearDuels) {
+      const day = (byDay[dayOf(duel.time)] ??= { duels: 0, seconds: 0 });
+      day.duels++;
+      day.seconds += wrappedSeconds(duel);
+    }
+    const dayList = Object.keys(byDay).map(Number).sort((a, b) => a - b);
+    let streak = { days: 0, from: dayList[0], to: dayList[0] };
+    let runFrom = dayList[0];
+    dayList.forEach((day, i) => {
+      if (i && day !== dayList[i - 1] + 1) runFrom = day;
+      if (day - runFrom + 1 > streak.days) streak = { days: day - runFrom + 1, from: runFrom, to: day };
+    });
+    const busiestEntry = dayList.reduce((best, day) => (!best || byDay[day].duels > byDay[best].duels ? day : best), null);
+
+    // months + hours
+    const monthly = Array.from({ length: 12 }, (_, month) => {
+      const list = yearDuels.filter(duel => monthOf(duel.time) === month);
+      const scores = list.flatMap(duel => (roundsOf[duel.gameId] || []).map(round => round.score));
+      return {
+        month,
+        duels: list.length,
+        wins: list.filter(duel => duel.win).length,
+        avgScore: scores.length ? Math.round(avg(scores)) : null,
+        seconds: list.reduce((sum, duel) => sum + wrappedSeconds(duel), 0),
+      };
+    });
+    const busiestMonth = monthly.reduce((best, m) => (m.duels > best.duels ? m : best), monthly[0]);
+    const hours = Array(24).fill(0);
+    for (const duel of yearDuels) hours[new Date(duel.time * 1e3).getHours()]++;
+    const hour = hours.indexOf(Math.max(...hours));
+
+    // ratings
+    const ratingSpan = (list, before, after) => {
+      const rated = list.filter(r => r[before] != null && r[after] != null);
+      if (!rated.length) return { start: null, end: null, peak: null };
+      return {
+        start: rated[0][before],
+        end: rated[rated.length - 1][after],
+        peak: Math.max(rated[0][before], ...rated.map(r => r[after])),
+      };
+    };
+    const yearRatings = yearDuels.map(duel => ratingOf[duel.gameId]).filter(Boolean);
+    const modes = [...new Set(yearDuels.map(duel => duel.mode))].map(m => {
+      const list = yearDuels.filter(duel => duel.mode === m);
+      return {
+        mode: m,
+        duels: list.length,
+        wins: list.filter(duel => duel.win).length,
+        seconds: list.reduce((sum, duel) => sum + wrappedSeconds(duel), 0),
+        ...ratingSpan(yearRatings.filter(r => r.mode === m), 'modeRatingBefore', 'modeRatingAfter'),
+      };
+    }).sort((a, b) => b.duels - a.duels);
+
+    // countries
+    const tagged = yearRounds.filter(round => round.guessCountry != null && round.country);
+    const byCountry = {};
+    for (const round of yearRounds) if (round.country) (byCountry[round.country] ??= []).push(round);
+    const countryList = Object.entries(byCountry).map(([code, list]) => ({ code, rounds: list.length, avg: Math.round(avg(list.map(round => round.score))) }));
+    const enough = countryList.filter(c => c.rounds >= 10);
+    const pick = (list, better) => list.reduce((best, c) => (!best || better(c, best) ? c : best), null);
+    const mostSeen = pick(countryList, (c, best) => c.rounds > best.rounds);
+
+    // highlights
+    const bestRoundRow = pick(yearRounds.filter(round => round.km != null), (r, best) => r.km < best.km || (r.km === best.km && r.score > best.score));
+    const margin = duel => {
+      const last = duel.rounds[duel.rounds.length - 1];
+      return last ? last.myHp - last.theirHp : 0;
+    };
+    const biggest = pick(yearDuels.filter(duel => duel.win), (d, best) => margin(d) > margin(best));
+    const gap = duel => (duel.theirRating ?? 0) - (duel.myRating ?? 0);
+    const upset = pick(yearDuels.filter(duel => duel.win && duel.theirRating != null && duel.myRating != null && gap(duel) > 0), (d, best) => gap(d) > gap(best));
+    const theirCountries = {};
+    for (const duel of yearDuels) if (duel.theirCountry) theirCountries[duel.theirCountry] = (theirCountries[duel.theirCountry] || 0) + 1;
+
+    return (wrappedCache[year] = {
+      year, since, until,
+      duels: yearDuels.length,
+      wins,
+      losses: yearDuels.length - wins,
+      rounds: yearRounds.length,
+      seconds: yearDuels.reduce((sum, duel) => sum + wrappedSeconds(duel), 0),
+      daysPlayed: dayList.length,
+      streak,
+      busiestDay: { day: busiestEntry, duels: byDay[busiestEntry].duels, seconds: byDay[busiestEntry].seconds },
+      busiestMonth: { month: busiestMonth.month, duels: busiestMonth.duels },
+      favoriteHour: { hour, duels: hours[hour] },
+      modes,
+      overall: ratingSpan(yearRatings, 'ratingBefore', 'ratingAfter'),
+      avgScore: Math.round(avg(yearRounds.map(round => round.score))),
+      fives: yearRounds.filter(round => round.score >= 5000).length,
+      rightCountryPct: tagged.length ? (100 * tagged.filter(round => round.guessCountry === round.country).length) / tagged.length : null,
+      countries: {
+        mostSeen: mostSeen && { code: mostSeen.code, rounds: mostSeen.rounds },
+        best: pick(enough, (c, best) => c.avg > best.avg),
+        worst: pick(enough, (c, best) => c.avg < best.avg),
+      },
+      bestRound: bestRoundRow && { gameId: bestRoundRow.gameId, time: bestRoundRow.time, score: bestRoundRow.score, km: bestRoundRow.km, country: bestRoundRow.country },
+      biggestWin: biggest && { gameId: biggest.gameId, time: biggest.time, margin: margin(biggest), theirRating: biggest.theirRating },
+      bestUpset: upset && { gameId: upset.gameId, time: upset.time, gap: gap(upset), theirRating: upset.theirRating, myRating: upset.myRating },
+      opponents: {
+        countries: Object.entries(theirCountries).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([code, n]) => ({ code, duels: n })),
+        beatenHigher: yearDuels.filter(duel => duel.win && gap(duel) > 0).length,
+      },
+      monthly,
+    });
+  }
+
   const tabButtons = [...root.querySelectorAll('[role=tab]')];
   const tabScroll = {};
   function setTab(name, focus = false) {
