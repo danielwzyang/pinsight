@@ -4080,6 +4080,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     el('wrapped-older').disabled = i < 0 || i >= years.length - 1;
     el('wrapped-newer').disabled = i <= 0;
     const w = wrappedYear == null ? null : wrappedStats(wrappedYear);
+    el('wrapped-save').disabled = !w;
     if (!w) { el('wrapped').innerHTML = emptyBox('no saved duels that year yet.'); return; }
     const tile = (label, value, sub = '') => `<div class="pt-wtile"><div class="pt-label">${label}</div><div class="pt-md tabular">${value}</div><div class="pt-meta">${sub}</div></div>`;
     const dayText = day => WEEKDAY_DATE(day * 864e5).toLowerCase();
@@ -4127,6 +4128,92 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     renderWrapped();
     savePrefs();
   };
+  async function saveWrappedImage() {
+    const w = wrappedYear == null ? null : wrappedStats(wrappedYear);
+    if (!w) return;
+    const W = 1080, H = 1350, P = 72;
+    const canvas = document.createElement('canvas');
+    canvas.width = W; canvas.height = H;
+    const g = canvas.getContext('2d');
+    const css = getComputedStyle(root.querySelector('#pt'));
+    const tok = (name, fallback) => css.getPropertyValue(name).trim() || fallback;
+    const c = {
+      bg: tok('--bg-solid', '#101014'), surface: tok('--surface', '#141418'), line: tok('--line-strong', '#3a3a41'),
+      fg: tok('--fg', '#f4f4f6'), muted: tok('--muted', '#c2c3ca'), subtle: tok('--subtle', '#8e909a'),
+      accent: tok('--accent', '#b49bff'), pos: tok('--pos', '#5fe8b0'),
+    };
+    const family = '"Geist Variable", system-ui, sans-serif';
+    try { await Promise.all([400, 600].map(wt => document.fonts.load(`${wt} 20px "Geist Variable"`))); } catch (e) { /* fall back to system sans */ }
+    const font = (weight, size) => { g.font = `${weight} ${size}px ${family}`; };
+    const text = (str, x, y, color, weight, size, align = 'left') => {
+      font(weight, size); g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(str, x, y);
+    };
+    const fit = (str, maxWidth) => {
+      if (g.measureText(str).width <= maxWidth) return str;
+      while (str.length > 1 && g.measureText(`${str}…`).width > maxWidth) str = str.slice(0, -1);
+      return `${str}…`;
+    };
+    g.fillStyle = c.bg; g.fillRect(0, 0, W, H);
+    const glow = g.createRadialGradient(W, 0, 0, W, 0, 900);
+    glow.addColorStop(0, 'rgb(180 155 255 / .22)'); glow.addColorStop(1, 'rgb(180 155 255 / 0)');
+    g.fillStyle = glow; g.fillRect(0, 0, W, H);
+
+    text('pinsight wrapped', P, 120, c.accent, 600, 34);
+    text(String(w.year), P, 230, c.fg, 600, 120);
+    const nick = (root.querySelector('#pt-nick').textContent || '').trim();
+    if (nick) { font(400, 34); text(fit(nick, W - 2 * P), P, 285, c.muted, 400, 34); }
+
+    const cardTop = 335, cardH = 190, gap = 24, cardW = (W - 2 * P - 2 * gap) / 3;
+    const big = [
+      ['duels', formatInt(w.duels)],
+      ['time played', formatDuration(w.seconds)],
+      ['record', `${w.wins}–${w.losses}`],
+    ];
+    big.forEach(([label, value], i) => {
+      const x = P + i * (cardW + gap);
+      g.fillStyle = c.surface; g.strokeStyle = c.line; g.lineWidth = 2;
+      g.beginPath(); g.roundRect(x, cardTop, cardW, cardH, 24); g.fill(); g.stroke();
+      text(label, x + 28, cardTop + 56, c.subtle, 400, 26);
+      font(600, 60); text(fit(value, cardW - 56), x + 28, cardTop + 135, c.fg, 600, 60);
+    });
+
+    const top = w.modes[0];
+    const rows = [
+      ['top mode', top ? `${MODE_LABEL[top.mode] || top.mode}${top.start != null ? ` · ${formatInt(top.start)} → ${formatInt(top.end)}` : ` · ${count(top.duels, 'duel')}`}` : '–'],
+      ['best country', w.countries.best ? `${countryName(w.countries.best.code)} · avg ${formatInt(w.countries.best.avg)}` : '–'],
+      ['longest streak', w.streak.days ? count(w.streak.days, 'day') : '–'],
+      ['favorite hour', HOUR(w.favoriteHour.hour)],
+    ];
+    const rowTop = 600, rowH = 92;
+    rows.forEach(([label, value], i) => {
+      const y = rowTop + i * rowH;
+      g.strokeStyle = c.line; g.lineWidth = 2;
+      g.beginPath(); g.moveTo(P, y); g.lineTo(W - P, y); g.stroke();
+      text(label, P, y + 58, c.subtle, 400, 30);
+      font(600, 38); text(fit(value, W - 2 * P - 280), W - P, y + 60, c.fg, 600, 38, 'right');
+    });
+
+    const chartTop = 1010, chartH = 200, barGap = 14, barW = (W - 2 * P - 11 * barGap) / 12;
+    text('duels per month', P, chartTop - 28, c.subtle, 400, 28);
+    const peak = Math.max(1, ...w.monthly.map(m => m.duels));
+    w.monthly.forEach((m, i) => {
+      const x = P + i * (barW + barGap);
+      const h = m.duels ? Math.max(6, chartH * m.duels / peak) : 0;
+      g.fillStyle = c.surface; g.beginPath(); g.roundRect(x, chartTop, barW, chartH, 8); g.fill();
+      if (h) { g.fillStyle = c.accent; g.beginPath(); g.roundRect(x, chartTop + chartH - h, barW, h, 8); g.fill(); }
+      text(MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase().slice(0, 1), x + barW / 2, chartTop + chartH + 40, c.subtle, 400, 26, 'center');
+    });
+    text('covers the duels pinsight has saved', W / 2, H - 50, c.subtle, 400, 24, 'center');
+
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) return;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `pinsight-wrapped-${w.year}.png`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1e4);
+  }
+  el('wrapped-save').onclick = () => saveWrappedImage().catch(() => {});
   el('wrapped-older').onclick = () => stepWrapped(-1);
   el('wrapped-newer').onclick = () => stepWrapped(1);
 
@@ -4690,7 +4777,7 @@ const HTML = `
 
       <div class="pt-panel" role="tabpanel" id="pt-panel-wrapped" aria-labelledby="pt-tab-wrapped" hidden>
         <article class="pt-card">
-          <header class="pt-ch"><h3>your year</h3><div class="pt-row"><span class="pt-tag" title="ignores the mode and period above, and counts days in utc">every mode · utc year</span>
+          <header class="pt-ch"><h3>your year</h3><div class="pt-row"><span class="pt-tag" title="ignores the mode and period above, and counts days in utc">every mode · utc year</span><button type="button" class="pt-btn" id="pt-wrapped-save" title="download a png summary of this year">save image</button>
             <div class="pt-seg pt-stepper"><button type="button" id="pt-wrapped-older" aria-label="earlier year" title="earlier year">${icon('chevron-left')}</button><span class="pt-mname tabular" id="pt-wrapped-year" aria-live="polite"></span><button type="button" id="pt-wrapped-newer" aria-label="later year" title="later year">${icon('chevron-right')}</button></div></div></header>
           <div id="pt-wrapped"></div>
         </article>
