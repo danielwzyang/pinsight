@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.33.3
+// @version      1.33.4
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -5036,8 +5036,9 @@ const CSS = `
 #pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
 #pt .pt-kpi:not(:nth-child(4n+1)){border-left:1px solid var(--line)}
 #pt .pt-kpi:nth-child(n+5){border-top:1px solid var(--line)}
-#pt .pt-timegrid{display:grid;grid-template-columns:repeat(5,1fr);padding:4px 0}
-#pt .pt-timegrid .pt-kpi{padding:14px 16px}#pt .pt-timegrid .pt-lg{font-size:22px}
+#pt #pt-time{padding:4px 0}#pt #pt-time>.pt-ch{padding:10px 20px 0;margin:0}
+#pt .pt-timegrid{display:grid;grid-template-columns:repeat(5,1fr)}
+#pt .pt-timegrid .pt-kpi{padding:14px 20px;border-top:0}
 @container (max-width:700px){#pt .pt-timegrid{grid-template-columns:repeat(2,1fr)}#pt .pt-timegrid .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-timegrid .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-timegrid .pt-kpi:nth-child(-n+2){border-top:0}}
 #pt .pt-timegrid .pt-kpi:not(:first-child){border-left:1px solid var(--line)}
 #pt .pt-kpi .pt-meta{min-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
