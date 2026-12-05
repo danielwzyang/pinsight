@@ -4103,8 +4103,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     el('wrapped-older').disabled = i < 0 || i >= years.length - 1;
     el('wrapped-newer').disabled = i <= 0;
     const w = wrappedYear == null ? null : wrappedStats(wrappedYear);
-    el('wrapped-save').disabled = !w;
-    if (!w) { el('wrapped-hero').innerHTML = emptyBox('no saved duels that year yet.'); el('wrapped').innerHTML = ''; return; }
+    if (!w) { el('wrapped-hero').innerHTML = emptyBox('no saved duels that year yet.'); el('wrapped').innerHTML = ''; buildWrappedShare(null); return; }
     const peak = Math.max(1, ...w.monthly.map(m => m.duels));
     const bars = w.monthly.map(m => {
       const name = MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase();
@@ -4122,6 +4121,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       <div class="pt-wbars" role="img" aria-label="duels per month">${bars}</div></article>
       <article class="pt-card pt-wcard"><header class="pt-ch"><h3>highlights</h3></header>
       <div class="pt-wgrid">${tiles}</div></article>`;
+    buildWrappedShare(w).catch(error => console.error('pinsight: wrapped cards failed', error));
   }
   const stepWrapped = delta => {
     const years = wrappedYears();
@@ -4131,88 +4131,261 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     renderWrapped();
     savePrefs();
   };
-  async function drawWrappedImage(w) {
-    const W = 1080, H = 1350, P = 72;
+  // share cards: procedural art (domain-warped noise) behind a dark stat panel
+  const WRAPPED_PALETTES = {
+    lavender: { name: 'lavender', accent: '#b49bff', stops: ['#15153a', '#5b3df5', '#b49bff', '#4f9dff', '#7a5cff', '#9bd35a', '#2a1f6b'] },
+    coral: { name: 'coral', accent: '#ff8a73', stops: ['#2a1210', '#ff5a4d', '#ffb199', '#2fd47c', '#3aa6ff', '#7a1f3d'] },
+    lime: { name: 'lime', accent: '#d4f56a', stops: ['#10200f', '#8be03a', '#d4f56a', '#35d9d0', '#ff6f8e', '#4a6cff'] },
+    sky: { name: 'sky', accent: '#7ad7ff', stops: ['#0b1a2e', '#1f7bff', '#7ad7ff', '#e9f6ff', '#7a5cff', '#12c6b0'] },
+  };
+  const WRAPPED_PALETTE_KEYS = Object.keys(WRAPPED_PALETTES);
+  const noiseHash = (x, y, s) => {
+    let h = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263) ^ Math.imul(s | 0, 1274126177);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+  const valueNoise = (x, y, s) => {
+    const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    const a = noiseHash(xi, yi, s), b = noiseHash(xi + 1, yi, s), c = noiseHash(xi, yi + 1, s), d = noiseHash(xi + 1, yi + 1, s);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  };
+  const fbm = (x, y, s) => {
+    let total = 0, amp = 0.5;
+    for (let i = 0; i < 4; i++) { total += amp * valueNoise(x, y, s + i * 17); x = x * 2.03 + 11.7; y = y * 2.03 + 3.1; amp *= 0.5; }
+    return total;
+  };
+  const hexRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+  const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+  function drawArt(g, x0, y0, width, height, palette, seed) {
+    const sw = 480, sh = Math.round(480 * height / width);
+    const small = document.createElement('canvas');
+    small.width = sw; small.height = sh;
+    const sg = small.getContext('2d');
+    const image = sg.createImageData(sw, sh);
+    const stops = palette.stops.map(hexRgb);
+    const dark = stops[0];
+    const n = stops.length;
+    for (let py = 0; py < sh; py++) {
+      for (let px = 0; px < sw; px++) {
+        const u = px / sw * 2.2, v = py / sw * 2.2;
+        const q0 = fbm(u, v, seed), q1 = fbm(u + 5.2, v + 1.3, seed);
+        const r = fbm(u + 3.2 * q0, v + 3.2 * q1, seed + 3);
+        const pos = r * 11 + q0 * 2.5;
+        const i = Math.floor(pos), f = smooth(0, 1, pos - i);
+        const a = stops[((i % n) + n) % n], b = stops[(((i + 1) % n) + n) % n];
+        const lit = 0.3 + 0.7 * smooth(0.28, 0.62, q1);
+        const o = (py * sw + px) * 4;
+        for (let k = 0; k < 3; k++) image.data[o + k] = dark[k] + ((a[k] + (b[k] - a[k]) * f) - dark[k]) * lit;
+        image.data[o + 3] = 255;
+      }
+    }
+    sg.putImageData(image, 0, 0);
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(small, x0, y0, width, height);
+  }
+  function drawGrain(g, W, H, strength = 0.22) {
+    const tile = document.createElement('canvas');
+    tile.width = tile.height = 256;
+    const tg = tile.getContext('2d');
+    const image = tg.createImageData(256, 256);
+    for (let i = 0; i < image.data.length; i += 4) {
+      const v = Math.random() * 255;
+      image.data[i] = image.data[i + 1] = image.data[i + 2] = v;
+      image.data[i + 3] = 255;
+    }
+    tg.putImageData(image, 0, 0);
+    g.save();
+    g.globalAlpha = strength;
+    g.globalCompositeOperation = 'overlay';
+    g.fillStyle = g.createPattern(tile, 'repeat');
+    g.fillRect(0, 0, W, H);
+    g.restore();
+  }
+  function wrappedCardDefs(w) {
+    const h = Object.fromEntries(wrappedHighlights(w).map(item => [item.label, item]));
+    const o = w.overall;
+    const top = w.modes[0];
+    const rating = h.rating || h[Object.keys(h).find(k => k.endsWith('rating') && k !== 'beat higher rated')];
+    const month = w.busiestMonth ? MONTH(Date.UTC(w.year, w.busiestMonth.month, 1)).toLowerCase() : '–';
+    const pick = (label, sub) => ({ label, value: h[label].value, sub: sub ?? h[label].sub });
+    return [
+      {
+        key: 'duels', title: 'your year in duels', palette: 'lavender',
+        big: { value: formatInt(w.duels), label: 'duels played' },
+        stats: [
+          { label: 'time played', value: formatDuration(w.seconds), sub: 'in ranked duels' },
+          { label: 'record', value: `${w.wins}–${w.losses}`, sub: `${Math.round(100 * w.wins / w.duels)}% won` },
+          { label: 'days played', value: formatInt(w.daysPlayed), sub: `${Math.round(100 * w.daysPlayed / ((w.until - w.since) / DAY))}% of the year` },
+          { label: 'avg duel', value: formatDuration(w.seconds / w.duels), sub: 'start to finish' },
+        ],
+        chart: true,
+      },
+      {
+        key: 'moments', title: 'your top moments', palette: 'coral',
+        big: { value: String(w.streak.days), label: 'day streak' },
+        stats: [
+          pick('busiest day'),
+          pick('favorite hour'),
+          { label: 'best country', value: h['best country'].value, sub: h['best country'].sub },
+          { label: 'most seen country', value: w.countries.mostSeen ? plainCountry(w.countries.mostSeen.code) : '–', sub: w.countries.mostSeen ? count(w.countries.mostSeen.rounds, 'round') : '' },
+          { label: 'busiest month', value: month, sub: w.busiestMonth ? count(w.busiestMonth.duels, 'duel') : '' },
+          { label: 'rounds played', value: formatInt(w.rounds), sub: 'every guess counts' },
+        ],
+      },
+      {
+        key: 'style', title: 'your play style', palette: 'lime',
+        big: o && o.start != null ? { value: signed(o.end - o.start), label: 'rating this year' } : { value: formatInt(w.avgScore), label: 'avg score' },
+        stats: [
+          pick('avg score', 'per round'),
+          { label: 'right country', value: w.rightCountryPct == null ? '–' : `${Math.round(w.rightCountryPct)}%`, sub: 'of your guesses' },
+          pick('5ks'),
+          pick('beat higher rated'),
+          { label: 'top mode', value: top ? MODE_LABEL[top.mode] || top.mode : '–', sub: top ? count(top.duels, 'duel') : '' },
+          rating ? { label: rating.label, value: rating.sub, sub: 'start to end' } : { label: 'rating', value: '–', sub: '' },
+        ],
+      },
+    ];
+  }
+  async function drawWrappedCard(w, def, paletteKey, seed) {
+    const W = 1080, H = 1920, P = 84, ART = 1040;
+    const palette = WRAPPED_PALETTES[paletteKey] || WRAPPED_PALETTES.lavender;
     const canvas = document.createElement('canvas');
     canvas.width = W; canvas.height = H;
     const g = canvas.getContext('2d');
-    const css = getComputedStyle(root);
-    const tok = (name, fallback) => css.getPropertyValue(name).trim() || fallback;
-    const c = {
-      bg: tok('--bg-solid', '#101014'), surface: tok('--surface', '#141418'), line: tok('--line-strong', '#3a3a41'),
-      fg: tok('--fg', '#f4f4f6'), muted: tok('--muted', '#c2c3ca'), subtle: tok('--subtle', '#8e909a'),
-      accent: tok('--accent', '#b49bff'), pos: tok('--p-mint', '#7ee8b8'),
-    };
     const family = '"Geist Variable", system-ui, sans-serif';
-    try { await Promise.all([400, 600].map(wt => document.fonts.load(`${wt} 20px "Geist Variable"`))); } catch (e) { /* fall back to system sans */ }
-    const font = (weight, size) => { g.font = `${weight} ${size}px ${family}`; };
+    try { await Promise.all([400, 600, 700].map(wt => document.fonts.load(`${wt} 20px "Geist Variable"`))); } catch (e) { /* system sans */ }
     const text = (str, x, y, color, weight, size, align = 'left', maxWidth = Infinity) => {
-      // shrink to fit rather than cut the text off
-      while (size > 14) { font(weight, size); if (g.measureText(str).width <= maxWidth) break; size -= 2; }
-      font(weight, size); g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(str, x, y);
+      while (size > 16) { g.font = `${weight} ${size}px ${family}`; if (g.measureText(str).width <= maxWidth) break; size -= 2; }
+      g.font = `${weight} ${size}px ${family}`; g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(str, x, y);
     };
-    const card = (x, y, w2, h2) => {
-      g.fillStyle = c.surface; g.strokeStyle = c.line; g.lineWidth = 2;
-      g.beginPath(); g.roundRect(x, y, w2, h2, 24); g.fill(); g.stroke();
-    };
-    g.fillStyle = c.bg; g.fillRect(0, 0, W, H);
-    const glow = g.createRadialGradient(W, 0, 0, W, 0, 900);
-    glow.addColorStop(0, 'rgb(180 155 255 / .22)'); glow.addColorStop(1, 'rgb(180 155 255 / 0)');
-    g.fillStyle = glow; g.fillRect(0, 0, W, H);
+    const panel = '#17171b';
+    g.fillStyle = panel; g.fillRect(0, 0, W, H);
+    drawArt(g, 0, 0, W, ART, palette, seed);
+    const fade = g.createLinearGradient(0, ART - 260, 0, ART);
+    fade.addColorStop(0, 'rgb(23 23 27 / 0)'); fade.addColorStop(1, panel);
+    g.fillStyle = fade; g.fillRect(0, ART - 260, W, 260);
+    g.fillStyle = panel; g.fillRect(0, ART, W, H - ART);
 
-    text('pinsight wrapped', P, 118, c.accent, 600, 32);
-    text(String(w.year), P, 226, c.fg, 600, 120);
+    g.save();
+    g.shadowColor = 'rgb(0 0 0 / .45)'; g.shadowBlur = 50;
+    text('pinsight wrapped', P, 150, '#ffffff', 600, 44);
+    text(String(w.year), W - P, 150, '#ffffff', 600, 44, 'right');
+    text(def.big.value, W / 2, 610, '#ffffff', 700, 330, 'center', W - 2 * P);
+    text(def.big.label, W / 2, 720, '#ffffff', 600, 56, 'center', W - 2 * P);
+    g.restore();
+
+    const colX = [P, W / 2 + 24], colW = W / 2 - P - 24;
+    const rows = def.chart ? 2 : 3;
+    def.stats.slice(0, rows * 2).forEach((s, i) => {
+      const x = colX[i % 2], y = 1130 + Math.floor(i / 2) * 250;
+      text(s.label, x, y, '#a2a2ae', 400, 34, 'left', colW);
+      text(s.value, x, y + 84, palette.accent, 700, 76, 'left', colW);
+      if (s.sub) text(s.sub, x, y + 134, '#a2a2ae', 400, 32, 'left', colW);
+    });
+    if (def.chart) {
+      const top = 1640, chartH = 110, gap = 12, barW = (W - 2 * P - 11 * gap) / 12;
+      const peak = Math.max(1, ...w.monthly.map(m => m.duels));
+      w.monthly.forEach((m, i) => {
+        const x = P + i * (barW + gap);
+        g.fillStyle = m.duels ? palette.accent : '#34343c';
+        const bh = m.duels ? Math.max(8, chartH * m.duels / peak) : 4;
+        g.beginPath(); g.roundRect(x, top + chartH - bh, barW, bh, 6); g.fill();
+        text(MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase().slice(0, 1), x + barW / 2, top + chartH + 38, '#a2a2ae', 400, 26, 'center');
+      });
+    }
+
+    g.fillStyle = palette.accent; g.beginPath(); g.arc(P + 38, 1848, 38, 0, Math.PI * 2); g.fill();
+    text('p', P + 38, 1864, panel, 700, 54, 'center');
     const nick = (root.querySelector('#pt-nick')?.textContent || '').trim();
-    if (nick) text(nick, W - P, 118, c.muted, 400, 32, 'right', 420);
-
-    const gap = 20, heroW = (W - 2 * P - 2 * gap) / 3, heroTop = 270, heroH = 160;
-    [['duels', formatInt(w.duels)], ['time played', formatDuration(w.seconds)], ['record', `${w.wins}–${w.losses}`]].forEach(([label, value], i) => {
-      const x = P + i * (heroW + gap);
-      card(x, heroTop, heroW, heroH);
-      text(label, x + 28, heroTop + 50, c.subtle, 400, 24);
-      text(value, x + 28, heroTop + 120, c.fg, 600, 60, 'left', heroW - 56);
-    });
-
-    const cellW = (W - 2 * P - gap) / 2, cellH = 124, gridTop = heroTop + heroH + 30;
-    wrappedHighlights(w).forEach((h, i) => {
-      const x = P + (i % 2) * (cellW + gap), y = gridTop + Math.floor(i / 2) * (cellH + 14);
-      card(x, y, cellW, cellH);
-      text(h.label, x + 28, y + 40, c.subtle, 400, 22, 'left', cellW - 56);
-      text(h.value, x + 28, y + 88, c.fg, 600, 44, 'left', cellW - 56 - (h.sub ? 0 : 0));
-      if (h.sub) text(h.sub, x + cellW - 28, y + 88, c.subtle, 400, 20, 'right', cellW * 0.4);
-    });
-
-    const chartTitle = gridTop + 4 * (cellH + 14) + 36, chartTop = chartTitle + 28, chartH = 110, barGap = 12, barW = (W - 2 * P - 11 * barGap) / 12;
-    text('duels per month', P, chartTitle, c.subtle, 400, 24);
-    const peak = Math.max(1, ...w.monthly.map(m => m.duels));
-    w.monthly.forEach((m, i) => {
-      const x = P + i * (barW + barGap);
-      const h = m.duels ? Math.max(8, chartH * m.duels / peak) : 0;
-      if (h) {
-        g.fillStyle = c.accent; g.beginPath(); g.roundRect(x, chartTop + chartH - h, barW, h, 8); g.fill();
-        if (m.duels === peak) text(formatInt(m.duels), x + barW / 2, chartTop + chartH - h - 10, c.fg, 600, 22, 'center');
-      } else {
-        g.fillStyle = c.line; g.beginPath(); g.roundRect(x, chartTop + chartH - 4, barW, 4, 2); g.fill();
-      }
-      text(MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase(), x + barW / 2, chartTop + chartH + 34, c.subtle, 400, 20, 'center');
-    });
-    text('covers the duels pinsight has saved', W / 2, H - 34, c.subtle, 400, 20, 'center');
+    text(nick ? `${nick} · pinsight` : 'pinsight', W - P, 1860, palette.accent, 700, 40, 'right', 640);
+    drawGrain(g, W, H);
     return canvas;
   }
-  async function saveWrappedImage() {
-    const w = wrappedYear == null ? null : wrappedStats(wrappedYear);
-    if (!w) return;
-    const canvas = await drawWrappedImage(w);
+  const nickSlug = () => (root.querySelector('#pt-nick')?.textContent || '').trim().replace(/[^\w.-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 40);
+  async function saveCanvas(canvas, name) {
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
     if (!blob) return;
     const link = document.createElement('a');
     link.href = URL.createObjectURL(blob);
-    const nick = (root.querySelector('#pt-nick')?.textContent || '').trim().replace(/[^\w.-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 40);
-    link.download = `${nick ? nick + '-' : ''}pinsight-wrapped-${w.year}.png`;
+    link.download = name;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1e4);
   }
-  el('wrapped-save').onclick = () => saveWrappedImage().catch(error => { console.error('pinsight: wrapped image failed', error); });
+  // preview carousel
+  let wcards = [], wIndex = 0, wToken = 0;
+  const wFileName = card => `${nickSlug() ? nickSlug() + '-' : ''}pinsight-wrapped-${wrappedYear}-${card.def.key}.png`;
+  async function redrawWrappedCard(i, token) {
+    const card = wcards[i];
+    const canvas = await drawWrappedCard(card.w, card.def, card.palette, card.seed);
+    if (token !== wToken) return;
+    canvas.className = 'pt-wcanvas';
+    canvas.setAttribute('aria-label', card.def.title);
+    card.canvas = canvas;
+    card.slide.querySelector('.pt-wcanvas').replaceWith(canvas);
+  }
+  function showWrappedControls() {
+    const card = wcards[wIndex];
+    el('wdots').querySelectorAll('button').forEach((dot, i) => dot.classList.toggle('pt-on', i === wIndex));
+    el('wpal').querySelectorAll('button').forEach(button => button.classList.toggle('pt-on', !!card && button.dataset.pal === card.palette));
+    el('wcar').querySelectorAll('.pt-wslide').forEach((slide, i) => slide.classList.toggle('pt-on', i === wIndex));
+  }
+  async function buildWrappedShare(w) {
+    const token = ++wToken;
+    el('wshare').hidden = !w;
+    if (!w) return;
+    const defs = wrappedCardDefs(w);
+    const seedBase = Math.floor(Math.random() * 1e6);
+    wcards = defs.map((def, i) => ({ w, def, palette: def.palette, seed: seedBase + i * 101, canvas: null, slide: null }));
+    wIndex = 0;
+    el('wcar').innerHTML = wcards.map(card => `<figure class="pt-wslide"><figcaption>${card.def.title}</figcaption><div class="pt-wcanvas pt-wblank"></div></figure>`).join('');
+    wcards.forEach((card, i) => { card.slide = el('wcar').children[i]; });
+    el('wdots').innerHTML = wcards.map((card, i) => `<button type="button" data-dot="${i}" aria-label="${card.def.title}"></button>`).join('');
+    el('wpal').innerHTML = WRAPPED_PALETTE_KEYS.map(key => `<button type="button" data-pal="${key}" aria-label="${key}" title="${key}" style="background:${WRAPPED_PALETTES[key].accent}"></button>`).join('');
+    showWrappedControls();
+    el('wcar').scrollLeft = 0;
+    for (let i = 0; i < wcards.length; i++) {
+      await redrawWrappedCard(i, token);
+      if (token !== wToken) return;
+      await new Promise(resolve => setTimeout(resolve));
+    }
+  }
+  el('wcar').addEventListener('scroll', () => {
+    const first = el('wcar').firstElementChild;
+    if (!first) return;
+    const step = first.getBoundingClientRect().width + 16;
+    const i = Math.max(0, Math.min(wcards.length - 1, Math.round(el('wcar').scrollLeft / step)));
+    if (i !== wIndex) { wIndex = i; showWrappedControls(); }
+  }, { passive: true });
+  el('wdots').onclick = event => {
+    const dot = event.target.closest('[data-dot]');
+    if (dot) wcards[+dot.dataset.dot]?.slide.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  };
+  el('wpal').onclick = event => {
+    const button = event.target.closest('[data-pal]');
+    const card = wcards[wIndex];
+    if (!button || !card) return;
+    card.palette = button.dataset.pal;
+    showWrappedControls();
+    redrawWrappedCard(wIndex, wToken).catch(error => console.error('pinsight: wrapped card failed', error));
+  };
+  el('wshuffle').onclick = () => {
+    const card = wcards[wIndex];
+    if (!card) return;
+    card.seed = Math.floor(Math.random() * 1e6);
+    redrawWrappedCard(wIndex, wToken).catch(error => console.error('pinsight: wrapped card failed', error));
+  };
+  el('wsave').onclick = () => {
+    const card = wcards[wIndex];
+    if (card?.canvas) saveCanvas(card.canvas, wFileName(card)).catch(error => console.error('pinsight: wrapped save failed', error));
+  };
+  el('wsave-all').onclick = async () => {
+    for (const card of wcards) {
+      if (!card.canvas) continue;
+      await saveCanvas(card.canvas, wFileName(card)).catch(error => console.error('pinsight: wrapped save failed', error));
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
+  };
   el('wrapped-older').onclick = () => stepWrapped(-1);
   el('wrapped-newer').onclick = () => stepWrapped(1);
 
@@ -4776,10 +4949,15 @@ const HTML = `
 
       <div class="pt-panel" role="tabpanel" id="pt-panel-wrapped" aria-labelledby="pt-tab-wrapped" hidden>
         <article class="pt-card">
-          <header class="pt-ch"><h3>your year</h3><div class="pt-row"><span class="pt-tag" title="ignores the mode and period above, and counts days in utc">every mode · utc year</span><button type="button" class="pt-btn" id="pt-wrapped-save" title="download a png summary of this year">save image</button>
+          <header class="pt-ch"><h3>your year</h3><div class="pt-row"><span class="pt-tag" title="ignores the mode and period above, and counts days in utc">every mode · utc year</span>
             <div class="pt-seg pt-stepper"><button type="button" id="pt-wrapped-older" aria-label="earlier year" title="earlier year">${icon('chevron-left')}</button><span class="pt-mname tabular" id="pt-wrapped-year" aria-live="polite"></span><button type="button" id="pt-wrapped-newer" aria-label="later year" title="later year">${icon('chevron-right')}</button></div></div></header>
           <div class="pt-whero" id="pt-wrapped-hero"></div>
           <p class="pt-meta">covers the duels pinsight has saved.</p>
+        </article>
+        <article class="pt-card" id="pt-wshare" hidden>
+          <header class="pt-ch"><h3>share</h3><div class="pt-row"><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wshuffle" title="redraw the art on this card">shuffle art</button><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wsave-all" title="download all cards as png">save all</button><button type="button" class="pt-btn pt-sm" id="pt-wsave" title="download this card as a png">save this card</button></div></header>
+          <div class="pt-wcar" id="pt-wcar" tabindex="0" aria-label="share cards, swipe or scroll sideways"></div>
+          <div class="pt-wctl"><div class="pt-wdots" id="pt-wdots"></div><div class="pt-wpal" id="pt-wpal" role="group" aria-label="color scheme for this card"></div></div>
         </article>
         <div class="pt-panel" id="pt-wrapped"></div>
       </div>
@@ -5204,6 +5382,18 @@ const CSS = `
 #pt .pt-whero{display:grid;grid-template-columns:repeat(4,1fr)}
 #pt .pt-whero .pt-kpi:not(:first-child){border-left:1px solid var(--line)}
 #pt .pt-whero .pt-lg,#pt .pt-timegrid .pt-lg{white-space:nowrap}
+#pt .pt-wcar{display:flex;gap:16px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;padding:4px calc(50% - 130px)}
+#pt .pt-wcar::-webkit-scrollbar{display:none}
+#pt .pt-wslide{flex:0 0 260px;margin:0;display:flex;flex-direction:column;gap:10px;scroll-snap-align:center;opacity:.5;transform:scale(.94);transition:opacity .2s,transform .2s}
+#pt .pt-wslide.pt-on{opacity:1;transform:none}
+#pt .pt-wslide figcaption{text-align:center;font-size:13px;font-weight:500;color:var(--muted)}
+#pt .pt-wcanvas{display:block;width:260px;height:462px;border-radius:var(--r-in);background:var(--raised)}
+#pt .pt-wctl{display:flex;flex-direction:column;align-items:center;gap:12px}
+#pt .pt-wdots,#pt .pt-wpal{display:flex;gap:8px}
+#pt .pt-wdots button{width:8px;height:8px;padding:0;border:0;border-radius:50%;background:var(--wash-2);cursor:pointer}
+#pt .pt-wdots button.pt-on{background:var(--fg)}
+#pt .pt-wpal button{width:22px;height:22px;padding:0;border-radius:50%;border:2px solid transparent;box-shadow:0 0 0 1px var(--line);cursor:pointer}
+#pt .pt-wpal button.pt-on{border-color:var(--surface);box-shadow:0 0 0 2px var(--fg)}
 #pt .pt-wbars{display:grid;grid-template-columns:repeat(12,1fr);gap:10px;padding-top:4px}
 #pt .pt-wbar{display:flex;flex-direction:column;align-items:center;gap:8px;min-width:0}
 #pt .pt-wbar .pt-meta{min-height:18px}
