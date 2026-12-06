@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.46.2
+// @version      1.46.3
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -165,6 +165,10 @@ const toRow = (names, values) => {
 };
 const getResourceText = name => {
   try { return GM_getResourceText(name); } catch { return null; }
+};
+// 'us' → 'USA', for country names too long to fit on the wrapped card
+const alpha3Codes = () => {
+  try { return Object.fromEntries(JSON.parse(getResourceText('isocodes')).map(code => [code[0].toLowerCase(), code[1]])); } catch { return {}; }
 };
 const loadFont = (doc = document) => {
   if (doc.getElementById('pt-font') || !doc.head) return;
@@ -1271,7 +1275,7 @@ function startDashboardApp(root) {
     }
   }
   const script = document.createElement('script');
-  script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}, ${JSON.stringify(STAR)}, ${JSON.stringify(ICON)}, ${JSON.stringify(CDN)}); } catch (error) { (${showLoadError})(error); }`;
+  script.textContent = `try { (${dashboardApp})(${JSON.stringify(COLUMNS)}, ${showLoadError}, ${JSON.stringify(STAR)}, ${JSON.stringify(ICON)}, ${JSON.stringify(CDN)}, ${JSON.stringify(alpha3Codes())}); } catch (error) { (${showLoadError})(error); }`;
   root.append(script);
 }
 
@@ -2130,7 +2134,7 @@ setInterval(() => {
 }, 1000);
 
 // --- 20. dashboard app (serialized & run in the page context) ---
-function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
+function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
   const data = JSON.parse(document.getElementById('pt-data').textContent);
   const root = document.getElementById('pt');
   const scroller = root.querySelector('.pt-scroller');
@@ -4078,6 +4082,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   const ZONE = (() => {
     try { return new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(new Date()).find(part => part.type === 'timeZoneName').value.toLowerCase(); } catch { return 'your time'; }
   })();
+  const code3 = code => (isCountryCode(code) && ALPHA3[code.toLowerCase()]) || '';
   const plainCountry = code => {
     try { return isCountryCode(code) ? regionNames.of(code.toUpperCase()) : 'unknown'; } catch (e) { return String(code); }
   };
@@ -4291,16 +4296,18 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const g = canvas.getContext('2d');
     const family = '"Geist Variable", system-ui, sans-serif';
     try { await Promise.all([400, 600, 700].map(wt => document.fonts.load(`${wt} 20px "Geist Variable"`))); } catch (e) { /* system sans */ }
-    // text that fits maxWidth: shrinks to 85% at most, then cuts off with an ellipsis
-    const text = (str, x, y, color, weight, size, align = 'left', maxWidth = Infinity) => {
+    // text that fits maxWidth: shrinks to 85% at most, then switches to `short` (a country's
+    // 3-letter code, like USA) at full size, and only cuts off with an ellipsis as a last resort
+    const text = (str, x, y, color, weight, size, align = 'left', maxWidth = Infinity, short = '') => {
       const fits = () => g.measureText(str).width <= maxWidth;
-      const smallest = Math.round(size * 0.85);
+      const full = size, smallest = Math.round(size * 0.85);
       g.font = `${weight} ${size}px ${family}`;
       while (!fits() && size > smallest) { size -= 2; g.font = `${weight} ${size}px ${family}`; }
+      if (!fits() && short) { str = short; g.font = `${weight} ${full}px ${family}`; }
       if (!fits()) {
-        const full = str;
-        let keep = full.length;
-        do { str = full.slice(0, --keep).replace(/[\s\-–,·]+$/, '') + '…'; } while (keep > 1 && !fits());
+        const whole = str;
+        let keep = whole.length;
+        do { str = whole.slice(0, --keep).replace(/[\s\-–,·]+$/, '') + '…'; } while (keep > 1 && !fits());
       }
       g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(str, x, y);
     };
@@ -4358,7 +4365,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         const x = colX[k % 2], y = 890 + Math.floor(k / 2) * 260;
         text(stat.label, x, y, muted, 400, 36, 'left', colW);
         const shift = stat.code ? drawFlag(stat.code, x, y + 80, 54) : 0;
-        text(stat.value, x + shift, y + 86, accent, 700, 76, 'left', colW - shift);
+        text(stat.value, x + shift, y + 86, accent, 700, 76, 'left', colW - shift, code3(stat.code));
         if (stat.sub) text(stat.sub, x, y + 136, muted, 400, 32, 'left', colW);
       });
       if (def.chart) {
@@ -4380,7 +4387,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     let footX = P + g.measureText(String(data.nick || '').trim() || 'player').width + 28;
     if (isCountryCode(data.country)) {
       footX += drawFlag(data.country, footX, foot - 2, 30);
-      text(plainCountry(data.country), footX, foot, muted, 400, 36, 'left', 700);
+      text(plainCountry(data.country), footX, foot, muted, 400, 36, 'left', 700, code3(data.country));
     }
     text('generated by pinsight', W - P, foot, muted, 400, 36, 'right');
     return canvas;
