@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.38.0
+// @version      1.39.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4138,9 +4138,9 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   };
   // share cards: procedural art (domain-warped noise) behind a dark stat panel
   const WRAPPED_PALETTES = {
-    purple: { accent: '#b49bff', stops: ['#120c2e', '#4b2bd6', '#8b6cff', '#c9bbff', '#6a3df5', '#2a1a6b'] },
-    red: { accent: '#ff7a7a', stops: ['#260a0f', '#d62839', '#ff6b6b', '#ffb4a8', '#9e1b32', '#ff4d5e'] },
     blue: { accent: '#7ab8ff', stops: ['#08142b', '#1f5fff', '#59a8ff', '#c2e2ff', '#2a3fb0', '#3d8bff'] },
+    red: { accent: '#ff7a7a', stops: ['#260a0f', '#d62839', '#ff6b6b', '#ffb4a8', '#9e1b32', '#ff4d5e'] },
+    green: { accent: '#6ee39a', stops: ['#071f12', '#12a150', '#4cd987', '#bff5d3', '#0b6b3a', '#2fc46f'] },
   };
   const WRAPPED_PALETTE_KEYS = Object.keys(WRAPPED_PALETTES);
   const noiseHash = (x, y, s) => {
@@ -4216,7 +4216,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const seen = w.countries.mostSeen;
     return [
       {
-        key: 'duels', title: 'your year in duels', palette: 'purple',
+        key: 'duels', title: 'your year in duels', palette: 'blue',
         big: { value: formatInt(w.duels), label: 'duels played' },
         stats: [
           { label: 'time played', value: formatDuration(w.seconds), sub: 'in ranked duels' },
@@ -4241,7 +4241,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         ],
       },
       {
-        key: 'style', title: 'your play style', palette: 'blue',
+        key: 'style', title: 'your play style', palette: 'green',
         big: span ? { value: signed(span.end - span.start), label: `${span.label} this year` } : { value: formatInt(w.avgScore), label: 'avg score' },
         stats: [
           { ...h['avg score'], sub: 'per round' },
@@ -4257,7 +4257,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   }
   async function drawWrappedCard(w, def, paletteKey, seed) {
     const W = 1080, H = 1920, P = 84, ART = 1040;
-    const palette = WRAPPED_PALETTES[paletteKey] || WRAPPED_PALETTES.purple;
+    const palette = WRAPPED_PALETTES[paletteKey] || WRAPPED_PALETTES.blue;
     const canvas = document.createElement('canvas');
     canvas.width = W; canvas.height = H;
     const g = canvas.getContext('2d');
