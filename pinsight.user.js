@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.46.0
+// @version      1.46.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4291,9 +4291,18 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const g = canvas.getContext('2d');
     const family = '"Geist Variable", system-ui, sans-serif';
     try { await Promise.all([400, 600, 700].map(wt => document.fonts.load(`${wt} 20px "Geist Variable"`))); } catch (e) { /* system sans */ }
+    // text that fits maxWidth: shrinks to 85% at most, then cuts off with an ellipsis
     const text = (str, x, y, color, weight, size, align = 'left', maxWidth = Infinity) => {
-      while (size > 16) { g.font = `${weight} ${size}px ${family}`; if (g.measureText(str).width <= maxWidth) break; size -= 2; }
-      g.font = `${weight} ${size}px ${family}`; g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(str, x, y);
+      const fits = () => g.measureText(str).width <= maxWidth;
+      const smallest = Math.round(size * 0.85);
+      g.font = `${weight} ${size}px ${family}`;
+      while (!fits() && size > smallest) { size -= 2; g.font = `${weight} ${size}px ${family}`; }
+      if (!fits()) {
+        const full = str;
+        let keep = full.length;
+        do { str = full.slice(0, --keep).replace(/[\s\-–,·]+$/, '') + '…'; } while (keep > 1 && !fits());
+      }
+      g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(str, x, y);
     };
     const panel = '#17171b', muted = '#a2a2ae';
     const codes = [data.country, ...sections.flatMap(({ def }) => def.stats.map(stat => stat.code))].filter(isCountryCode);
