@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.42.0
+// @version      1.43.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4243,7 +4243,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
           w.countries.best ? h['best country']
             : w.biggestWin ? { label: 'biggest win', value: `${formatInt(w.biggestWin.margin)} hp`, sub: 'left to spare' }
               : { label: 'days played', value: formatInt(w.daysPlayed), sub: 'with a ranked duel' },
-          { label: 'most seen country', value: seen ? plainCountry(seen.code) : '–', sub: seen ? count(seen.rounds, 'round') : '' },
+          { label: 'most seen country', value: seen ? plainCountry(seen.code) : '–', sub: seen ? count(seen.rounds, 'round') : '', code: seen?.code },
           { label: 'busiest month', value: MONTH(Date.UTC(w.year, w.busiestMonth.month, 1)).toLowerCase(), sub: count(w.busiestMonth.duels, 'duel') },
           { label: 'rounds played', value: formatInt(w.rounds), sub: `about ${formatInt(w.rounds / w.duels)} a duel` },
         ],
@@ -4262,7 +4262,18 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         ],
       },
     ];
-  }  // one wide card: a 1080 px section per stat group side by side, one header and one footer
+  }  // flag images for the card, loaded cors-clean so the canvas can still be saved; a flag that
+  // can't load is just left out
+  const flagImages = {};
+  const flagImage = code => (flagImages[code] ??= new Promise(resolve => {
+    if (!isCountryCode(code)) return resolve(null);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = `https://flagcdn.com/w160/${code.toLowerCase()}.png`;
+  }));
+  // one wide card: a 1080 px section per stat group side by side, one header and one footer
   async function drawWrappedCard(w, sections, seed) {
     const S = 1080, W = S * sections.length, H = 1920, P = 84, ART = 820;
     const palettes = sections.map(section => WRAPPED_PALETTES[section.palette] || WRAPPED_PALETTES.blue);
@@ -4276,6 +4287,19 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       g.font = `${weight} ${size}px ${family}`; g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(str, x, y);
     };
     const panel = '#17171b', muted = '#a2a2ae';
+    const codes = [data.country, ...sections.flatMap(({ def }) => def.stats.map(stat => stat.code))].filter(isCountryCode);
+    const flags = Object.fromEntries(await Promise.all(codes.map(async code => [code, await flagImage(code)])));
+    // a flag sized to the text, with rounded corners; returns how much room it took
+    const drawFlag = (code, x, baseline, height) => {
+      const img = flags[code];
+      if (!img) return 0;
+      const width = Math.round(height * 4 / 3);
+      g.save();
+      g.beginPath(); g.roundRect(x, baseline - height, width, height, height * 0.12); g.clip();
+      g.drawImage(img, x, baseline - height, width, height);
+      g.restore();
+      return width + height * 0.3;
+    };
     g.fillStyle = panel; g.fillRect(0, 0, W, H);
     drawArt(g, W, ART, palettes, seed);
     // a dark fade along the top for the header, and a soft dark pool behind each big number,
@@ -4285,9 +4309,9 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     g.fillStyle = top; g.fillRect(0, 0, W, 320);
     sections.forEach((section, i) => {
       const cx = i * S + S / 2;
-      const pool = g.createRadialGradient(cx, 560, 0, cx, 560, 560);
+      const pool = g.createRadialGradient(cx, 440, 0, cx, 440, 520);
       pool.addColorStop(0, 'rgb(10 10 14 / .62)'); pool.addColorStop(0.55, 'rgb(10 10 14 / .32)'); pool.addColorStop(1, 'rgb(10 10 14 / 0)');
-      g.save(); g.translate(0, 560 * (1 - 0.62)); g.scale(1, 0.62);
+      g.save(); g.translate(0, 440 * (1 - 0.62)); g.scale(1, 0.62);
       g.fillStyle = pool; g.fillRect(i * S - S / 2, 0, 2 * S, ART / 0.62);
       g.restore();
     });
@@ -4302,8 +4326,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     text(String(w.year), W - P, 150, '#ffffff', 600, 44, 'right');
     text('ranked duels only', P, 202, 'rgb(255 255 255 / .8)', 400, 32);
     sections.forEach(({ def }, i) => {
-      text(def.big.value, i * S + S / 2, 600, '#ffffff', 700, 230, 'center', S - 2 * P);
-      text(def.big.label, i * S + S / 2, 690, '#ffffff', 600, 50, 'center', S - 2 * P);
+      text(def.big.value, i * S + S / 2, 480, '#ffffff', 700, 230, 'center', S - 2 * P);
+      text(def.big.label, i * S + S / 2, 570, '#ffffff', 600, 50, 'center', S - 2 * P);
     });
     g.restore();
 
@@ -4314,7 +4338,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       def.stats.slice(0, def.chart ? 4 : 6).forEach((stat, k) => {
         const x = colX[k % 2], y = 890 + Math.floor(k / 2) * 290;
         text(stat.label, x, y, muted, 400, 36, 'left', colW);
-        text(stat.value, x, y + 86, accent, 700, 76, 'left', colW);
+        const shift = stat.code ? drawFlag(stat.code, x, y + 80, 54) : 0;
+        text(stat.value, x + shift, y + 86, accent, 700, 76, 'left', colW - shift);
         if (stat.sub) text(stat.sub, x, y + 136, muted, 400, 32, 'left', colW);
       });
       if (def.chart) {
@@ -4331,7 +4356,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     });
 
     text(String(data.nick || '').trim() || 'player', P, 1838, palettes[0].accent, 700, 50, 'left', 560);
-    if (isCountryCode(data.country)) text(plainCountry(data.country), P, 1884, muted, 400, 32, 'left', 560);
+    if (isCountryCode(data.country)) text(plainCountry(data.country), P + drawFlag(data.country, P, 1882, 26), 1884, muted, 400, 32, 'left', 560);
     text('generated by pinsight', W - P, 1884, muted, 400, 32, 'right');
     drawGrain(g, W, H);
     return canvas;
