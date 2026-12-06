@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.44.1
+// @version      1.45.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4445,31 +4445,22 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     wshare.seed = Math.floor(Math.random() * 1e6);
     redrawWrappedShare().catch(wrappedFailed);
   };
-  // copies the card and a short brag together; apps that take images paste the card, text boxes get the line
-  const SCRIPT_URL = 'https://greasyfork.org/en/scripts/607985-pinsight';
-  const shareLine = w => {
-    const hours = w.seconds / 3600;
-    const time = hours >= 1 ? count(Math.round(hours), 'hour') : count(Math.max(1, Math.round(w.seconds / 60)), 'minute');
-    const when = w.year === new Date().getUTCFullYear() ? 'this year' : `in ${w.year}`;
-    return `i played ${time} of geoguessr ${when}! check yours out at ${SCRIPT_URL}`;
-  };
+  // copies the card image, ready to paste into a chat
   let copiedTimer;
   el('wcopy').onclick = async () => {
     const button = el('wcopy');
     if (!wshare?.canvas) return;
-    const line = shareLine(wshare.w);
     const done = label => {
       button.textContent = label;
       clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => { button.textContent = 'copy to share'; }, 2500);
+      copiedTimer = setTimeout(() => { button.textContent = 'copy image'; }, 2500);
     };
     try {
       const image = new Promise((resolve, reject) => wshare.canvas.toBlob(blob => (blob ? resolve(blob) : reject(new Error('no image'))), 'image/png'));
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': image, 'text/plain': new Blob([line], { type: 'text/plain' }) })]);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': image })]);
       done('copied');
-    } catch (error) {
-      // no image clipboard here: copy the line at least
-      try { await navigator.clipboard.writeText(line); done('copied the text'); } catch { done("couldn't copy"); }
+    } catch {
+      done("couldn't copy");
     }
   };
   el('wsave').onclick = () => {
@@ -5044,7 +5035,7 @@ const HTML = `
           <p class="pt-meta">ranked duels only. covers the duels pinsight has saved.</p>
         </article>
         <article class="pt-card" id="pt-wshare" hidden>
-          <header class="pt-ch"><h3>share</h3><div class="pt-row"><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wshuffle" title="redraw the background art">shuffle art</button><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wsave" title="download the card as a png">save image</button><button type="button" class="pt-btn pt-sm" id="pt-wcopy" title="copy the card and a line about your year, then paste it anywhere">copy to share</button></div></header>
+          <header class="pt-ch"><h3>share</h3><div class="pt-row"><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wshuffle" title="redraw the background art">shuffle art</button><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wsave" title="download the card as a png">save image</button><button type="button" class="pt-btn pt-sm" id="pt-wcopy" title="copy the card image, then paste it anywhere">copy image</button></div></header>
           <div class="pt-wprev" id="pt-wprev"></div>
           <div class="pt-wpals" id="pt-wpals"></div>
         </article>
