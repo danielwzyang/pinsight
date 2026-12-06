@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.44.0
+// @version      1.44.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4316,7 +4316,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       const pool = g.createRadialGradient(cx, 440, 0, cx, 440, 520);
       pool.addColorStop(0, 'rgb(10 10 14 / .62)'); pool.addColorStop(0.55, 'rgb(10 10 14 / .32)'); pool.addColorStop(1, 'rgb(10 10 14 / 0)');
       g.save(); g.translate(0, 440 * (1 - 0.62)); g.scale(1, 0.62);
-      g.fillStyle = pool; g.fillRect(i * S - S / 2, 0, 2 * S, ART / 0.62);
+      g.fillStyle = pool; g.fillRect(i * S - S / 2, -ART, 2 * S, 3 * ART);
       g.restore();
     });
     const fade = g.createLinearGradient(0, ART - 260, 0, ART);
