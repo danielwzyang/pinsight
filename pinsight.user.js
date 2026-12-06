@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.40.0
+// @version      1.42.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -3845,7 +3845,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     if (event.key === 'Escape' && !el('syncpop').hidden) return;
     const typing = event.target.closest?.('input,textarea,select');
     if (typing && event.key !== 'Escape') return;
-    if (event.target.closest?.('[role=tablist],#pt-wcar') && event.key !== 'Escape') return;
+    if (event.target.closest?.('[role=tablist]') && event.key !== 'Escape') return;
 
     const handled = event.key === 'Escape'
       ? (typing
@@ -4160,28 +4160,37 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     return total;
   };
   const hexRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
-  const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
-  // domain-warped noise mapped onto the palette: the fluid background of the share cards
-  function drawArt(g, width, height, palette, seed) {
-    const sw = 480, sh = Math.round(480 * height / width);
+  const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };  // domain-warped noise mapped onto the palettes: the fluid background of the share card. with several
+  // palettes the width splits into one section each, and the colors blend across the seams
+  function drawArt(g, width, height, palettes, seed) {
+    const UNIT = 480 / 1080; // the noise is drawn at this scale, then smoothed up
+    const sw = Math.round(width * UNIT), sh = Math.round(height * UNIT);
     const small = document.createElement('canvas');
     small.width = sw; small.height = sh;
     const sg = small.getContext('2d');
     const image = sg.createImageData(sw, sh);
-    const stops = palette.stops.map(hexRgb);
-    const dark = stops[0];
-    const n = stops.length;
-    for (let py = 0; py < sh; py++) {
-      for (let px = 0; px < sw; px++) {
-        const u = px / sw * 2.2, v = py / sw * 2.2;
+    const sets = palettes.map(palette => palette.stops.map(hexRgb));
+    const colorAt = (stops, pos, lit, k) => {
+      const n = stops.length, i = Math.floor(pos), f = smooth(0, 1, pos - i);
+      const a = stops[((i % n) + n) % n], b = stops[(((i + 1) % n) + n) % n], dark = stops[0];
+      return dark[k] + ((a[k] + (b[k] - a[k]) * f) - dark[k]) * lit;
+    };
+    for (let px = 0; px < sw; px++) {
+      // which section this column is in, and how far into the blend with the next one
+      const x = Math.min(sets.length - 1, Math.max(0, px / sw * sets.length - 0.5));
+      const left = Math.floor(x), mix = smooth(0.2, 0.8, x - left);
+      const one = sets[left], two = sets[Math.min(sets.length - 1, left + 1)];
+      for (let py = 0; py < sh; py++) {
+        const u = px / 480 * 2.2, v = py / 480 * 2.2;
         const q0 = fbm(u, v, seed), q1 = fbm(u + 5.2, v + 1.3, seed);
         const r = fbm(u + 3.2 * q0, v + 3.2 * q1, seed + 3);
         const pos = r * 11 + q0 * 2.5;
-        const i = Math.floor(pos), f = smooth(0, 1, pos - i);
-        const a = stops[((i % n) + n) % n], b = stops[(((i + 1) % n) + n) % n];
         const lit = 0.5 + 0.5 * smooth(0.28, 0.62, q1);
         const o = (py * sw + px) * 4;
-        for (let k = 0; k < 3; k++) image.data[o + k] = dark[k] + ((a[k] + (b[k] - a[k]) * f) - dark[k]) * lit;
+        for (let k = 0; k < 3; k++) {
+          const c = colorAt(one, pos, lit, k);
+          image.data[o + k] = mix ? c + (colorAt(two, pos, lit, k) - c) * mix : c;
+        }
         image.data[o + 3] = 255;
       }
     }
@@ -4206,8 +4215,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     g.fillStyle = g.createPattern(tile, 'repeat');
     g.fillRect(0, 0, W, H);
     g.restore();
-  }
-  function wrappedCardDefs(w) {
+  }  function wrappedCardDefs(w) {
     const h = Object.fromEntries(wrappedHighlights(w).map(item => [item.label, item]));
     const top = w.modes[0];
     // overall rating if geoguessr sent one, else the top mode's
@@ -4254,10 +4262,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         ],
       },
     ];
-  }
-  async function drawWrappedCard(w, def, paletteKey, seed) {
-    const W = 1080, H = 1920, P = 84, ART = 820;
-    const palette = WRAPPED_PALETTES[paletteKey] || WRAPPED_PALETTES.blue;
+  }  // one wide card: a 1080 px section per stat group side by side, one header and one footer
+  async function drawWrappedCard(w, sections, seed) {
+    const S = 1080, W = S * sections.length, H = 1920, P = 84, ART = 820;
+    const palettes = sections.map(section => WRAPPED_PALETTES[section.palette] || WRAPPED_PALETTES.blue);
     const canvas = document.createElement('canvas');
     canvas.width = W; canvas.height = H;
     const g = canvas.getContext('2d');
@@ -4267,53 +4275,71 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
       while (size > 16) { g.font = `${weight} ${size}px ${family}`; if (g.measureText(str).width <= maxWidth) break; size -= 2; }
       g.font = `${weight} ${size}px ${family}`; g.fillStyle = color; g.textAlign = align; g.textBaseline = 'alphabetic'; g.fillText(str, x, y);
     };
-    const panel = '#17171b';
+    const panel = '#17171b', muted = '#a2a2ae';
     g.fillStyle = panel; g.fillRect(0, 0, W, H);
-    drawArt(g, W, ART, palette, seed);
+    drawArt(g, W, ART, palettes, seed);
+    // a dark fade along the top for the header, and a soft dark pool behind each big number,
+    // so the white text reads on the brightest art
+    const top = g.createLinearGradient(0, 0, 0, 320);
+    top.addColorStop(0, 'rgb(10 10 14 / .6)'); top.addColorStop(1, 'rgb(10 10 14 / 0)');
+    g.fillStyle = top; g.fillRect(0, 0, W, 320);
+    sections.forEach((section, i) => {
+      const cx = i * S + S / 2;
+      const pool = g.createRadialGradient(cx, 560, 0, cx, 560, 560);
+      pool.addColorStop(0, 'rgb(10 10 14 / .62)'); pool.addColorStop(0.55, 'rgb(10 10 14 / .32)'); pool.addColorStop(1, 'rgb(10 10 14 / 0)');
+      g.save(); g.translate(0, 560 * (1 - 0.62)); g.scale(1, 0.62);
+      g.fillStyle = pool; g.fillRect(i * S - S / 2, 0, 2 * S, ART / 0.62);
+      g.restore();
+    });
     const fade = g.createLinearGradient(0, ART - 260, 0, ART);
     fade.addColorStop(0, 'rgb(23 23 27 / 0)'); fade.addColorStop(1, panel);
     g.fillStyle = fade; g.fillRect(0, ART - 260, W, 260);
     g.fillStyle = panel; g.fillRect(0, ART, W, H - ART);
 
     g.save();
-    g.shadowColor = 'rgb(0 0 0 / .45)'; g.shadowBlur = 50;
+    g.shadowColor = 'rgb(0 0 0 / .6)'; g.shadowBlur = 36; g.shadowOffsetY = 4;
     text('geoguessr wrapped', P, 150, '#ffffff', 600, 44);
     text(String(w.year), W - P, 150, '#ffffff', 600, 44, 'right');
     text('ranked duels only', P, 202, 'rgb(255 255 255 / .8)', 400, 32);
-    text(def.big.value, W / 2, 600, '#ffffff', 700, 230, 'center', W - 2 * P);
-    text(def.big.label, W / 2, 690, '#ffffff', 600, 50, 'center', W - 2 * P);
+    sections.forEach(({ def }, i) => {
+      text(def.big.value, i * S + S / 2, 600, '#ffffff', 700, 230, 'center', S - 2 * P);
+      text(def.big.label, i * S + S / 2, 690, '#ffffff', 600, 50, 'center', S - 2 * P);
+    });
     g.restore();
 
-    const colX = [P, W / 2 + 24], colW = W / 2 - P - 24;
-    const rows = def.chart ? 2 : 3;
-    def.stats.slice(0, rows * 2).forEach((s, i) => {
-      const x = colX[i % 2], y = 890 + Math.floor(i / 2) * 290;
-      text(s.label, x, y, '#a2a2ae', 400, 36, 'left', colW);
-      text(s.value, x, y + 86, palette.accent, 700, 76, 'left', colW);
-      if (s.sub) text(s.sub, x, y + 136, '#a2a2ae', 400, 32, 'left', colW);
-    });
-    if (def.chart) {
-      const top = 1450, chartH = 200, gap = 12, barW = (W - 2 * P - 11 * gap) / 12;
-      const peak = Math.max(1, ...w.monthly.map(m => m.duels));
-      w.monthly.forEach((m, i) => {
-        const x = P + i * (barW + gap);
-        g.fillStyle = m.duels ? palette.accent : '#34343c';
-        const bh = m.duels ? Math.max(8, chartH * m.duels / peak) : 4;
-        g.beginPath(); g.roundRect(x, top + chartH - bh, barW, bh, 6); g.fill();
-        text(MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase().slice(0, 1), x + barW / 2, top + chartH + 44, '#a2a2ae', 400, 30, 'center');
+    sections.forEach(({ def }, i) => {
+      const x0 = i * S, accent = palettes[i].accent;
+      if (i) { g.fillStyle = 'rgb(255 255 255 / .07)'; g.fillRect(x0, 880, 2, 820); }
+      const colX = [x0 + P, x0 + S / 2 + 24], colW = S / 2 - P - 24;
+      def.stats.slice(0, def.chart ? 4 : 6).forEach((stat, k) => {
+        const x = colX[k % 2], y = 890 + Math.floor(k / 2) * 290;
+        text(stat.label, x, y, muted, 400, 36, 'left', colW);
+        text(stat.value, x, y + 86, accent, 700, 76, 'left', colW);
+        if (stat.sub) text(stat.sub, x, y + 136, muted, 400, 32, 'left', colW);
       });
-    }
+      if (def.chart) {
+        const chartTop = 1450, chartH = 200, gap = 12, barW = (S - 2 * P - 11 * gap) / 12;
+        const peak = Math.max(1, ...w.monthly.map(m => m.duels));
+        w.monthly.forEach((m, k) => {
+          const x = x0 + P + k * (barW + gap);
+          g.fillStyle = m.duels ? accent : '#34343c';
+          const bh = m.duels ? Math.max(8, chartH * m.duels / peak) : 4;
+          g.beginPath(); g.roundRect(x, chartTop + chartH - bh, barW, bh, 6); g.fill();
+          text(MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase().slice(0, 1), x + barW / 2, chartTop + chartH + 44, muted, 400, 30, 'center');
+        });
+      }
+    });
 
-    text(String(data.nick || '').trim() || 'player', P, 1838, palette.accent, 700, 50, 'left', 560);
-    if (isCountryCode(data.country)) text(plainCountry(data.country), P, 1884, '#a2a2ae', 400, 32, 'left', 560);
-    text('generated by pinsight', W - P, 1884, '#a2a2ae', 400, 32, 'right');
+    text(String(data.nick || '').trim() || 'player', P, 1838, palettes[0].accent, 700, 50, 'left', 560);
+    if (isCountryCode(data.country)) text(plainCountry(data.country), P, 1884, muted, 400, 32, 'left', 560);
+    text('generated by pinsight', W - P, 1884, muted, 400, 32, 'right');
     drawGrain(g, W, H);
     return canvas;
   }
-  // file names like wz-pinsight-wrapped-2026-duels.png
-  const wrappedFile = suffix => {
+  // file name like wz-pinsight-wrapped-2026.png
+  const wrappedFile = () => {
     const nick = String(data.nick || '').trim().replace(/[^\w.-]+/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 40);
-    return `${nick ? nick + '-' : ''}pinsight-wrapped-${wrappedYear}${suffix ? '-' + suffix : ''}.png`;
+    return `${nick ? nick + '-' : ''}pinsight-wrapped-${wrappedYear}.png`;
   };
   async function saveCanvas(canvas, name) {
     const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
@@ -4323,13 +4349,11 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     link.download = name;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1e4);
-  }
-  // preview carousel
-  let wcards = [], wIndex = 0, wToken = 0;
-  const SLIDE = 300;
+  }  // the share preview: the card drawn at full size, shown scaled down to the panel's width
+  let wshare = null, wToken = 0;
   // halve the bitmap until it is about display size so the preview stays sharp, at the screen's pixel density
-  function previewOf(full) {
-    const target = Math.round(SLIDE * Math.max(1, window.devicePixelRatio || 1));
+  function previewOf(full, width) {
+    const target = Math.round(width * Math.max(1, window.devicePixelRatio || 1));
     let source = full;
     while (source.width / 2 >= target) {
       const half = document.createElement('canvas');
@@ -4346,120 +4370,54 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     og.drawImage(source, 0, 0, out.width, out.height);
     return out;
   }
-  // each card remembers its latest draw, so a slow older draw never replaces a newer one
-  async function redrawWrappedCard(i, token = wToken) {
-    const card = wcards[i];
-    const version = ++card.version;
-    const full = await drawWrappedCard(card.w, card.def, card.palette, card.seed);
-    if (token !== wToken || version !== card.version) return;
-    const preview = previewOf(full);
-    preview.className = 'pt-wcanvas';
-    preview.setAttribute('role', 'img');
-    preview.setAttribute('aria-label', card.def.title);
-    card.canvas = full;
-    card.slide.querySelector('.pt-wcanvas').replaceWith(preview);
-  }
-  // draws every card in turn, yielding between them so the tab stays responsive
-  async function redrawAllWrapped(token = wToken) {
-    for (let i = 0; i < wcards.length && token === wToken; i++) {
-      await redrawWrappedCard(i, token);
-      await new Promise(resolve => setTimeout(resolve));
-    }
-  }
-  function showWrappedControls() {
-    const card = wcards[wIndex];
-    el('wdots').querySelectorAll('button').forEach((dot, i) => dot.classList.toggle('pt-on', i === wIndex));
-    el('wpal').querySelectorAll('button').forEach(button => button.classList.toggle('pt-on', !!card && button.dataset.pal === card.palette));
-    el('wcar').querySelectorAll('.pt-wslide').forEach((slide, i) => slide.classList.toggle('pt-on', i === wIndex));
-  }
-  async function buildWrappedShare(w) {
+  // a later draw always wins over a slower earlier one
+  async function redrawWrappedShare() {
+    if (!wshare) return;
     const token = ++wToken;
-    el('wshare').hidden = !w;
-    if (!w) return;
-    const seedBase = Math.floor(Math.random() * 1e6);
-    wcards = wrappedCardDefs(w).map((def, i) => ({ w, def, palette: def.palette, seed: seedBase + i * 101, version: 0, canvas: null, slide: null }));
-    wIndex = 0;
-    el('wcar').innerHTML = wcards.map((card, i) => `<figure class="pt-wslide" data-slide="${i}"><figcaption>${card.def.title}</figcaption><div class="pt-wcanvas pt-wblank"></div></figure>`).join('');
-    wcards.forEach((card, i) => { card.slide = el('wcar').children[i]; });
-    el('wdots').innerHTML = wcards.map((card, i) => `<button type="button" data-dot="${i}" aria-label="${card.def.title}" title="${card.def.title}"></button>`).join('');
-    el('wpal').innerHTML = WRAPPED_PALETTE_KEYS.map(key => `<button type="button" data-pal="${key}" aria-label="${key}" title="${key}" style="background:${WRAPPED_PALETTES[key].accent}"></button>`).join('');
-    showWrappedControls();
-    el('wcar').scrollLeft = 0;
-    await redrawAllWrapped(token);
+    const full = await drawWrappedCard(wshare.w, wshare.sections, wshare.seed);
+    if (token !== wToken) return;
+    const preview = previewOf(full, el('wprev').clientWidth || 600);
+    preview.setAttribute('role', 'img');
+    preview.setAttribute('aria-label', `geoguessr wrapped ${wshare.w.year}: ${wshare.sections.map(section => section.def.title).join(', ')}`);
+    wshare.canvas = full;
+    el('wprev').replaceChildren(preview);
   }
-  const SLIDE_GAP = 16;
-  const slideStep = () => (el('wcar').firstElementChild?.getBoundingClientRect().width || SLIDE) + SLIDE_GAP;
-  const goToSlide = i => el('wcar').scrollTo({ left: Math.max(0, Math.min(wcards.length - 1, i)) * slideStep(), behavior: 'smooth' });
-  el('wcar').addEventListener('scroll', () => {
-    const i = Math.max(0, Math.min(wcards.length - 1, Math.round(el('wcar').scrollLeft / slideStep())));
-    if (i !== wIndex) { wIndex = i; showWrappedControls(); }
-  }, { passive: true });
-  el('wdots').onclick = event => {
-    const dot = event.target.closest('[data-dot]');
-    if (dot) goToSlide(+dot.dataset.dot);
-  };
-  el('wcar').onkeydown = event => {
-    const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
-    if (!step) return;
-    event.preventDefault();
-    goToSlide(wIndex + step);
-  };
-  // drag with the mouse (touch already scrolls and snaps natively); a click without a drag picks that card
-  let wDrag = null;
-  el('wcar').addEventListener('pointerdown', event => {
-    if (event.pointerType !== 'mouse' || event.button !== 0) return;
-    wDrag = { x: event.clientX, left: el('wcar').scrollLeft, slide: event.target.closest('[data-slide]') };
-    el('wcar').setPointerCapture(event.pointerId);
-  });
-  el('wcar').addEventListener('pointermove', event => {
-    if (!wDrag) return;
-    if (Math.abs(event.clientX - wDrag.x) > 3) el('wcar').classList.add('pt-drag');
-    el('wcar').scrollLeft = wDrag.left - (event.clientX - wDrag.x);
-  });
-  const endDrag = event => {
-    if (!wDrag) return;
-    const moved = event.clientX - wDrag.x;
-    const { slide, left } = wDrag;
-    wDrag = null;
-    el('wcar').classList.remove('pt-drag');
-    // a flick of 40px or more always moves at least one card
-    const from = Math.round(left / slideStep()), to = Math.round(el('wcar').scrollLeft / slideStep());
-    if (Math.abs(moved) <= 3) goToSlide(slide ? +slide.dataset.slide : from);
-    else goToSlide(moved < -40 ? Math.max(from + 1, to) : moved > 40 ? Math.min(from - 1, to) : to);
-  };
-  el('wcar').addEventListener('pointerup', endDrag);
-  el('wcar').addEventListener('pointercancel', endDrag);
-  el('wcar').addEventListener('dragstart', event => event.preventDefault());
-  el('wpal').onclick = event => {
+  function showWrappedPalettes() {
+    el('wpals').querySelectorAll('[data-pal]').forEach(button => {
+      const on = wshare?.sections[+button.dataset.sec].palette === button.dataset.pal;
+      button.classList.toggle('pt-on', on);
+      button.setAttribute('aria-pressed', on);
+    });
+  }
+  function buildWrappedShare(w) {
+    el('wshare').hidden = !w;
+    if (!w) { wshare = null; wToken++; return Promise.resolve(); }
+    // keep the colors picked for the earlier year
+    const picked = wshare?.sections.map(section => section.palette);
+    wshare = {
+      w, seed: Math.floor(Math.random() * 1e6), canvas: null,
+      sections: wrappedCardDefs(w).map((def, i) => ({ def, palette: picked?.[i] || def.palette })),
+    };
+    el('wprev').replaceChildren();
+    el('wpals').innerHTML = wshare.sections.map((section, i) => `<div class="pt-wpal" role="group" aria-label="color for ${section.def.title}">${
+      WRAPPED_PALETTE_KEYS.map(key => `<button type="button" data-sec="${i}" data-pal="${key}" aria-label="${key}" title="${section.def.title}: ${key}" style="background:${WRAPPED_PALETTES[key].accent}"></button>`).join('')}</div>`).join('');
+    showWrappedPalettes();
+    return redrawWrappedShare();
+  }
+  el('wpals').onclick = event => {
     const button = event.target.closest('[data-pal]');
-    const card = wcards[wIndex];
-    if (!button || !card) return;
-    card.palette = button.dataset.pal;
-    showWrappedControls();
-    redrawWrappedCard(wIndex).catch(wrappedFailed);
+    if (!button || !wshare) return;
+    wshare.sections[+button.dataset.sec].palette = button.dataset.pal;
+    showWrappedPalettes();
+    redrawWrappedShare().catch(wrappedFailed);
   };
   el('wshuffle').onclick = () => {
-    const card = wcards[wIndex];
-    if (!card) return;
-    card.seed = Math.floor(Math.random() * 1e6);
-    redrawWrappedCard(wIndex).catch(wrappedFailed);
+    if (!wshare) return;
+    wshare.seed = Math.floor(Math.random() * 1e6);
+    redrawWrappedShare().catch(wrappedFailed);
   };
   el('wsave').onclick = () => {
-    const card = wcards[wIndex];
-    if (card?.canvas) saveCanvas(card.canvas, wrappedFile(card.def.key)).catch(wrappedFailed);
-  };
-  // one png with every card side by side
-  el('wsave-all').onclick = () => {
-    const cards = wcards.filter(card => card.canvas);
-    if (!cards.length) return;
-    const gap = 60, cw = cards[0].canvas.width, ch = cards[0].canvas.height;
-    const sheet = document.createElement('canvas');
-    sheet.width = cards.length * cw + (cards.length + 1) * gap;
-    sheet.height = ch + 2 * gap;
-    const sg = sheet.getContext('2d');
-    sg.fillStyle = '#0e0e11'; sg.fillRect(0, 0, sheet.width, sheet.height);
-    cards.forEach((card, i) => sg.drawImage(card.canvas, gap + i * (cw + gap), gap));
-    saveCanvas(sheet, wrappedFile()).catch(wrappedFailed);
+    if (wshare?.canvas) saveCanvas(wshare.canvas, wrappedFile()).catch(wrappedFailed);
   };
   el('wrapped-older').onclick = () => stepWrapped(-1);
   el('wrapped-newer').onclick = () => stepWrapped(1);
@@ -5030,9 +4988,9 @@ const HTML = `
           <p class="pt-meta">ranked duels only. covers the duels pinsight has saved.</p>
         </article>
         <article class="pt-card" id="pt-wshare" hidden>
-          <header class="pt-ch"><h3>share</h3><div class="pt-row"><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wshuffle" title="redraw the art on this card">shuffle art</button><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wsave-all" title="download every card side by side in one png">save all</button><button type="button" class="pt-btn pt-sm" id="pt-wsave" title="download this card as a png">save this card</button></div></header>
-          <div class="pt-wcar" id="pt-wcar" tabindex="0" aria-label="share cards, swipe or scroll sideways"></div>
-          <div class="pt-wctl"><div class="pt-wdots" id="pt-wdots"></div><div class="pt-wpal" id="pt-wpal" role="group" aria-label="color scheme for this card"></div></div>
+          <header class="pt-ch"><h3>share</h3><div class="pt-row"><button type="button" class="pt-btn pt-sm pt-sec" id="pt-wshuffle" title="redraw the background art">shuffle art</button><button type="button" class="pt-btn pt-sm" id="pt-wsave" title="download the card as a png">save image</button></div></header>
+          <div class="pt-wprev" id="pt-wprev"></div>
+          <div class="pt-wpals" id="pt-wpals"></div>
         </article>
         <div class="pt-panel" id="pt-wrapped"></div>
       </div>
@@ -5458,19 +5416,10 @@ const CSS = `
 #pt .pt-whero{display:grid;grid-template-columns:repeat(4,1fr)}
 #pt .pt-whero .pt-kpi:not(:first-child){border-left:1px solid var(--line)}
 #pt .pt-whero .pt-lg,#pt .pt-timegrid .pt-lg{white-space:nowrap}
-#pt .pt-wcar{display:flex;gap:16px;overflow-x:auto;scroll-snap-type:x mandatory;scrollbar-width:none;padding:4px calc(50% - 150px);cursor:grab;user-select:none;-webkit-user-select:none;touch-action:pan-x pan-y;outline:none;-webkit-mask-image:linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent);mask-image:linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent)}
-#pt .pt-wcar:focus-visible .pt-wslide.pt-on .pt-wcanvas{box-shadow:0 0 0 2px var(--fg)}
-#pt .pt-wcar.pt-drag{scroll-snap-type:none;cursor:grabbing}
-#pt .pt-wcar::-webkit-scrollbar{display:none}
-#pt .pt-wslide{flex:0 0 300px;margin:0;display:flex;flex-direction:column;gap:10px;scroll-snap-align:center;opacity:.45;transform:scale(.94);transition:opacity .2s,transform .2s;cursor:pointer}
-#pt .pt-wslide.pt-on{cursor:inherit}
-#pt .pt-wslide.pt-on{opacity:1;transform:none}
-#pt .pt-wslide figcaption{text-align:center;font-size:13px;font-weight:500;color:var(--muted)}
-#pt .pt-wcanvas{display:block;width:300px;height:533px;pointer-events:none;border-radius:var(--r-in);background:var(--raised)}
-#pt .pt-wctl{display:flex;flex-direction:column;align-items:center;gap:12px}
-#pt .pt-wdots,#pt .pt-wpal{display:flex;gap:8px}
-#pt .pt-wdots button{width:8px;height:8px;padding:0;border:0;border-radius:50%;background:var(--wash-2);cursor:pointer}
-#pt .pt-wdots button.pt-on{background:var(--fg)}
+#pt .pt-wprev{aspect-ratio:3240/1920;border-radius:var(--r-in);overflow:hidden;background:var(--raised)}
+#pt .pt-wprev canvas{display:block;width:100%;height:100%}
+#pt .pt-wpals{display:grid;grid-template-columns:repeat(3,1fr);margin-top:12px}
+#pt .pt-wpal{display:flex;justify-content:center;gap:8px}
 #pt .pt-wpal button{width:22px;height:22px;padding:0;border-radius:50%;border:2px solid transparent;box-shadow:0 0 0 1px var(--line);cursor:pointer}
 #pt .pt-wpal button.pt-on{border-color:var(--surface);box-shadow:0 0 0 2px var(--fg)}
 #pt .pt-wbars{display:grid;grid-template-columns:repeat(12,1fr);gap:10px;padding-top:4px}
