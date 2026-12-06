@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.46.3
+// @version      1.47.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -1161,6 +1161,13 @@ const LUCIDE = {
   'arrow-down': '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
   star: '<path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/>',
   info: '<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>',
+  'panel-right-close': '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/><path d="m8 9 3 3-3 3"/>',
+  'panel-right-open': '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/><path d="m10 15-3-3 3-3"/>',
+  'layout-dashboard': '<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+  'calendar-days': '<path d="M8 2v3"/><path d="M16 2v3"/><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M8 13h.01"/><path d="M12 13h.01"/><path d="M16 13h.01"/><path d="M8 17h.01"/><path d="M12 17h.01"/><path d="M16 17h.01"/>',
+  target: '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+  gift: '<path d="M12 7v14"/><path d="M20 11v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8"/><path d="M7.5 7a1 1 0 0 1 0-5A4.8 8 0 0 1 12 7a4.8 8 0 0 1 4.5-5 1 1 0 0 1 0 5"/><rect x="3" y="7" width="18" height="4" rx="1"/>',
 };
 const icon = (name, cls = 'pt-icon') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${LUCIDE[name]}</svg>`;
 const ICON = Object.fromEntries(Object.keys(LUCIDE).map(name => [name, icon(name)]));
@@ -2061,8 +2068,7 @@ const toggleDashboard = () => (dashboardOpen() ? closeDashboard() : openDashboar
 
 GM_registerMenuCommand('open / close pinsight', toggleDashboard);
 GM_registerMenuCommand('update pinsight', () => {
-  const script = typeof GM_info === 'object' ? GM_info.script : {};
-  GM_openInTab(script.downloadURL || script.updateURL || 'https://greasyfork.org/en/scripts?q=pinsight', { active: true });
+  GM_openInTab('https://greasyfork.org/scripts/607985-pinsight', { active: true });
 });
 
 addEventListener('keydown', event => {
@@ -2316,6 +2322,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
   let dateFmt = oneOf(prefs.dateFormat, ['auto', 'mdy', 'dmy', 'ymd'], 'auto');
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games');
   let wrappedYear = Number.isInteger(prefs.wrappedYear) ? prefs.wrappedYear : null;
+  let panelOpen = prefs.panel !== false;
+  let seenWrapped = prefs.seenWrapped === true;
 
   const kept = window.__pinsightState || {};
   let period = { unit: oneOf(kept.period?.unit ?? prefs.period ?? OLD_RANGE[prefs.range], UNITS, 'month'), back: 0 };
@@ -2330,7 +2338,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
     prefs: {
       period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric,
       progressView: progressViewPicked, progressScale, practiceSource, calendarColors, dateFormat: dateFmt,
-      n: practiceCount, below: practiceBelow, wrappedYear,
+      n: practiceCount, below: practiceBelow, wrappedYear, panel: panelOpen, seenWrapped,
     },
   });
 
@@ -2578,6 +2586,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
           'icon-ignore-placement': true,
           'icon-size': ['case', ['has', 'n'], 1, 0.5],
         },
+        paint: { 'icon-opacity': 1 },
       },
       {
         id: 'nums',
@@ -3740,7 +3749,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
     el('legend').title = guesses ? '' : 'how far off you were';
     el('legend').innerHTML = guesses
       ? `<span class="pt-meta">${playerDot('me')}your guess</span><span class="pt-meta">${playerDot('them')}their guess</span><span class="pt-meta"><i class="pt-pin pt-pin-loc"></i>location</span>`
-      : `<span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span>`;
+      : `<span class="pt-meta">2,500+<span class="pt-km">&nbsp;km</span></span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span>`;
   }
 
   function deselect() {
@@ -3803,6 +3812,8 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
       map.setPaintProperty('dots', 'circle-color', lit.length ? ['case', HOVER, ['get', 'c'], token('subtle')] : ['get', 'c']);
       map.setPaintProperty('dots', 'circle-opacity', lit.length ? ['case', ['==', ['get', 'g'], 1], 0, HOVER, 1, 0.45] : ['case', ['==', ['get', 'g'], 1], 0, 1]);
     }
+    if (map.getLayer('stars')) map.setPaintProperty('stars', 'icon-opacity', lit.length ? ['case', HOVER, 1, 0.2] : 1);
+    if (map.getLayer('glow')) map.setPaintProperty('glow', 'circle-opacity', lit.length ? ['case', HOVER, 0.16, 0] : 0.16);
   };
   const rowTest = row => (!row
     ? null
@@ -3895,6 +3906,18 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
   root.querySelectorAll('[data-log]').forEach(button => { button.onclick = () => setLogging(button.dataset.log === '1'); });
   el('close').onclick = () => send({ pt: 'close' });
   el('map-reset').onclick = resetMapView;
+  const setPanel = open => {
+    panelOpen = open;
+    root.querySelector('.pt-mapcard').classList.toggle('pt-nodetail', !open);
+    const button = el('panel-toggle');
+    button.innerHTML = ICON[open ? 'panel-right-close' : 'panel-right-open'];
+    button.title = open ? 'hide the side panel' : 'show the side panel';
+    button.setAttribute('aria-label', button.title);
+    button.setAttribute('aria-expanded', open);
+    map?.resize();
+  };
+  setPanel(panelOpen);
+  el('panel-toggle').onclick = () => { setPanel(!panelOpen); savePrefs(); };
 
   const segmented = (attribute, current, onPick) => {
     const buttons = root.querySelectorAll(`[${attribute}]`);
@@ -4507,7 +4530,11 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
       el('panel-' + button.dataset.tab).hidden = !on;
       if (on && focus) button.focus();
     }
-    if (name === 'wrapped') renderWrapped();
+    if (name === 'wrapped') {
+      renderWrapped();
+      if (!seenWrapped) { seenWrapped = true; savePrefs(); }
+    }
+    el('wnew').hidden = seenWrapped;
     scroller.scrollTop = tabScroll[name] || 0;
   }
   setTab(tab);
@@ -4994,7 +5021,7 @@ const HTML = `
   <div class="pt-body">
     <section class="pt-views" id="pt-views" aria-label="stats">
       <div class="pt-tabbar"><div class="pt-tabs" id="pt-tabs" role="tablist" aria-label="views">
-        <button type="button" role="tab" data-tab="overview" id="pt-tab-overview" aria-controls="pt-panel-overview">overview</button><button type="button" role="tab" data-tab="countries" id="pt-tab-countries" aria-controls="pt-panel-countries">countries</button><button type="button" role="tab" data-tab="calendar" id="pt-tab-calendar" aria-controls="pt-panel-calendar">calendar</button><button type="button" role="tab" data-tab="practice" id="pt-tab-practice" aria-controls="pt-panel-practice">practice</button><button type="button" role="tab" data-tab="wrapped" id="pt-tab-wrapped" aria-controls="pt-panel-wrapped">wrapped</button>
+        <button type="button" role="tab" data-tab="overview" id="pt-tab-overview" aria-controls="pt-panel-overview">${icon('layout-dashboard')}overview</button><button type="button" role="tab" data-tab="countries" id="pt-tab-countries" aria-controls="pt-panel-countries">${icon('globe')}countries</button><button type="button" role="tab" data-tab="calendar" id="pt-tab-calendar" aria-controls="pt-panel-calendar">${icon('calendar-days')}calendar</button><button type="button" role="tab" data-tab="practice" id="pt-tab-practice" aria-controls="pt-panel-practice">${icon('target')}practice</button><button type="button" role="tab" data-tab="wrapped" id="pt-tab-wrapped" aria-controls="pt-panel-wrapped">${icon('gift')}wrapped<i class="pt-newdot" id="pt-wnew" title="new" hidden></i></button>
       </div><span class="pt-meta tabular pt-stat" id="pt-stat" role="status">loading…</span></div>
       <div class="pt-scroller" tabindex="-1">
 
@@ -5136,9 +5163,10 @@ const HTML = `
         <div id="pt-gmap"><p class="pt-maploading pt-meta">loading map…</p></div>
         <p class="pt-overlay pt-mapnote" id="pt-map-empty" hidden><span></span></p>
         <div class="pt-float pt-tl pt-row">
-          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+ km</span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span></div>
+          <div class="pt-legend" id="pt-legend" title="how far off you were"><span class="pt-meta">2,500+<span class="pt-km">&nbsp;km</span></span><span class="pt-ramp"></span><span class="pt-meta">150 km</span><span class="pt-meta pt-gold">${STAR}5k</span></div>
           <button class="pt-mapbtn" type="button" id="pt-map-reset" title="recenter map">reset view</button>
         </div>
+        <button class="pt-iconbtn pt-float pt-tr" type="button" id="pt-panel-toggle"></button>
       </div>
       <div class="pt-detail pt-idle" id="pt-detail" aria-live="polite">
         <div class="pt-pinfo" id="pt-pinfo"></div>
@@ -5187,6 +5215,7 @@ const CSS = `
 @keyframes pt-shimmer{from{background-position:100% 0}to{background-position:0 0}}
 #pt .pt-spin{width:14px;height:14px;border-radius:50%;border:2px solid var(--wash-2);border-top-color:var(--p-lav);animation:pt-spin .8s linear infinite}
 @keyframes pt-spin{to{transform:rotate(360deg)}}
+@keyframes pt-in{from{opacity:0;transform:translateX(6px)}}
 #pt .pt-maploading{position:absolute;inset:0;display:grid;place-items:center}
 #pt h2,#pt h3,#pt p{margin:0}
 
@@ -5228,9 +5257,11 @@ const CSS = `
 #pt .pt-stat{margin-left:auto;padding-right:4px;white-space:nowrap}
 #pt .pt-tag{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;border:1px dashed var(--line-strong);font-size:11px;font-weight:500;color:var(--subtle);white-space:nowrap;cursor:help}
 #pt .pt-tabs{display:flex;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:none}
-#pt .pt-tabs [role=tab]{flex:none;height:34px;padding:0 9px;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;background:none;color:var(--subtle);font-size:13px;font-weight:500;cursor:pointer}
-#pt .pt-tabs [role=tab]:hover{color:var(--fg)}
-#pt .pt-tabs [aria-selected=true]{color:var(--fg);border-bottom-color:var(--accent)}
+#pt .pt-tabs [role=tab]{position:relative;flex:none;display:inline-flex;align-items:center;gap:6px;height:40px;padding:0 10px;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;background:none;color:var(--muted);font-size:14px;font-weight:500;cursor:pointer}
+#pt .pt-tabs [role=tab] .pt-icon{width:15px;height:15px;flex:none;color:var(--subtle)}
+#pt .pt-tabs [role=tab]:hover{color:var(--fg)}#pt .pt-tabs [role=tab]:hover .pt-icon{color:var(--muted)}
+#pt .pt-tabs [aria-selected=true]{color:var(--fg);border-bottom-color:var(--accent)}#pt .pt-tabs [aria-selected=true] .pt-icon{color:var(--accent)}
+#pt .pt-newdot{position:absolute;top:9px;right:3px;width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--bg-solid)}
 #pt .pt-opts{position:absolute;inset:0;z-index:15;display:flex;flex-direction:column;gap:12px;overflow:auto;overscroll-behavior:contain;padding:16px;
   border-radius:var(--r-card);background:var(--bg-solid);border:1px solid var(--line-strong);box-shadow:var(--sh)}
 #pt .pt-opts>.pt-ch{position:relative;min-height:30px}#pt .pt-opts>.pt-ch h3{font-size:15px;color:var(--fg)}#pt .pt-opts .pt-pclose{top:0;right:0}
@@ -5273,7 +5304,7 @@ const CSS = `
 
 /* controls */
 #pt .pt-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:var(--h);padding:0 16px;border-radius:var(--r-ctl);border:0;cursor:pointer;
-  font-size:13px;font-weight:500;letter-spacing:-.01em;background:var(--accent);color:var(--accent-fg);text-decoration:none;white-space:nowrap;
+  font-size:13px;font-weight:500;background:var(--accent);color:var(--accent-fg);text-decoration:none;white-space:nowrap;
   transition:transform .15s cubic-bezier(.2,0,0,1),background .15s}
 #pt .pt-btn:hover{background:var(--accent-hover)}
 #pt .pt-btn:disabled{opacity:.45;cursor:not-allowed}
@@ -5318,12 +5349,12 @@ const CSS = `
 #pt .pt-pill.pt-on{background:var(--wash-2);border-color:var(--k);color:var(--fg)}
 #pt .pt-duo{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:auto;padding-top:14px;border-top:1px solid var(--line)}
 #pt .pt-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:0;padding:4px 0}
-#pt .pt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:14px 20px}
+#pt .pt-kpi{display:flex;flex-direction:column;gap:4px;min-width:0;padding:16px 20px}
 #pt .pt-kpi:not(:nth-child(4n+1)){border-left:1px solid var(--line)}
 #pt .pt-kpi:nth-child(n+5){border-top:1px solid var(--line)}
-#pt #pt-time{padding:4px 0}#pt #pt-time>.pt-ch{padding:10px 20px 0;margin:0}
+#pt #pt-time{padding:4px 0}#pt #pt-time>.pt-ch{padding:12px 20px 0;margin:0}
 #pt .pt-timegrid{display:grid;grid-template-columns:repeat(3,1fr)}
-#pt .pt-timegrid .pt-kpi{padding:14px 20px}
+#pt .pt-timegrid .pt-kpi{padding:16px 20px}
 #pt .pt-timegrid .pt-kpi:not(:nth-child(3n+1)){border-left:1px solid var(--line)}
 #pt .pt-timegrid .pt-kpi:nth-child(n+4){border-top:1px solid var(--line)}
 @container (max-width:420px){#pt .pt-timegrid{grid-template-columns:1fr 1fr}#pt .pt-timegrid .pt-kpi:nth-child(n){border-left:0;border-top:1px solid var(--line)}#pt .pt-timegrid .pt-kpi:nth-child(even){border-left:1px solid var(--line)}#pt .pt-timegrid .pt-kpi:nth-child(-n+2){border-top:0}}
@@ -5408,7 +5439,7 @@ const CSS = `
 /* table */
 #pt .pt-tablewrap{overflow-x:auto;overscroll-behavior-x:contain;margin:0 -8px}
 #pt table{width:100%;border-collapse:separate;border-spacing:0;font-size:13px}
-#pt th{text-align:left;font-weight:500;color:var(--subtle);font-size:12px;padding:0 12px 10px;border-bottom:1px solid var(--line-strong);white-space:nowrap}
+#pt th{text-align:left;font-weight:500;color:var(--subtle);font-size:12px;padding:0 12px 8px;border-bottom:1px solid var(--line-strong);white-space:nowrap}
 #pt th[data-s]{cursor:pointer;user-select:none}#pt th[data-s]:hover{color:var(--fg)}#pt th.pt-on{color:var(--p-lav)}
 #pt th[data-s]::after{content:'';display:inline-block;width:11px;height:11px;margin-left:3px;vertical-align:-1px;background:currentColor;visibility:hidden;
   -webkit-mask:var(--sort-icon) center/contain no-repeat;mask:var(--sort-icon) center/contain no-repeat}
@@ -5431,19 +5462,20 @@ const CSS = `
 #pt .pt-mapnote{top:60px;bottom:auto;height:calc(100% - 60px)}
 
 /* map */
-#pt .pt-mapcard{display:grid;grid-template-columns:minmax(0,1fr) 360px;min-width:0;min-height:0;border-radius:var(--r-card);border:1px solid var(--line);overflow:hidden;background:var(--map-water)}
-#pt #pt-mapbox{position:relative;min-height:0}
+#pt .pt-mapcard{display:grid;grid-template-columns:minmax(0,1fr) auto;min-width:0;min-height:0;border-radius:var(--r-card);border:1px solid var(--line);overflow:hidden;background:var(--map-water)}
+#pt #pt-mapbox{position:relative;min-height:0;container:mapbox/inline-size}
 #pt #pt-gmap{position:absolute;inset:0;background:var(--map-water)}
 #pt .maplibregl-ctrl-attrib{background:rgb(20 20 24/.75)!important;color:var(--subtle);font-size:10px}
 #pt .maplibregl-ctrl-attrib a{color:var(--subtle)}
 #pt .maplibregl-ctrl-attrib-button{filter:invert(1);opacity:.6}
 #pt .pt-empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-align:center;padding:24px}
 #pt .pt-float{position:absolute;z-index:2}
-#pt .pt-tl{top:12px;left:12px}
-#pt .pt-legend{box-shadow:var(--sh);display:flex;align-items:center;gap:8px;height:var(--h);padding:0 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
+#pt .pt-tl{top:12px;left:12px;right:56px;pointer-events:none}#pt .pt-tl>*{pointer-events:auto}#pt .pt-tr{top:12px;right:12px;box-shadow:var(--sh)}#pt .pt-tr:hover{color:var(--fg);background:var(--hover)}
+#pt .pt-mapcard.pt-nodetail{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}#pt .pt-nodetail .pt-detail{display:none}
+#pt .pt-legend{box-shadow:var(--sh);display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;min-height:var(--h);padding:6px 14px;border-radius:var(--r-ctl);background:var(--raised);border:1px solid var(--line)}
 #pt .pt-calfoot{justify-content:space-between}#pt .pt-ramp.pt-ramp-sm{width:64px;height:4px}
 #pt .pt-ramp{position:relative;width:112px;height:6px;border-radius:3px;background:linear-gradient(90deg,var(--p-pink),var(--p-peach),var(--p-yellow),var(--p-mint))}
-#pt .pt-detail{min-height:0;border-left:1px solid var(--line);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;background:var(--surface)}
+#pt .pt-detail{width:320px;min-height:0;border-left:1px solid var(--line);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;background:var(--surface)}
 #pt .pt-dempty{display:none;height:100%;align-items:center;justify-content:center;padding:24px}
 #pt .pt-hint{display:flex;flex-direction:column;gap:8px;max-width:260px;font-size:13px;color:var(--subtle)}
 #pt .pt-hint b{font-size:14px;font-weight:600;color:var(--muted)}#pt .pt-hint p{line-height:1.5}
@@ -5452,7 +5484,7 @@ const CSS = `
 #pt .pt-keys>span{display:flex;gap:4px}
 #pt .pt-idle .pt-pinfo{display:none}
 #pt .pt-idle .pt-dempty{display:flex}
-#pt .pt-pinfo{position:relative;display:flex;flex-direction:column;gap:14px;padding:16px 18px}
+#pt .pt-pinfo{position:relative;display:flex;flex-direction:column;gap:16px;padding:16px;animation:pt-in .2s cubic-bezier(.2,0,0,1)}
 #pt .pt-phead{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;padding-right:36px}
 #pt .pt-back{margin-bottom:6px;align-self:flex-start}
 #pt .pt-ptitle{display:flex;align-items:center;gap:10px;max-width:100%;min-width:0;font-size:18px;font-weight:600;letter-spacing:-.02em}
@@ -5469,11 +5501,11 @@ const CSS = `
 #pt .pt-pin-me{background:var(--p-mint)}#pt .pt-pin-them{background:var(--p-pink)}#pt .pt-pin-loc{background:var(--fg);box-shadow:0 0 0 2px var(--accent)}
 #pt .pt-legend .pt-meta{display:inline-flex;align-items:center}
 #pt .pt-ftable td{padding:8px 12px;color:var(--muted)}
-#pt .pt-rtable{margin:0}#pt .pt-rtable :is(td,th){padding:7px 6px;color:var(--muted)}#pt .pt-rtable :is(td,th):first-child{padding-left:0}#pt .pt-game .pt-rtable :is(td,th):first-child{width:18px}#pt .pt-rtable :is(td,th):last-child{padding-right:0}
+#pt .pt-rtable{margin:0}#pt .pt-rtable :is(td,th){padding:8px 6px;color:var(--muted)}#pt .pt-rtable :is(td,th):first-child{padding-left:0}#pt .pt-game .pt-rtable :is(td,th):first-child{width:18px}#pt .pt-rtable :is(td,th):last-child{padding-right:0}
 #pt .pt-rtable .pt-mult{font-size:11px}#pt :is(.pt-rtable,.pt-ftable) td.pt-best{color:var(--fg);font-weight:600}
 #pt .pt-ftable tbody tr:hover td{background:none}
 
-#pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:700;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
+#pt .pt-fbadge{display:inline-grid;place-items:center;width:16px;height:16px;margin-right:8px;border-radius:50%;font-size:10px;font-weight:600;line-height:1;font-style:normal;vertical-align:1px;color:var(--surface)}
 #pt .pt-fb-me{background:var(--p-mint)}#pt .pt-fb-them{background:var(--p-pink)}
 #pt .pt-star{width:.85em;height:.85em;margin-right:.3em;vertical-align:-.06em;fill:var(--p-gold);stroke:var(--p-gold)}
 #pt .pt-stepper button{display:grid;place-items:center;padding:0 8px}#pt .pt-stepper .pt-mname{width:104px;padding:0 4px;overflow:hidden;text-overflow:ellipsis;text-align:center;font-size:13px;font-weight:500;color:var(--fg);white-space:nowrap}#pt .pt-stepper button:disabled{opacity:.35;cursor:default}
@@ -5504,7 +5536,7 @@ const CSS = `
 #pt .pt-wzero .pt-wtrack i{display:none}
 #pt .pt-wcard{overflow:hidden}
 #pt .pt-wgrid{display:grid;grid-template-columns:repeat(4,1fr);margin:0 -20px -20px;border-top:1px solid var(--line)}
-#pt .pt-wgrid .pt-kpi{padding:18px 20px;min-height:104px}
+#pt .pt-wgrid .pt-kpi{padding:20px;min-height:104px}
 #pt .pt-wgrid .pt-kpi:not(:nth-child(4n+1)){border-left:1px solid var(--line)}
 #pt .pt-wgrid .pt-kpi:nth-child(n+5){border-top:1px solid var(--line)}
 #pt .pt-wgrid .pt-lg{font-size:22px}
@@ -5516,9 +5548,15 @@ const CSS = `
 @container (min-width:561px){#pt .pt-bw{grid-template-columns:1fr 1fr}}
 @container (max-width:500px){#pt #pt-duels{--drow-h:72px}#pt .pt-drow{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"when change" "hp ratings";gap:4px 12px}
   #pt .pt-drow>.pt-cname{grid-area:when}#pt .pt-drow>b{grid-area:change}#pt .pt-drow>.pt-hp{grid-area:hp;height:24px}#pt .pt-drow>.pt-opp{grid-area:ratings}}
-@container views (max-width:560px){#pt .pt-stat{display:none}}
-@media (max-width:1240px){#pt .pt-mapcard{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,44%)}#pt .pt-detail{border-left:0;border-top:1px solid var(--line)}}
-@media (max-width:960px){#pt .pt-body{grid-template-columns:1fr;grid-template-rows:minmax(260px,42%) minmax(0,1fr)}#pt .pt-mapcard{grid-row:1;grid-template-columns:minmax(0,1fr) 300px;grid-template-rows:none}
-  #pt .pt-detail{border-top:0;border-left:1px solid var(--line)}}
+#pt .pt-legend>*{white-space:nowrap}
+@container mapbox (max-width:480px){#pt .pt-legend{gap:2px 6px;padding:4px 10px}#pt .pt-legend .pt-meta{font-size:12px}#pt .pt-legend .pt-ramp{width:32px}#pt .pt-legend .pt-km{display:none}#pt .pt-legend .pt-gold{padding-left:5px}}
+@container mapbox (max-width:300px){#pt .pt-legend{gap:2px 5px;padding:4px 8px}#pt .pt-legend .pt-ramp{width:20px}#pt .pt-legend .pt-gold{padding-left:0;border-left:0;margin-left:3px}}
+#pt .pt-detail.pt-idle{width:256px}
+@container views (max-width:700px){#pt .pt-stat{display:none}}
+@container views (max-width:540px){#pt .pt-tabs [role=tab] .pt-icon{display:none}#pt .pt-tabs [role=tab]{padding:0 9px}}
+@container views (max-width:420px){#pt .pt-tabs [role=tab]{padding:0 7px;font-size:13px}}
+@media (max-width:1240px){#pt .pt-mapcard{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,44%)}#pt .pt-detail,#pt .pt-detail.pt-idle{width:auto;border-left:0;border-top:1px solid var(--line)}}
+@media (max-width:960px){#pt .pt-body{grid-template-columns:1fr;grid-template-rows:minmax(260px,42%) minmax(0,1fr)}#pt .pt-mapcard{grid-row:1;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:none}
+  #pt .pt-detail{width:300px;border-top:0;border-left:1px solid var(--line)}#pt .pt-detail.pt-idle{width:240px}}
 @media (prefers-reduced-motion:reduce){#pt *{transition:none!important;animation:none!important}}
 `;
