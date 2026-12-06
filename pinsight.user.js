@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.47.0
+// @version      1.47.1
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4318,7 +4318,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
     canvas.width = W; canvas.height = H;
     const g = canvas.getContext('2d');
     const family = '"Geist Variable", system-ui, sans-serif';
-    try { await Promise.all([400, 600, 700].map(wt => document.fonts.load(`${wt} 20px "Geist Variable"`))); } catch (e) { /* system sans */ }
+    await cardFontsReady();
     // text that fits maxWidth: shrinks to 85% at most, then switches to `short` (a country's
     // 3-letter code, like USA) at full size, and only cuts off with an ellipsis as a last resort
     const text = (str, x, y, color, weight, size, align = 'left', maxWidth = Infinity, short = '') => {
@@ -4428,7 +4428,35 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
     link.download = name;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1e4);
-  }  // the share preview: the card drawn at full size, shown scaled down to the panel's width
+  }
+  // the card is a canvas, so Geist has to be loaded before drawing or it falls back to system sans.
+  // on first open the font stylesheet may still be on its way, and fonts.load() finds nothing to
+  // load until it arrives, so wait for the sheet first. resolves true once Geist is usable
+  let cardFonts = null, fontSheet = null;
+  function cardFontsReady() {
+    // fonts.check() says true while no Geist face is known yet, so look for a loaded face instead
+    const ok = () => [...document.fonts].some(face => face.family.replace(/["']/g, '') === 'Geist Variable' && face.status === 'loaded');
+    if (ok()) return Promise.resolve(true);
+    return cardFonts ??= (async () => {
+      const link = document.getElementById('pt-font');
+      if (link?.tagName === 'LINK' && !link.sheet) {
+        // waited for once: if the sheet never comes, later draws don't wait again
+        await (fontSheet ??= new Promise(resolve => {
+          link.addEventListener('load', resolve, { once: true });
+          link.addEventListener('error', resolve, { once: true });
+          setTimeout(resolve, 6000);
+        }));
+      }
+      await Promise.all([400, 600, 700].map(wt => document.fonts.load(`${wt} 40px "Geist Variable"`, 'wrapped 0123456789')));
+      await document.fonts.ready;
+      return ok();
+    })().catch(() => false).finally(() => { cardFonts = null; });
+  }
+  // drawn with the fallback font? redraw once Geist finishes loading
+  document.fonts.addEventListener('loadingdone', () => {
+    if (wshare?.fallbackFont) cardFontsReady().then(ready => { if (ready && wshare?.fallbackFont) redrawWrappedShare().catch(wrappedFailed); });
+  });
+  // the share preview: the card drawn at full size, shown scaled down to the panel's width
   let wshare = null, wToken = 0;
   // halve the bitmap until it is about display size so the preview stays sharp, at the screen's pixel density
   function previewOf(full, width) {
@@ -4453,8 +4481,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
   async function redrawWrappedShare() {
     if (!wshare) return;
     const token = ++wToken;
+    const fontReady = await cardFontsReady();
     const full = await drawWrappedCard(wshare.w, wshare.sections, wshare.seed);
     if (token !== wToken) return;
+    wshare.fallbackFont = !fontReady;
     const preview = previewOf(full, el('wprev').clientWidth || 600);
     preview.setAttribute('role', 'img');
     preview.setAttribute('aria-label', `geoguessr wrapped ${wshare.w.year}: ${wshare.sections.map(section => section.def.title).join(', ')}`);
@@ -4477,7 +4507,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN, ALPHA3 = {}) {
       w, seed: Math.floor(Math.random() * 1e6), canvas: null,
       sections: wrappedCardDefs(w).map((def, i) => ({ def, palette: picked?.[i] || def.palette })),
     };
-    el('wprev').replaceChildren();
+    el('wprev').innerHTML = '<div class="pt-wbusy">drawing your card…</div>';
     el('wpals').innerHTML = wshare.sections.map((section, i) => `<div class="pt-wpal" role="group" aria-label="color for ${section.def.title}">${
       WRAPPED_PALETTE_KEYS.map(key => `<button type="button" data-sec="${i}" data-pal="${key}" aria-label="${key}" title="${section.def.title}: ${key}" style="background:${WRAPPED_PALETTES[key].accent}"></button>`).join('')}</div>`).join('');
     showWrappedPalettes();
@@ -5524,6 +5554,7 @@ const CSS = `
 #pt .pt-whero .pt-lg,#pt .pt-timegrid .pt-lg{white-space:nowrap}
 #pt .pt-wprev{aspect-ratio:3240/1800;border-radius:var(--r-in);overflow:hidden;background:var(--raised)}
 #pt .pt-wprev canvas{display:block;width:100%;height:100%}
+#pt .pt-wbusy{display:grid;place-items:center;height:100%;color:var(--muted);font-size:13px}
 #pt .pt-wpals{display:grid;grid-template-columns:repeat(3,1fr);margin-top:12px}
 #pt .pt-wpal{display:grid;grid-template-columns:repeat(4,18px);justify-content:center;gap:8px}
 #pt .pt-wpal button{width:18px;height:18px;padding:0;border-radius:50%;border:2px solid transparent;box-shadow:0 0 0 1px var(--line);cursor:pointer}
