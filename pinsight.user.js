@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.36.0
+// @version      1.37.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4168,8 +4168,38 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   };
   const hexRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
   const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
-  function drawArt(g, x0, y0, width, height, palette, seed) {
+  // soft 0–1 coverage of a path at the art's working size: filled, then box-blurred three times (about a gaussian)
+  function softMask(path, sw, sh, scale, radius) {
+    const c = document.createElement('canvas');
+    c.width = sw; c.height = sh;
+    const cg = c.getContext('2d');
+    cg.scale(scale, scale);
+    cg.fillStyle = '#fff';
+    cg.fill(path, 'evenodd');
+    const pixels = cg.getImageData(0, 0, sw, sh).data;
+    let mask = new Float32Array(sw * sh);
+    for (let i = 0; i < mask.length; i++) mask[i] = pixels[i * 4 + 3] / 255;
+    const pass = (src, horizontal) => {
+      const out = new Float32Array(src.length), n = horizontal ? sw : sh, lines = horizontal ? sh : sw;
+      for (let line = 0; line < lines; line++) {
+        const at = k => (horizontal ? line * sw + k : k * sw + line);
+        let sum = 0;
+        for (let k = -radius; k <= radius; k++) sum += src[at(Math.min(n - 1, Math.max(0, k)))];
+        for (let k = 0; k < n; k++) {
+          out[at(k)] = sum / (2 * radius + 1);
+          sum += src[at(Math.min(n - 1, k + radius + 1))] - src[at(Math.max(0, k - radius))];
+        }
+      }
+      return out;
+    };
+    for (let i = 0; i < 3; i++) mask = pass(pass(mask, true), false);
+    return mask;
+  }
+  // domain-warped noise mapped onto the palette. a shape, if given, shows up as a faint dot pattern
+  // and a slight lift in the art, so it reads as part of it rather than drawn on top
+  function drawArt(g, width, height, palette, seed, shape) {
     const sw = 480, sh = Math.round(480 * height / width);
+    const mask = shape ? softMask(shape, sw, sh, sw / width, 2) : null;
     const small = document.createElement('canvas');
     small.width = sw; small.height = sh;
     const sg = small.getContext('2d');
@@ -4179,21 +4209,40 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const n = stops.length;
     for (let py = 0; py < sh; py++) {
       for (let px = 0; px < sw; px++) {
+        const m = mask ? mask[py * sw + px] : 0;
         const u = px / sw * 2.2, v = py / sw * 2.2;
         const q0 = fbm(u, v, seed), q1 = fbm(u + 5.2, v + 1.3, seed);
         const r = fbm(u + 3.2 * q0, v + 3.2 * q1, seed + 3);
         const pos = r * 11 + q0 * 2.5;
         const i = Math.floor(pos), f = smooth(0, 1, pos - i);
         const a = stops[((i % n) + n) % n], b = stops[(((i + 1) % n) + n) % n];
-        const lit = 0.5 + 0.5 * smooth(0.28, 0.62, q1);
+        const lit = (0.5 + 0.5 * smooth(0.28, 0.62, q1)) * (1 + 0.12 * m);
         const o = (py * sw + px) * 4;
-        for (let k = 0; k < 3; k++) image.data[o + k] = dark[k] + ((a[k] + (b[k] - a[k]) * f) - dark[k]) * lit;
+        for (let k = 0; k < 3; k++) image.data[o + k] = Math.min(255, dark[k] + ((a[k] + (b[k] - a[k]) * f) - dark[k]) * lit);
         image.data[o + 3] = 255;
       }
     }
     sg.putImageData(image, 0, 0);
     g.imageSmoothingQuality = 'high';
-    g.drawImage(small, x0, y0, width, height);
+    g.drawImage(small, 0, 0, width, height);
+    if (!mask) return;
+    // a halftone of the shape: dots shrink toward its soft edge, so it has no hard outline
+    const gap = Math.max(9, Math.round(width / 84)), most = gap * 0.3;
+    // light dots over dark art, dark dots over light art, so it shows on every palette
+    const light = new Path2D(), dim = new Path2D();
+    for (let y = gap / 2; y < height; y += gap) {
+      for (let x = gap / 2; x < width; x += gap) {
+        const at = Math.floor(y * sw / width) * sw + Math.floor(x * sw / width);
+        const r = most * mask[at];
+        if (r <= 0.6) continue;
+        const d = image.data, lum = 0.3 * d[at * 4] + 0.59 * d[at * 4 + 1] + 0.11 * d[at * 4 + 2];
+        const dots = lum > 165 ? dim : light;
+        dots.moveTo(x + r, y);
+        dots.arc(x, y, r, 0, 2 * Math.PI);
+      }
+    }
+    g.fillStyle = 'rgb(255 255 255 / .42)'; g.fill(light);
+    g.fillStyle = 'rgb(0 0 0 / .28)'; g.fill(dim);
   }
   function drawGrain(g, W, H, strength = 0.22) {
     const tile = document.createElement('canvas');
@@ -4338,21 +4387,10 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     };
     const panel = '#17171b';
     g.fillStyle = panel; g.fillRect(0, 0, W, H);
-    const swirl = document.createElement('canvas');
-    swirl.width = W; swirl.height = ART;
-    drawArt(swirl.getContext('2d'), 0, 0, W, ART, palette, seed);
+    // the art fills the top; your country (or the world) is folded into it, not drawn on top
     const code = isCountryCode(data.country) ? data.country.toLowerCase() : '';
     const own = wrappedMap === 'country' && polygonsOf()[code] ? code : '';
-    const land = outlinePath(own, W / 2, 540, own ? 940 : W - 40, own ? 560 : 600);
-    if (land) {
-      // ocean: the art, dimmed; land: the art at full strength, lifted a little, with a light outline
-      g.save(); g.globalAlpha = 0.2; g.drawImage(swirl, 0, 0); g.restore();
-      g.save(); g.clip(land, 'evenodd'); g.drawImage(swirl, 0, 0);
-      g.globalCompositeOperation = 'screen'; g.fillStyle = 'rgb(255 255 255 / .1)'; g.fillRect(0, 0, W, ART); g.restore();
-      g.lineJoin = 'round'; g.strokeStyle = 'rgb(255 255 255 / .75)'; g.lineWidth = own ? 3 : 1.5; g.stroke(land);
-    } else {
-      g.drawImage(swirl, 0, 0);
-    }
+    drawArt(g, W, ART, palette, seed, outlinePath(own, W / 2, 500, own ? 560 : 860, own ? 440 : 440));
     const fade = g.createLinearGradient(0, ART - 260, 0, ART);
     fade.addColorStop(0, 'rgb(23 23 27 / 0)'); fade.addColorStop(1, panel);
     g.fillStyle = fade; g.fillRect(0, ART - 260, W, 260);
