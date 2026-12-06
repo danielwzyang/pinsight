@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.39.0
+// @version      1.40.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -4256,7 +4256,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     ];
   }
   async function drawWrappedCard(w, def, paletteKey, seed) {
-    const W = 1080, H = 1920, P = 84, ART = 1040;
+    const W = 1080, H = 1920, P = 84, ART = 820;
     const palette = WRAPPED_PALETTES[paletteKey] || WRAPPED_PALETTES.blue;
     const canvas = document.createElement('canvas');
     canvas.width = W; canvas.height = H;
@@ -4280,27 +4280,27 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     text('geoguessr wrapped', P, 150, '#ffffff', 600, 44);
     text(String(w.year), W - P, 150, '#ffffff', 600, 44, 'right');
     text('ranked duels only', P, 202, 'rgb(255 255 255 / .8)', 400, 32);
-    text(def.big.value, W / 2, 990, '#ffffff', 700, 230, 'center', W - 2 * P);
-    text(def.big.label, W / 2, 1080, '#ffffff', 600, 50, 'center', W - 2 * P);
+    text(def.big.value, W / 2, 600, '#ffffff', 700, 230, 'center', W - 2 * P);
+    text(def.big.label, W / 2, 690, '#ffffff', 600, 50, 'center', W - 2 * P);
     g.restore();
 
     const colX = [P, W / 2 + 24], colW = W / 2 - P - 24;
     const rows = def.chart ? 2 : 3;
     def.stats.slice(0, rows * 2).forEach((s, i) => {
-      const x = colX[i % 2], y = 1170 + Math.floor(i / 2) * 215;
-      text(s.label, x, y, '#a2a2ae', 400, 34, 'left', colW);
-      text(s.value, x, y + 78, palette.accent, 700, 68, 'left', colW);
-      if (s.sub) text(s.sub, x, y + 124, '#a2a2ae', 400, 30, 'left', colW);
+      const x = colX[i % 2], y = 890 + Math.floor(i / 2) * 290;
+      text(s.label, x, y, '#a2a2ae', 400, 36, 'left', colW);
+      text(s.value, x, y + 86, palette.accent, 700, 76, 'left', colW);
+      if (s.sub) text(s.sub, x, y + 136, '#a2a2ae', 400, 32, 'left', colW);
     });
     if (def.chart) {
-      const top = 1610, chartH = 100, gap = 12, barW = (W - 2 * P - 11 * gap) / 12;
+      const top = 1450, chartH = 200, gap = 12, barW = (W - 2 * P - 11 * gap) / 12;
       const peak = Math.max(1, ...w.monthly.map(m => m.duels));
       w.monthly.forEach((m, i) => {
         const x = P + i * (barW + gap);
         g.fillStyle = m.duels ? palette.accent : '#34343c';
         const bh = m.duels ? Math.max(8, chartH * m.duels / peak) : 4;
         g.beginPath(); g.roundRect(x, top + chartH - bh, barW, bh, 6); g.fill();
-        text(MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase().slice(0, 1), x + barW / 2, top + chartH + 38, '#a2a2ae', 400, 26, 'center');
+        text(MONTH(Date.UTC(w.year, m.month, 1)).toLowerCase().slice(0, 1), x + barW / 2, top + chartH + 44, '#a2a2ae', 400, 30, 'center');
       });
     }
 
