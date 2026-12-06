@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.37.0
+// @version      1.38.0
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -465,15 +465,12 @@ function parseDuel(duel) {
 // --- 7. country lookup from bundled 1:50m borders ---
 let countryShapes;
 
-let alpha2ById;
-// numeric id → 'fr'; throws if the isocodes resource is missing
-const alpha2Table = () => (alpha2ById ??= Object.fromEntries(JSON.parse(getResourceText('isocodes')).map(code => [code[2], code[0].toLowerCase()])));
-
 function getCountryShapes() {
   if (countryShapes !== undefined) return countryShapes;
   try {
     const topology = JSON.parse(getResourceText('borders'));
-    const alpha2 = alpha2Table();
+    const isoCodes = JSON.parse(getResourceText('isocodes'));
+    const alpha2 = Object.fromEntries(isoCodes.map(code => [code[2], code[0].toLowerCase()])); // numeric id → 'fr'
     countryShapes = topojson
       .feature(topology, topology.objects.countries)
       .features
@@ -545,13 +542,11 @@ function getOfflineWorldGeoJson() {
   try {
     const topology = JSON.parse(getResourceText('borders'));
     const fc = topojson.feature(topology, topology.objects.countries);
-    let alpha2 = {};
-    try { alpha2 = alpha2Table(); } catch { /* outlines just lose their country codes */ }
     offlineWorldGeoJson = {
       type: 'FeatureCollection',
       features: fc.features
         .filter(feature => feature.geometry)
-        .map(feature => ({ type: 'Feature', properties: { code: alpha2[feature.id] || '' }, geometry: feature.geometry })),
+        .map(feature => ({ type: 'Feature', properties: {}, geometry: feature.geometry })),
     };
   } catch {
     offlineWorldGeoJson = null;
@@ -2317,7 +2312,6 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   let dateFmt = oneOf(prefs.dateFormat, ['auto', 'mdy', 'dmy', 'ymd'], 'auto');
   let calendarColors = oneOf(prefs.calendarColors, ['games', 'results'], 'games');
   let wrappedYear = Number.isInteger(prefs.wrappedYear) ? prefs.wrappedYear : null;
-  let wrappedMap = oneOf(prefs.wrappedMap, ['country', 'world'], 'country');
 
   const kept = window.__pinsightState || {};
   let period = { unit: oneOf(kept.period?.unit ?? prefs.period ?? OLD_RANGE[prefs.range], UNITS, 'month'), back: 0 };
@@ -2332,7 +2326,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     prefs: {
       period: period.unit, tab, result, opponent, sortBy, sortDir, countryMetric,
       progressView: progressViewPicked, progressScale, practiceSource, calendarColors, dateFormat: dateFmt,
-      n: practiceCount, below: practiceBelow, wrappedYear, wrappedMap,
+      n: practiceCount, below: practiceBelow, wrappedYear,
     },
   });
 
@@ -4144,10 +4138,9 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   };
   // share cards: procedural art (domain-warped noise) behind a dark stat panel
   const WRAPPED_PALETTES = {
-    lavender: { name: 'lavender', accent: '#b49bff', stops: ['#15153a', '#5b3df5', '#b49bff', '#4f9dff', '#7a5cff', '#9bd35a', '#2a1f6b'] },
-    coral: { name: 'coral', accent: '#ff8a73', stops: ['#2a1210', '#ff5a4d', '#ffb199', '#2fd47c', '#3aa6ff', '#7a1f3d'] },
-    lime: { name: 'lime', accent: '#d4f56a', stops: ['#10200f', '#8be03a', '#d4f56a', '#35d9d0', '#ff6f8e', '#4a6cff'] },
-    sky: { name: 'sky', accent: '#7ad7ff', stops: ['#0b1a2e', '#1f7bff', '#7ad7ff', '#e9f6ff', '#7a5cff', '#12c6b0'] },
+    purple: { accent: '#b49bff', stops: ['#120c2e', '#4b2bd6', '#8b6cff', '#c9bbff', '#6a3df5', '#2a1a6b'] },
+    red: { accent: '#ff7a7a', stops: ['#260a0f', '#d62839', '#ff6b6b', '#ffb4a8', '#9e1b32', '#ff4d5e'] },
+    blue: { accent: '#7ab8ff', stops: ['#08142b', '#1f5fff', '#59a8ff', '#c2e2ff', '#2a3fb0', '#3d8bff'] },
   };
   const WRAPPED_PALETTE_KEYS = Object.keys(WRAPPED_PALETTES);
   const noiseHash = (x, y, s) => {
@@ -4168,38 +4161,9 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   };
   const hexRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
   const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
-  // soft 0–1 coverage of a path at the art's working size: filled, then box-blurred three times (about a gaussian)
-  function softMask(path, sw, sh, scale, radius) {
-    const c = document.createElement('canvas');
-    c.width = sw; c.height = sh;
-    const cg = c.getContext('2d');
-    cg.scale(scale, scale);
-    cg.fillStyle = '#fff';
-    cg.fill(path, 'evenodd');
-    const pixels = cg.getImageData(0, 0, sw, sh).data;
-    let mask = new Float32Array(sw * sh);
-    for (let i = 0; i < mask.length; i++) mask[i] = pixels[i * 4 + 3] / 255;
-    const pass = (src, horizontal) => {
-      const out = new Float32Array(src.length), n = horizontal ? sw : sh, lines = horizontal ? sh : sw;
-      for (let line = 0; line < lines; line++) {
-        const at = k => (horizontal ? line * sw + k : k * sw + line);
-        let sum = 0;
-        for (let k = -radius; k <= radius; k++) sum += src[at(Math.min(n - 1, Math.max(0, k)))];
-        for (let k = 0; k < n; k++) {
-          out[at(k)] = sum / (2 * radius + 1);
-          sum += src[at(Math.min(n - 1, k + radius + 1))] - src[at(Math.max(0, k - radius))];
-        }
-      }
-      return out;
-    };
-    for (let i = 0; i < 3; i++) mask = pass(pass(mask, true), false);
-    return mask;
-  }
-  // domain-warped noise mapped onto the palette. a shape, if given, shows up as a faint dot pattern
-  // and a slight lift in the art, so it reads as part of it rather than drawn on top
-  function drawArt(g, width, height, palette, seed, shape) {
+  // domain-warped noise mapped onto the palette: the fluid background of the share cards
+  function drawArt(g, width, height, palette, seed) {
     const sw = 480, sh = Math.round(480 * height / width);
-    const mask = shape ? softMask(shape, sw, sh, sw / width, 2) : null;
     const small = document.createElement('canvas');
     small.width = sw; small.height = sh;
     const sg = small.getContext('2d');
@@ -4209,40 +4173,21 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const n = stops.length;
     for (let py = 0; py < sh; py++) {
       for (let px = 0; px < sw; px++) {
-        const m = mask ? mask[py * sw + px] : 0;
         const u = px / sw * 2.2, v = py / sw * 2.2;
         const q0 = fbm(u, v, seed), q1 = fbm(u + 5.2, v + 1.3, seed);
         const r = fbm(u + 3.2 * q0, v + 3.2 * q1, seed + 3);
         const pos = r * 11 + q0 * 2.5;
         const i = Math.floor(pos), f = smooth(0, 1, pos - i);
         const a = stops[((i % n) + n) % n], b = stops[(((i + 1) % n) + n) % n];
-        const lit = (0.5 + 0.5 * smooth(0.28, 0.62, q1)) * (1 + 0.12 * m);
+        const lit = 0.5 + 0.5 * smooth(0.28, 0.62, q1);
         const o = (py * sw + px) * 4;
-        for (let k = 0; k < 3; k++) image.data[o + k] = Math.min(255, dark[k] + ((a[k] + (b[k] - a[k]) * f) - dark[k]) * lit);
+        for (let k = 0; k < 3; k++) image.data[o + k] = dark[k] + ((a[k] + (b[k] - a[k]) * f) - dark[k]) * lit;
         image.data[o + 3] = 255;
       }
     }
     sg.putImageData(image, 0, 0);
     g.imageSmoothingQuality = 'high';
     g.drawImage(small, 0, 0, width, height);
-    if (!mask) return;
-    // a halftone of the shape: dots shrink toward its soft edge, so it has no hard outline
-    const gap = Math.max(9, Math.round(width / 84)), most = gap * 0.3;
-    // light dots over dark art, dark dots over light art, so it shows on every palette
-    const light = new Path2D(), dim = new Path2D();
-    for (let y = gap / 2; y < height; y += gap) {
-      for (let x = gap / 2; x < width; x += gap) {
-        const at = Math.floor(y * sw / width) * sw + Math.floor(x * sw / width);
-        const r = most * mask[at];
-        if (r <= 0.6) continue;
-        const d = image.data, lum = 0.3 * d[at * 4] + 0.59 * d[at * 4 + 1] + 0.11 * d[at * 4 + 2];
-        const dots = lum > 165 ? dim : light;
-        dots.moveTo(x + r, y);
-        dots.arc(x, y, r, 0, 2 * Math.PI);
-      }
-    }
-    g.fillStyle = 'rgb(255 255 255 / .42)'; g.fill(light);
-    g.fillStyle = 'rgb(0 0 0 / .28)'; g.fill(dim);
   }
   function drawGrain(g, W, H, strength = 0.22) {
     const tile = document.createElement('canvas');
@@ -4262,69 +4207,6 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     g.fillRect(0, 0, W, H);
     g.restore();
   }
-  // outlines, from the natural earth 1:50m borders the map already has offline
-  let polygonsByCode;
-  const polygonsOf = () => (polygonsByCode ??= (() => {
-    const byCode = {};
-    for (const { properties, geometry } of offlineWorld?.features || []) {
-      if (!geometry) continue;
-      const polygons = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
-      // rings that cross the antimeridian (russia, fiji) jump from 180 to -180: carry them on past 180 instead
-      const unwrap = ring => (ring.some(([lon], i) => i && Math.abs(lon - ring[i - 1][0]) > 180)
-        ? ring.map(([lon, lat]) => [lon < 0 ? lon + 360 : lon, lat]) : ring);
-      (byCode[properties?.code || '_'] ??= []).push(...polygons.map(polygon => polygon.map(unwrap)));
-    }
-    return byCode;
-  })());
-  const RAD = Math.PI / 180;
-  const boxOf = ring => ring.reduce((b, [x, y]) => [Math.min(b[0], x), Math.min(b[1], y), Math.max(b[2], x), Math.max(b[3], y)], [Infinity, Infinity, -Infinity, -Infinity]);
-  const mergeBoxes = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
-  // a country's main landmass plus the islands that chain off it (japan, indonesia, tasmania) and big
-  // nearby parts (east malaysia), leaving out far-off pieces like alaska or french guiana
-  const mainlands = {};
-  function mainland(code) {
-    if (mainlands[code]) return mainlands[code];
-    const parts = polygonsOf()[code].map(polygon => {
-      const box = boxOf(polygon[0]);
-      const area = Math.abs(polygon[0].reduce((sum, [x1, y1], i, ring) => { const [x2, y2] = ring[(i + 1) % ring.length]; return sum + x1 * y2 - x2 * y1; }, 0)) / 2;
-      return { polygon, box, area: area * Math.cos((box[1] + box[3]) / 2 * RAD) };
-    });
-    const main = parts.reduce((a, b) => (b.area > a.area ? b : a));
-    const k = Math.cos((main.box[1] + main.box[3]) / 2 * RAD);
-    const size = Math.max((main.box[2] - main.box[0]) * k, main.box[3] - main.box[1]);
-    const near = Math.max(3, 0.12 * size);
-    const picked = [main.polygon];
-    let box = main.box;
-    let rest = parts.filter(part => part !== main);
-    for (let grew = true; grew;) {
-      grew = false;
-      rest = rest.filter(part => {
-        const gap = Math.hypot(Math.max(0, box[0] - part.box[2], part.box[0] - box[2]) * k, Math.max(0, box[1] - part.box[3], part.box[1] - box[3]));
-        if (gap > (part.area >= 0.4 * main.area ? size : near)) return true;
-        picked.push(part.polygon);
-        box = mergeBoxes(box, part.box);
-        grew = true;
-        return false;
-      });
-    }
-    return (mainlands[code] = { polygons: picked, box, k });
-  }
-  // one country, or the whole world (no antarctica, framed from the bering strait so russia stays whole),
-  // fitted into a maxW × maxH box centered on cx, cy
-  function outlinePath(code, cx, cy, maxW, maxH) {
-    const all = polygonsOf();
-    const { polygons, box, k } = code ? mainland(code)
-      : { polygons: Object.entries(all).flatMap(([c, list]) => (c === 'aq' ? [] : list)), box: [-169, -56, 191, 84], k: 1 };
-    if (!polygons.length) return null;
-    const scale = Math.min(maxW / ((box[2] - box[0]) * k), maxH / (box[3] - box[1]));
-    const midLon = (box[0] + box[2]) / 2, midLat = (box[1] + box[3]) / 2;
-    const path = new Path2D();
-    for (const ring of polygons.flat()) {
-      ring.forEach(([lon, lat], i) => path[i ? 'lineTo' : 'moveTo'](cx + (lon - midLon) * k * scale, cy - (lat - midLat) * scale));
-      path.closePath();
-    }
-    return path;
-  }
   function wrappedCardDefs(w) {
     const h = Object.fromEntries(wrappedHighlights(w).map(item => [item.label, item]));
     const top = w.modes[0];
@@ -4334,7 +4216,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     const seen = w.countries.mostSeen;
     return [
       {
-        key: 'duels', title: 'your year in duels', palette: 'lavender',
+        key: 'duels', title: 'your year in duels', palette: 'purple',
         big: { value: formatInt(w.duels), label: 'duels played' },
         stats: [
           { label: 'time played', value: formatDuration(w.seconds), sub: 'in ranked duels' },
@@ -4345,7 +4227,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         chart: true,
       },
       {
-        key: 'moments', title: 'your top moments', palette: 'coral',
+        key: 'moments', title: 'your top moments', palette: 'red',
         big: { value: formatInt(w.streak.days), label: w.streak.days === 1 ? 'day streak' : 'days in a row' },
         stats: [
           h['busiest day'],
@@ -4359,7 +4241,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
         ],
       },
       {
-        key: 'style', title: 'your play style', palette: 'lime',
+        key: 'style', title: 'your play style', palette: 'blue',
         big: span ? { value: signed(span.end - span.start), label: `${span.label} this year` } : { value: formatInt(w.avgScore), label: 'avg score' },
         stats: [
           { ...h['avg score'], sub: 'per round' },
@@ -4375,7 +4257,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
   }
   async function drawWrappedCard(w, def, paletteKey, seed) {
     const W = 1080, H = 1920, P = 84, ART = 1040;
-    const palette = WRAPPED_PALETTES[paletteKey] || WRAPPED_PALETTES.lavender;
+    const palette = WRAPPED_PALETTES[paletteKey] || WRAPPED_PALETTES.purple;
     const canvas = document.createElement('canvas');
     canvas.width = W; canvas.height = H;
     const g = canvas.getContext('2d');
@@ -4387,10 +4269,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     };
     const panel = '#17171b';
     g.fillStyle = panel; g.fillRect(0, 0, W, H);
-    // the art fills the top; your country (or the world) is folded into it, not drawn on top
-    const code = isCountryCode(data.country) ? data.country.toLowerCase() : '';
-    const own = wrappedMap === 'country' && polygonsOf()[code] ? code : '';
-    drawArt(g, W, ART, palette, seed, outlinePath(own, W / 2, 500, own ? 560 : 860, own ? 440 : 440));
+    drawArt(g, W, ART, palette, seed);
     const fade = g.createLinearGradient(0, ART - 260, 0, ART);
     fade.addColorStop(0, 'rgb(23 23 27 / 0)'); fade.addColorStop(1, panel);
     g.fillStyle = fade; g.fillRect(0, ART - 260, W, 260);
@@ -4426,7 +4305,7 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     }
 
     text(String(data.nick || '').trim() || 'player', P, 1838, palette.accent, 700, 50, 'left', 560);
-    if (code) text(plainCountry(code), P, 1884, '#a2a2ae', 400, 32, 'left', 560);
+    if (isCountryCode(data.country)) text(plainCountry(data.country), P, 1884, '#a2a2ae', 400, 32, 'left', 560);
     text('generated by pinsight', W - P, 1884, '#a2a2ae', 400, 32, 'right');
     drawGrain(g, W, H);
     return canvas;
@@ -4582,12 +4461,6 @@ function dashboardApp(COLUMNS, showLoadError, STAR, ICON, CDN) {
     cards.forEach((card, i) => sg.drawImage(card.canvas, gap + i * (cw + gap), gap));
     saveCanvas(sheet, wrappedFile()).catch(wrappedFailed);
   };
-  // the map setting redraws the cards in place, keeping each card's colors and art
-  segmented('data-wmap', wrappedMap, value => {
-    wrappedMap = value;
-    savePrefs();
-    redrawAllWrapped().catch(wrappedFailed);
-  });
   el('wrapped-older').onclick = () => stepWrapped(-1);
   el('wrapped-newer').onclick = () => stepWrapped(1);
 
@@ -5218,8 +5091,6 @@ const HTML = `
             <div class="pt-seg pt-sm"><button type="button" data-cb="0">default</button><button type="button" data-cb="1">colorblind</button></div></div>
           <div class="pt-set"><div><h3>date format</h3><p class="pt-note">for the dates in exported practice map names. auto follows your browser.</p></div>
             <div class="pt-seg pt-sm"><button type="button" data-datefmt="auto">auto</button><button type="button" data-datefmt="mdy">m/d/y</button><button type="button" data-datefmt="dmy">d/m/y</button><button type="button" data-datefmt="ymd">y/m/d</button></div></div>
-          <div class="pt-set"><div><h3>wrapped map</h3><p class="pt-note">the shape behind your wrapped cards: your country, or the whole world. falls back to the world if geoguessr has no country for you.</p></div>
-            <div class="pt-seg pt-sm"><button type="button" data-wmap="country">my country</button><button type="button" data-wmap="world">world</button></div></div>
         </article>
         <footer class="pt-foot">
           <p>made by <a href="https://www.geoguessr.com/user/62d815a0ed3393823c148f6b" target="_blank" rel="noopener">wz</a> with claude · questions or issues: wenzhong on discord</p>
