@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         pinsight
 // @namespace    pinsight
-// @version      1.47.1
+// @version      1.47.2
 // @description  logs every ranked geoguessr duel you play, with a stats dashboard (press ` on geoguessr). local by default, optional sync across devices.
 // @license      MIT
 // @author       wz
@@ -36,12 +36,15 @@
 // geoguessr answers every guess with the full game (/api/v3/games/<id>)
 // a round is done once player.guesses.length === game.round
 let gameHookSeen = false;
+// the page's own fetch, from before the hook, so pinsight's api calls don't re-trigger it
+let pageFetch = null;
 
 (function hookGameResponses() {
   try {
     const page = unsafeWindow;
     const original = page.fetch;
     if (original.isPinsightFetch) return;
+    pageFetch = original;
     page.fetch = function (...args) {
       const result = original.apply(this, args);
       try {
@@ -254,6 +257,38 @@ function gmRequest({ method = 'GET', url, headers, data, timeout = 30000, errorT
   });
 }
 
+// geoguessr calls go through the page's own fetch first, so they carry the site's cookies
+// even where the manager's request doesn't (opera gx, strict cookie settings).
+// gm request is the fallback when the page fetch throws (cors, blocked) or comes back signed out.
+const toPage = value => (typeof cloneInto === 'function' ? cloneInto(value, unsafeWindow) : value);
+
+async function pageRequest({ method = 'GET', url, headers, data, timeout }) {
+  const fetchFn = pageFetch || unsafeWindow.fetch;
+  if (typeof fetchFn !== 'function') throw new Error('no page fetch');
+  let timer;
+  const timedOut = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), timeout); });
+  try {
+    const response = await Promise.race([
+      fetchFn.call(unsafeWindow, url, toPage({ method, headers: headers || {}, body: data, credentials: 'include' })),
+      timedOut,
+    ]);
+    const responseText = await Promise.race([response.text(), timedOut]);
+    let responseHeaders = '';
+    try { response.headers.forEach((value, key) => { responseHeaders += `${key}: ${value}\r\n`; }); } catch {}
+    return { status: response.status, responseText, responseHeaders };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function geoRequest(options) {
+  try {
+    const response = await pageRequest({ timeout: 30000, ...options });
+    if (response.status !== 401 && response.status !== 403) return response;
+  } catch {}
+  return gmRequest(options);
+}
+
 function parseJsonSafe(text) {
   try { return text ? JSON.parse(text) : null; } catch { return null; }
 }
@@ -261,7 +296,7 @@ function parseJsonSafe(text) {
 // onDone gets '' on success or an error message string
 function loadAccount(onDone) {
   const done = problem => onDone?.(problem);
-  gmRequest({
+  geoRequest({
     url: 'https://www.geoguessr.com/api/v3/profiles',
     timeout: 15000,
     errorText: "couldn't reach geoguessr. check your connection.",
@@ -292,7 +327,7 @@ const waitTurn = () => (requestQueue = requestQueue
 
 async function geoguessrGet(url, tries = 0) {
   await waitTurn();
-  const response = await gmRequest({
+  const response = await geoRequest({
     url,
     timeout: 30000,
     errorText: "couldn't reach geoguessr.",
@@ -315,7 +350,7 @@ async function geoguessrGet(url, tries = 0) {
 }
 
 async function geoguessrWrite(method, path, body, headers = {}) {
-  const response = await gmRequest({
+  const response = await geoRequest({
     method,
     url: 'https://www.geoguessr.com' + path,
     headers: { 'Content-Type': 'application/json', ...headers },
